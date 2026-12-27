@@ -13,6 +13,15 @@ void ApproachOrder::Between(std::size_t arm,std::size_t a,std::size_t b)
     }
 }
 
+void ApproachOrder::Compete(std::size_t a,std::size_t b)
+{
+    if (a==b) return;
+    auto& peers=peers_.at(a);
+    if (std::ranges::find(peers,b)!=peers.end()) return;
+    peers.push_back(b);
+    peers_.at(b).push_back(a);
+}
+
 void ApproachOrder::Apply(std::vector<std::size_t>& order) const
 {
     // Visit prerequisites first. A later observation at the other
@@ -63,7 +72,7 @@ void ApproachSupports::Occupancy::Take(std::size_t cell)
     for (const auto& hit : found->second) {
         auto& bits=free_[hit.word];
         if (!(bits&hit.mask)) continue;
-        trail_.push_back({hit.word,bits});
+        trail_.push_back({hit.word,hit.port,bits});
         bits&=~hit.mask;
         if (bits) continue;
         const auto& port=table_.ports_[hit.port];
@@ -79,6 +88,7 @@ void ApproachSupports::Occupancy::Pop()
         trail_.pop_back();
         free_[change.word]=change.before;
     }
+    checked_=marks_.back().checked;
     feasible_=marks_.back().feasible;
     marks_.pop_back();
 }
@@ -100,9 +110,10 @@ struct ApproachSupports::Solver {
     const std::vector<Port>& ports;
     std::vector<Node> nodes;
     Group queue;
+    bool exclusiveOnly;
 
-    explicit Solver(const ApproachSupports& source)
-        : table(source),ports(source.ports_),nodes(ports.size()) {}
+    explicit Solver(const ApproachSupports& source,bool physical=false)
+        : table(source),ports(source.ports_),nodes(ports.size()),exclusiveOnly(physical) {}
 
     std::span<const Word> Mask(const Domain& rows,std::size_t i) const {
         return std::span(rows).subspan(ports[i].offset,ports[i].Words());
@@ -138,7 +149,8 @@ struct ApproachSupports::Solver {
             node.order=0;
         }
         for (auto i : group) for (const auto& edge : ports[i].arcs)
-            if (nodes[edge.peer].member) nodes[i].edges.push_back(&edge);
+            if (nodes[edge.peer].member && (!exclusiveOnly || edge.exclusive))
+                nodes[i].edges.push_back(&edge);
         for (auto i : group) nodes[i].member=false;
         for (std::size_t k=0;k<queue.size();++k) {
             const auto i=queue[k];
@@ -327,9 +339,9 @@ struct ApproachSupports::Solver {
         return true;
     }
 
-    void Run(Domain& rows) {
+    template<class Visit>
+    void Components(const Domain& rows,Visit visit) const {
         std::vector<bool> seen(ports.size());
-        Domain original;
         Group group;
         for (std::size_t root=0;root<ports.size();++root) {
             if (seen[root] || ports[root].arcs.empty()) continue;
@@ -337,21 +349,102 @@ struct ApproachSupports::Solver {
             group.assign(1,root);
             for (std::size_t k=0;k<group.size();++k) {
                 const auto i=group[k];
-                for (const auto& edge : ports[i].arcs) if (!seen[edge.peer] && Interacts(rows,i,edge)) {
+                for (const auto& edge : ports[i].arcs) {
+                    if (seen[edge.peer] || (exclusiveOnly && !edge.exclusive) || !Interacts(rows,i,edge)) continue;
                     seen[edge.peer]=true;
                     group.push_back(edge.peer);
                 }
             }
-            if (group.size()==1) continue;
-            if (original.empty()) original=rows;
-            if (!Project(rows,group)) for (auto i : group)
-                std::ranges::copy(Mask(original,i),rows.begin()+ports[i].offset);
+            if (group.size()>1) visit(group);
         }
+    }
+
+    void Run(Domain& rows) {
+        auto& previous=table.previous_;
+        Projection current;
+        current.input=rows;
+        current.groups.resize(ports.size());
+        Components(rows,[&](const Group& group) {
+            const auto root=group.front();
+            current.groups[root]=group;
+            const auto restore=[&](const Domain& source) {
+                for (auto i : group)
+                    std::ranges::copy(Mask(source,i),rows.begin()+ports[i].offset);
+            };
+            // A split or a merge can change the set of supported
+            // rows even when this particular port hasn't changed.
+            if (!previous.groups.empty() && previous.groups[root]==group &&
+                std::ranges::all_of(group,[&](auto i) {
+                    return std::ranges::equal(Mask(previous.input,i),Mask(current.input,i));
+                })) {
+                restore(previous.output);
+                return;
+            }
+            if (!Project(rows,group)) restore(current.input);
+        });
+        current.output=rows;
+        previous=std::move(current);
     }
 };
 
+ApproachSupports::Occupancy::Occupancy(const ApproachSupports& table,const Domain& physical)
+    : table_(table),free_(physical)
+{
+    if (!table.hasExclusive_) return;
+    // A prefix can remove options but cannot create a new conflict.
+    // Build the affected components once per window. Only protect a
+    // joint completion that existed before the edit. A pre-existing
+    // shortage elsewhere must not veto every local withdrawal.
+    Solver(table,true).Components(free_,[&](const Group& group) {
+        if (!Fits(group)) return;
+        if (groupOf_.empty()) groupOf_.resize(table.ports_.size());
+        groups_.push_back(group);
+        for (auto i : group) groupOf_[i]=groups_.size();
+    });
+}
+
+bool ApproachSupports::Occupancy::Fits(const Group& group) const
+{
+    // Two competing mouths need just one live pair. Avoid allocating
+    // a search graph for this common case.
+    if (group.size()==2) {
+        const auto i=group[0],j=group[1];
+        const auto& port=table_.ports_[i];
+        const auto& peer=table_.ports_[j];
+        const auto& edge=*std::ranges::find(port.arcs,j,&Arc::peer);
+        for (std::size_t a=0;a<port.count;++a) if (table_.Has(free_,i,a))
+            for (std::size_t w=0;w<peer.Words();++w)
+                if (edge.rows[a*peer.Words()+w]&free_[peer.offset+w]) return true;
+        return false;
+    }
+    Solver solver(table_,true);
+    auto rows=free_;
+    if (!solver.Propagate(rows,group)) return false;
+    auto supported=table_.Empty();
+    return solver.Witness(rows,group,supported);
+}
+
+bool ApproachSupports::Occupancy::Feasible()
+{
+    if (!feasible_ || groups_.empty()) return feasible_;
+    std::size_t last=0;
+    for (;checked_<trail_.size();++checked_) {
+        const auto id=groupOf_[trail_[checked_].port];
+        if (!id || id==last) continue;
+        ++checks_;
+        if (!Fits(groups_[id-1])) {
+            ++blocks_;
+            feasible_=false;
+            return false;
+        }
+        last=id;
+    }
+    return true;
+}
+
 void ApproachSupports::Filter(Domain& live) const
 {
-    Solver(*this).Run(live);
+    if (live==previous_.input) live=previous_.output;
+    else Solver(*this).Run(live);
 }
 }

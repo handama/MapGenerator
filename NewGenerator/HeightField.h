@@ -124,6 +124,7 @@ struct MapSymmetry {
         return count ? count : order;
     }
     std::vector<int> Fronts(std::span<const Contour> rims) const;
+    void LinkThroughBanks(const std::map<int,const Contour*>& banks);
     bool Enabled() const { return order>1; }
     bool Exact() const { return 4%order==0; }
     bool Reflection() const { return Enabled() && transform!=Transform::Center && transform!=Transform::Rotate; }

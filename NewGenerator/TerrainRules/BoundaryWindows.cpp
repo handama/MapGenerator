@@ -350,9 +350,19 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         for (auto point : exits) suffix.emplace(point,editable.size());
     }
     const auto goal=past<editable.size() ? editable[past].Start() : (target ? *target : Point{});
-    const auto lowerBound=[&](Point v) {
-        return freeGuide && target && exits.size()==1 && exits.contains(*target)
-            ? std::abs(v.x-goal.x)+std::abs(v.y-goal.y) : 0;
+    // Every step outside the bounding box of the retained guide
+    // pays the full deviation price. Count only the steps required
+    // to get back to the box, even if the real attachment is farther.
+    auto lo=goal,hi=goal;
+    if (freeGuide) for (const auto e : editable) for (auto p : {e.Start(),e.End()}) {
+        lo.x=std::min(lo.x,p.x); lo.y=std::min(lo.y,p.y);
+        hi.x=std::max(hi.x,p.x); hi.y=std::max(hi.y,p.y);
+    }
+    bool priceExcursion=false;
+    const auto lowerBound=[&](Point v) -> std::uint64_t {
+        if (!freeGuide || !target || exits.size()!=1 || !exits.contains(*target)) return 0;
+        const int outside=std::max({lo.x-v.x,0,v.x-hi.x})+std::max({lo.y-v.y,0,v.y-hi.y});
+        return std::abs(v.x-goal.x)+std::abs(v.y-goal.y)+(priceExcursion ? preferred.size()*outside : 0);
     };
     // For an editable guide minimize newly introduced edges, then
     // length. A shortcut across a long bend must not erase an intact
@@ -380,18 +390,26 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     // exact reduced word and final incidence checks still apply.
     const bool pricedContacts=cover && !editable.empty() && (exactWord ||
         (!movable.empty() && entries.size()==1 && exits.size()==1 &&
-        cover->RequiresReturn(editable.front().Start(),editable.back().End())));
+        (cover->RequiresReturn(editable.front().Start(),editable.back().End()) ||
+            std::ranges::any_of(editable,[&](RimEdge edge){return !edgeAccepted(edge);}))));
     const auto contactPrice=exactWord ? deviation : withdraw*editable.size();
     const auto measureContacts=[&]() {
-        std::deque<std::pair<Point,std::size_t>> open;
-        for (const auto& terminal : suffix) open.emplace_back(terminal.first,0);
+        // FIFO within a single contact count. Pushing every free step
+        // to the front can walk the perimeter of a whole open face
+        // before noticing a prefix one step from a different suffix.
+        // Finish the cheaper layer before taking a paid edge. Only
+        // distances strictly below the first prefix cost are observed.
+        std::deque<Point> open,paid;
+        std::size_t cost=0;
+        for (const auto& terminal : suffix) open.push_back(terminal.first);
         // This 0-1 BFS is on physical vertices, not on winding states.
         // Stop at the cheapest possible entry into the intact prefix.
         // A short guide can still sit behind a long separating arm. A
         // truncated bound of zero would make every winding on the near
         // side look cheaper than the first unavoidable contact.
-        while (!open.empty()) {
-            const auto [p,cost]=open.front();
+        while (!open.empty() || !paid.empty()) {
+            if (open.empty()) { open.swap(paid); ++cost; }
+            const auto p=open.front();
             if (prefix.contains(p)) {
                 contactFloor=cost;
                 break;
@@ -403,8 +421,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
                 const RimEdge edge{p-RimEdge{{},facing}.End(),facing};
                 const auto before=edge.Start();
                 if (remaining.contains(before) || !edgeAccepted(edge)) continue;
-                if (inside && !isMovable(before)) open.emplace_back(before,cost+1);
-                else open.emplace_front(before,cost);
+                (inside && !isMovable(before) ? paid : open).push_back(before);
             }
         }
         return !open.empty();
@@ -629,9 +646,10 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         // them lazily without restarting the search or creating nodes.
         if (deferredBound && traceNodes.size()>=initialPool) {
             deferredBound=false;
+            priceExcursion=true;
             if (!measureContacts()) return disconnected(traceNodes.size());
         }
-        if (pricedContacts && contactFloor) {
+        if (priceExcursion) {
             const auto revised=estimateCost(length,state.point);
             if (estimate<revised) {
                 pending.emplace(revised,length,state,node);
@@ -813,23 +831,43 @@ bool SealedFaceSeparation(const MapDomain& domain,std::span<const RimEdge> guide
         ++crossings[e];
         --crossings[{e.Low(),e.outward^2}];
     }
-    if (crossings.empty()) return false;
-    std::map<Point,int> value;
+    // Only the endpoints of a nonzero crossing need four signed
+    // increments. Give other cells the shared zero row. Unreachable
+    // components have no witness and never enter the queue.
+    if (std::ranges::none_of(crossings,[](const auto& step){return step.second!=0;})) return false;
+    if (std::ranges::all_of(witnesses,[&](Point p){return p==witnesses.front();})) return false;
+    constexpr int unseen=std::numeric_limits<int>::min();
+    struct Label { int value; std::size_t incident; };
+    std::vector<Label> cells(std::size_t(domain.Extent())*domain.Extent(),{unseen,0});
+    std::vector<std::array<int,4>> weights(1);
+    for (const auto& [e,amount] : crossings) if (amount) {
+        auto& at=cells[domain.Index(e.high)];
+        if (!at.incident) {
+            at.incident=weights.size();
+            weights.emplace_back();
+        }
+        weights[at.incident][e.outward]=amount;
+    }
     std::vector<Point> queue;
-    for (auto p : witnesses) if (value.emplace(p,0).second) queue.push_back(p);
-    if (queue.size()<2) return false;
+    for (auto p : witnesses) if (domain.Contains(p)) {
+        auto& at=cells[domain.Index(p)];
+        if (at.value!=unseen) continue;
+        at.value=0;
+        queue.push_back(p);
+    }
     for (std::size_t i=0;i<queue.size();++i) {
         const auto p=queue[i];
-        const int current=value.at(p);
+        const auto here=cells[domain.Index(p)];
         for (int dir=0;dir<4;++dir) {
             const RimEdge edge{p,dir};
-            const auto crossing=crossings.find(edge);
-            const int expected=current+(crossing==crossings.end() ? 0 : crossing->second);
-            const auto found=value.find(edge.Low());
-            if (found!=value.end() && found->second==expected) continue;
-            if (crossing==crossings.end() && !sealed(edge)) continue;
-            if (found!=value.end()) return true;
-            value.emplace(edge.Low(),expected);
+            if (!domain.Contains(edge.Low())) continue;
+            const int delta=weights[here.incident][dir];
+            const int expected=here.value+delta;
+            auto& next=cells[domain.Index(edge.Low())];
+            if (next.value==expected) continue;
+            if (!delta && !sealed(edge)) continue;
+            if (next.value!=unseen) return true;
+            next.value=expected;
             queue.push_back(edge.Low());
         }
     }
@@ -843,6 +881,60 @@ std::vector<RimEdge> JoinGuideEnds(const std::set<Point>& entries,const std::set
         [](auto&,RimEdge){},nullptr,nullptr,exits.size()==1 ? &*exits.begin() : nullptr,0,movable,{},nullptr,maximumLength);
 }
 
+static bool OnMapPerimeter(const MapDomain& domain,Point vertex)
+{
+    for (const auto d : {Point{0,0},Point{-1,0},Point{0,-1},Point{-1,-1}})
+        if (!domain.Contains(vertex+d)) return true;
+    return false;
+}
+
+bool RetainedArc::Separates(const MapDomain& domain,std::span<const RimEdge> guide) const
+{
+    if (guide.empty() || vertices.empty()) return false;
+    const auto start=guide.front().Start(),finish=guide.back().End();
+    // TraceArc may slide a terminal on the rim or choose a loop's
+    // opening. Only two distinct, fixed interior joints are a proof.
+    if (start==finish || OnMapPerimeter(domain,start) || OnMapPerimeter(domain,finish))
+        return false;
+
+    // An intact guide witnesses connectivity in the relaxed graph.
+    if (std::ranges::none_of(guide,[&](RimEdge e) {
+        const auto p=e.End();
+        return p!=start && p!=finish && vertices.contains(p);
+    })) return false;
+
+    // Every legal seam is a four-neighbour walk avoiding the retained
+    // vertices except for the two joints. Ignore direction, frames and
+    // footprints, and allow even a shortcut through the entire exterior.
+    // Stop each wave when it first reaches that common exterior.
+    enum : unsigned char { Free, First, Last, Held };
+    std::vector<unsigned char> marked(std::size_t(domain.Extent())*domain.Extent(),Free);
+    for (auto p : vertices) if (domain.Contains(p)) marked[domain.Index(p)]=Held;
+    marked[domain.Index(start)]=First;
+    marked[domain.Index(finish)]=Last;
+    unsigned char escaped=Free;
+    std::vector<Point> queue{start,finish};
+    for (std::size_t i=0;i<queue.size();++i) {
+        const auto p=queue[i];
+        const auto side=marked[domain.Index(p)];
+        if (side==escaped) continue;
+        for (auto step : Direction) {
+            const auto next=p+step;
+            if (!domain.Contains(next)) {
+                if (escaped!=Free) return false;
+                escaped=side;
+                break;
+            }
+            auto& other=marked[domain.Index(next)];
+            if (other==Held || other==side) continue;
+            if (other!=Free) return false;
+            other=side;
+            queue.push_back(next);
+        }
+    }
+    return true;
+}
+
 static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const RimEdge> original,
     std::span<const RimEdge> guide,std::span<const Point> footprint,const BoundaryEdgeSupport& supports,
     const std::set<Point>& retained,const BoundaryFrames* art,
@@ -852,11 +944,7 @@ static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const Rim
     if (capped) *capped=false;
     if (guide.empty()) return {};
     const auto start=guide.front().Start(), finish=guide.back().End();
-    const auto perimeter=[&](Point vertex) {
-        for (const auto delta : {Point{0,0},Point{-1,0},Point{0,-1},Point{-1,-1}})
-            if (!domain.Contains(vertex+delta)) return true;
-        return false;
-    };
+    const auto perimeter=[&](Point vertex) { return OnMapPerimeter(domain,vertex); };
     // A movable end follows the visible terminal image, in any
     // orientation. Retained and interior joints stay exact.
     const auto terminals=[&](Point source,bool first) {
@@ -898,9 +986,13 @@ static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const Rim
     const auto entries=terminals(start,true),exits=terminals(finish,false);
     std::set<Point> originalContacts;
     for (const auto edge : original) if (perimeter(edge.Start())) originalContacts.insert(edge.Start());
+    // The diamond is a retained boundary. Only an actual exposed end
+    // may slide on it. A new contact in an interior window cuts one
+    // containing face into two even if no native frames overlap.
+    const bool exposedEnd=art && start!=finish && (perimeter(start) || perimeter(finish));
     const auto allowed=[&](Point vertex) {
         return entries.contains(vertex) || exits.contains(vertex) || (!retained.contains(vertex)
-            && (art || !perimeter(vertex) || originalContacts.contains(vertex)));
+            && (exposedEnd || !perimeter(vertex) || originalContacts.contains(vertex)));
     };
     const auto accepts=[&](const RimEdge& edge) {
         return allowed(edge.Start()) && allowed(edge.End()) && supports(edge);
@@ -1075,6 +1167,90 @@ bool ProjectedArc::PreservesRetainedTurns(std::span<const RimEdge> source,
     });
 }
 
+// A ring of native contacts can bound a face that the centre line
+// never enters. At fill time that ring owns its interior. If it faces
+// the connected layer but all its frames are across the physical arc,
+// the new face would have only diagonal contact (or none) with that
+// layer. Prove this only within the current chain and its two mates.
+static bool SealsSeparateFace(const MapDomain& domain,const TerrainDraft& fixed,
+    const BoundaryProfile& profile,std::size_t id,std::span<const RimEdge> edges,
+    const RetainedArc& retained,std::span<const Point> contacts,const auto& frameAt)
+{
+    const int side=profile.connectedLayer;
+    if (side<0 || contacts.empty()) return false;
+    // At a convex turn the two outside cells have only two common
+    // neighbours. One belongs to the opposite face. If the other lies
+    // beyond the diamond, the connected side ends at a point contact.
+    const auto insideTurn=[&](RimEdge e) {return side==BoundaryProfile::LeftLayer ? e.high : e.Low();};
+    const auto outsideTurn=[&](RimEdge e) {return side==BoundaryProfile::LeftLayer ? e.Low() : e.high;};
+    const auto clipped=[&](RimEdge a,RimEdge b) {
+        if (a.End()!=b.Start() || insideTurn(a)!=insideTurn(b)) return false;
+        const auto p=outsideTurn(a),q=outsideTurn(b);
+        return domain.Contains(p) && domain.Contains(q) && !domain.Contains(p+q-insideTurn(a));
+    };
+    for (std::size_t i=1;i<edges.size();++i) if (clipped(edges[i-1],edges[i])) return true;
+    for (auto e : {edges.front(),edges.back()}) if (domain.Bounds().PerimeterCell(outsideTurn(e))) {
+        for (const auto& peer : retained.edges)
+            if ((clipped(peer,e) || clipped(e,peer)) && retained.vertices.contains(peer.Start()) &&
+                retained.vertices.contains(peer.End())) return true;
+    }
+    Point lo=contacts.front(),hi=lo;
+    for (auto at : contacts) {
+        lo.x=std::min(lo.x,at.x); lo.y=std::min(lo.y,at.y);
+        hi.x=std::max(hi.x,at.x); hi.y=std::max(hi.y,at.y);
+    }
+    const auto inside=[&](Point p) {
+        return p.x>lo.x && p.x<hi.x && p.y>lo.y && p.y<hi.y && domain.Contains(p);
+    };
+    const auto faces=[&](const BoundaryFrameClaim& f,Point p,int d) {
+        return f.frame && f.shape && f.contour==id &&
+            profile.ContactSide(*f.shape,*f.frame,p-f.frame->offset,p+Direction[d],d)==side;
+    };
+    std::map<Point,Point> components;
+    std::vector<Point> cells;
+    const auto sealed=[&](Point start) {
+        cells.assign(1,start);
+        components.emplace(start,start);
+        for (std::size_t i=0;i<cells.size();++i) {
+            const auto p=cells[i];
+            const auto at=domain.Index(p);
+            if ((!fixed.clearLandings.empty() && fixed.clearLandings[at]) ||
+                (!fixed.boundaryFrames.empty() && fixed.boundaryFrames[at])) return false;
+            for (int d=0;d<4;++d) {
+                const auto q=p+Direction[d];
+                if (!domain.Contains(q)) return false;
+                const auto peer=frameAt(q);
+                if (peer.frame) {
+                    if (!faces(peer,q,d^2)) return false;
+                } else {
+                    if (!inside(q)) return false;
+                    const auto [it,fresh]=components.emplace(q,start);
+                    if (fresh) cells.push_back(q);
+                    else if (it->second!=start) return false;
+                }
+            }
+        }
+        // No trace may intervene between the starting frame and any
+        // other frame of this pocket. Otherwise their sides can differ.
+        const auto contains=[&](Point p) {
+            const auto it=components.find(p);
+            return it!=components.end() && it->second==start;
+        };
+        const auto touches=[&](RimEdge e) { return contains(e.high) || contains(e.Low()); };
+        return std::ranges::none_of(edges,touches) && std::ranges::none_of(retained.edges,touches);
+    };
+    for (auto e : edges) {
+        const auto outside=side==BoundaryProfile::LeftLayer ? e.high : e.Low();
+        const auto frame=frameAt(outside);
+        for (int d=0;d<4;++d) {
+            const auto p=outside+Direction[d];
+            if (inside(p) && !components.contains(p) && !frameAt(p).frame && faces(frame,outside,d) && sealed(p))
+                return true;
+        }
+    }
+    return false;
+}
+
 std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const TerrainDraft& fixed,
     std::span<const Contour> contours,std::size_t id,std::span<const RimEdge> original,std::span<const RimEdge> guide,
     const BoundaryFrames& incoming,const BoundaryFrameLookup& remaining,const RetainedArc& retained,
@@ -1151,6 +1327,8 @@ std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const Terra
         &searchCapped);
     if (edges.empty()) return reject(searchCapped ? "native edge trace search capped before a passage was found"
         : "no continuous native edge trace");
+    if (SealsSeparateFace(domain,fixed,profile,id,edges,retained,contacts,frameAt))
+        return reject("native contacts isolated a connected face");
     // Compare the reduced crossing word of the two directed arcs.
     // An arm may bend freely or double back across a cut. Sweeping a
     // source or separating the branches of a junction changes the word.

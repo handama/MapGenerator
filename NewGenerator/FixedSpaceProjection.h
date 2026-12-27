@@ -139,8 +139,21 @@ struct FixedSpaceProjection {
         return UnionRegionSpans(std::move(shifts));
     }
 
-    static int Boundary(const Spans& blocked,Point axis,int sign) {
-        int n=0;
+    // An outside turn spans both contact faces plus the flat apron.
+    // Only real surface bodies compete for this optional room.
+    static constexpr int TurnReach=2+FlatApronReach;
+    Spans TurnOffsets(const MapDomain& map,const FixedSpace& space) const {
+        if (space.room.flatArms.empty() || solid.empty()) return {};
+        std::set<Point> turns;
+        for (auto p:space.room.flatArms)
+            VisitClearanceVicinity(map,p,[&](Point q){turns.insert(q);},TurnReach);
+        Spans offsets;
+        Exclude(offsets,turns,solid);
+        return UnionRegionSpans(std::move(offsets));
+    }
+
+    static int Boundary(const Spans& blocked,Point axis,int sign,int first=0) {
+        int n=sign*first;
         while (Covers(blocked,{n*axis.x,n*axis.y})) n+=sign;
         return n;
     }
@@ -151,8 +164,22 @@ struct FixedOffsets {
     const FixedSpace& space;
     std::vector<RegionSpan> columns{};
 
+    // Along either axis the diamond has the same inclusive cross
+    // section. Intersect the socket windows before projecting obstacles.
+    // A clear origin outside one window is not a usable boundary.
+    int SocketInset(MapBounds bounds,Point travel) const {
+        int first=0;
+        for (const auto* cells : {&space.sockets,&space.socketPeers}) for (auto p : *cells) {
+            const auto [lo,hi]=bounds.AxisRange(travel.x ? p.y : p.x);
+            const int at=travel.x ? p.x : p.y;
+            first=std::max(first,travel.x+travel.y>0 ? lo-at : at-hi);
+        }
+        return first;
+    }
+
     template<class Allows>
-    std::optional<Point> Project(Point axis,int sign,bool fixedWall,const Allows& allows) {
+    std::optional<Point> Project(Point axis,int sign,bool fixedWall,const Allows& allows,
+        std::optional<MapBounds> bounds={}) {
         // Project to a side of the connected forbidden interval.
         // A fixed wall has only one transverse station. Otherwise
         // the nearest point can be a corner between two obstacles.
@@ -168,7 +195,8 @@ struct FixedOffsets {
             distance=key;
             best=d;
         };
-        const int offset=FixedSpaceProjection::Boundary(rows,axis,sign);
+        const int first=bounds ? SocketInset(*bounds,{axis.x*sign,axis.y*sign}) : 0;
+        const int offset=FixedSpaceProjection::Boundary(rows,axis,sign,first);
         const Point shift{axis.x*offset,axis.y*offset};
         admit(shift);
         // An approach can overlap itself during translation. Keep

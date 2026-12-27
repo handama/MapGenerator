@@ -1,4 +1,5 @@
 #include "GroundBridge.h"
+#include "BankLinks.h"
 #include "PassageOrder.h"
 #include "PassageBenefit.h"
 #include "RampPlan.h"
@@ -16,6 +17,32 @@
 #include <sstream>
 
 using namespace NewGenerator;
+
+static void CheckBankSocketRoom()
+{
+    for (const auto step : {Point{1,0},Point{0,1}}) {
+        const Point start{17,15},end=start+Point{22*step.x,22*step.y};
+        const auto bank=BankSocketRoom::Project({start,end,1,2,22});
+        const Point d{step.x*BankApproach::Setback,step.y*BankApproach::Setback};
+        if (bank.first!=start-d || bank.last!=end+d)
+            throw std::logic_error("bank projection missed its dry setback");
+        for (const auto vertex : {start,end,Point{1,5}}) {
+            std::vector<RegionSpan> spans;
+            bank.ExcludeOffsets(vertex,spans);
+            for (int y=-12;y<=12;++y) for (int x=-12;x<=12;++x) {
+                const auto p=vertex+Point{x,y};
+                const auto near=[&](Point q) {
+                    return std::max(std::abs(q.x-p.x),std::abs(q.y-p.y))<=CliffPortApproach+2;
+                };
+                const bool blocked=std::ranges::any_of(spans,[&](auto s) {
+                    return s.y==y && s.first<=x && x<s.past;
+                });
+                if (blocked!=(near(bank.first) || near(bank.last)) || blocked!=bank.Contains(p))
+                    throw std::logic_error("projected and physical bank clearances disagree");
+            }
+        }
+    }
+}
 
 static void CheckSingleConnectorBound()
 {
@@ -818,6 +845,7 @@ static void CheckBridgeRows()
 int main()
 try
 {
+    CheckBankSocketRoom();
     CheckBridgeRows();
     CheckTeamRelayLinks();
     CheckJointPassageOrder();
@@ -862,6 +890,35 @@ try
     const BridgeSpan deck{{77,78},{88,78},0};
     const auto first=deck.At(-1),last=deck.At(deck.Length()+1);
     const auto require=[](bool ok) { if (!ok) throw std::runtime_error("travel classification"); };
+    // An elevated shortcut consumes the last three ground cells of a
+    // valley. A two-cell foundation leaves a detour on either axis.
+    for (const bool alongX : {false,true}) {
+        const auto at=[&](int x,int y) { return Point{82,82}+(alongX ? Point{x,y} : Point{y,x}); };
+        const BridgeSpan raised{at(-2,0),at(2,0),4,false,true};
+        std::vector<int> floor(map.Extent()*map.Extent(),MapDomain::Outside);
+        for (int x=-1;x<=1;++x) for (int y=-4;y<=4;++y) floor[map.Index(at(x,y))]=0;
+        const auto a=at(-3,0),b=at(3,0),u=at(0,-4),v=at(0,4);
+        floor[map.Index(a)]=floor[map.Index(b)]=4;
+        LocalWalkGraph terrain(map,floor,{});
+        raised.Attach(terrain);
+        require(terrain.Measure(a,b).length==6 && terrain.Measure(u,v).length==8);
+        terrain.ExcludeFoundations({at(-1,0),at(0,0)});
+        require(terrain.Measure(u,v).length==10);
+        terrain.ExcludeFoundations({at(1,0)});
+        require(terrain.Measure(a,b).length==6 && terrain.Measure(u,v).status==Status::Disconnected);
+
+        HeightField plan(84,84);
+        DescribeRegionLevels({{}},plan);
+        LocalWalkGraph survey(plan,CurveRegionValues{},{});
+        std::vector<Point> wall;
+        for (int x=-81;x<plan.Extent()-82;++x)
+            if (x && plan.Contains(at(x,0))) wall.push_back(at(x,0));
+        survey.ExcludeFoundations(std::move(wall));
+        require(survey.Measure(u,v).length==8);
+        survey.ExcludeFoundations({at(0,0)});
+        require(survey.Measure(u,v).status==Status::Disconnected);
+    }
+    std::cout<<"PASS elevated span and lower valley, two axes, survey and final floors\n";
     // The north-west pocket of 2754504383, with the actual six surviving
     // ground cells. Each removed frame alone is harmless. The whole set
     // must be rejected atomically, yet a single outlet is sufficient.

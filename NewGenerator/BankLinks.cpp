@@ -11,8 +11,70 @@
 
 namespace NewGenerator
 {
+static BankNetwork MainlandBanks(const MapDomain& map,std::span<const LakeIsland> islands,
+    const std::function<BoundarySurfaceCell(Point)>& surface,BankNetwork::Coast coast)
+{
+    using Rows=BankNetwork::Rows;
+    BankNetwork network;
+    Rows floor;
+    for (int y=1;y<map.Extent();++y) {
+        const auto [lo,hi]=map.AxisRange(y);
+        int first=lo;
+        for (int x=lo;x<=hi;++x) {
+            const auto cell=surface({x,y});
+            if (!cell.waterOwner && map.InsideLocalSize({x,y},cell.level)) continue;
+            if (first<x) floor.push_back({y,first,x});
+            first=x+1;
+        }
+        if (first<=hi) floor.push_back({y,first,hi+1});
+    }
+    const int minimum=map.MainlandArea();
+    std::vector<Rows> objectives;
+    for (const auto& island : islands)
+        objectives.push_back(RegionInterior({island.rim},map.Extent()));
+    for (auto& part : RegionComponents(floor)) {
+        const int area=RegionArea(map,part);
+        if (area<minimum) {
+            // Native shore frames may move the dry edge into the first
+            // row of water. Survey a crossing before those banks grow
+            // into mainland. Never add the fringe to the actual bank.
+            if (coast==BankNetwork::Coast::Actual || area*5<minimum) continue;
+            std::set<Point> fringe;
+            const auto count=[&](Point p) {
+                if (!map.Contains(p)) return;
+                const auto cell=surface(p);
+                if (cell.waterOwner && map.InsideLocalSize(p,cell.level)) fringe.insert(p);
+            };
+            for (auto row:part) {
+                count({row.first-1,row.y});
+                count({row.past,row.y});
+                for (int x=row.first;x<row.past;++x) {
+                    count({x,row.y-1});
+                    count({x,row.y+1});
+                }
+            }
+            if (area+int(fringe.size())<minimum) continue;
+        }
+        // A registered lake objective is an isolated goal, not a shore
+        // that must join the mainland. When it exceeds MainlandArea it
+        // still sits beyond bridge reach and must not demand a crossing.
+        const bool objective=std::ranges::any_of(objectives,[&](const Rows& spans) {
+            int shared=0;
+            for (auto row : part) for (auto other : spans) if (row.y==other.y) {
+                const int lo=std::max(row.first,other.first),hi=std::min(row.past,other.past);
+                if (hi>lo) shared+=hi-lo;
+            }
+            return 2*shared>=area;
+        });
+        if (objective) continue;
+        network.land.push_back(std::move(part));
+        network.group.push_back(1);
+    }
+    return network;
+}
+
 BankNetwork BankNetwork::Survey(const MapDomain& map,const WaterPlan& water,
-    const std::function<BoundarySurfaceCell(Point)>& surface)
+    const std::function<BoundarySurfaceCell(Point)>& surface,Coast coast)
 {
     BankNetwork network;
     if (!water.primary.empty()) {
@@ -21,40 +83,7 @@ BankNetwork BankNetwork::Survey(const MapDomain& map,const WaterPlan& water,
             network.group.push_back(water.settlement.coasts.at(i).link);
         }
     } else if ((Connectivity::Main(water.settlement.connectivity) || water.NeedsBankLink(map)) && !water.regions.empty()) {
-        Rows floor;
-        for (int y=1;y<map.Extent();++y) {
-            const auto [lo,hi]=map.AxisRange(y);
-            int first=lo;
-            for (int x=lo;x<=hi;++x) {
-                const auto cell=surface({x,y});
-                if (!cell.waterOwner && map.InsideLocalSize({x,y},cell.level)) continue;
-                if (first<x) floor.push_back({y,first,x});
-                first=x+1;
-            }
-            if (first<=hi) floor.push_back({y,first,hi+1});
-        }
-        const int minimum=map.MainlandArea();
-        std::vector<Rows> objectives;
-        for (const auto& island : water.islands)
-            objectives.push_back(RegionInterior({island.rim},map.Extent()));
-        for (auto& part : RegionComponents(floor)) {
-            const int area=RegionArea(map,part);
-            if (area<minimum) continue;
-            // A registered lake objective is an isolated goal, not a shore
-            // that must join the mainland. When it exceeds MainlandArea it
-            // still sits beyond bridge reach and must not demand a crossing.
-            const bool objective=std::ranges::any_of(objectives,[&](const Rows& spans) {
-                int shared=0;
-                for (auto row : part) for (auto other : spans) if (row.y==other.y) {
-                    const int lo=std::max(row.first,other.first),hi=std::min(row.past,other.past);
-                    if (hi>lo) shared+=hi-lo;
-                }
-                return 2*shared>=area;
-            });
-            if (objective) continue;
-            network.land.push_back(std::move(part));
-            network.group.push_back(1);
-        }
+        return MainlandBanks(map,water.islands,surface,coast);
     }
     return network;
 }
@@ -255,30 +284,35 @@ void AssignReachableTeams(WaterPlan& plan,std::span<const BankApproach> choices)
 }
 }
 
+static std::span<const Contour> CurrentIslandRims(const MapDomain& map,const WaterPlan& plan,const PrimaryIsland& island)
+{
+    // A macro bend may move past the original coast by more than
+    // the depth of a landing. Keep the original identity, but use
+    // the current closed guide wherever that identity is unambiguous.
+    std::span<const Contour> land=island.rims;
+    if (map.symmetry.Enabled()) {
+        const auto current=[&](const Contour& rim) {
+            const auto ring=std::span(&rim,1);
+            if (!rim.closed || !Covers(ring,island.center) || TwiceDirectedArea(rim.Edges())<=0) return false;
+            if (std::ranges::any_of(plan.primary,[&](const auto& other) {
+                return &other!=&island && Covers(ring,other.center);
+            })) return false;
+            land=ring;
+            return true;
+        };
+        // Fixed sockets split a guide into open arcs. The region
+        // still owns the closed boundary through those same sockets.
+        if (!std::ranges::any_of(plan.shores,current))
+            for (const auto& region : plan.regions) if (std::ranges::any_of(region.rims,current)) break;
+    }
+    return land;
+}
+
 CurveRegionValues IslandBankValues(const MapDomain& map,const WaterPlan& plan)
 {
     std::vector<CurveRegionSource> sources;
     for (const auto& island : plan.primary) {
-        // A macro bend may move past the original coast by more than
-        // the depth of a landing. Keep the original identity, but use
-        // the current closed guide wherever that identity is unambiguous.
-        std::span<const Contour> land=island.rims;
-        if (map.symmetry.Enabled()) {
-            const auto current=[&](const Contour& rim) {
-                const auto ring=std::span(&rim,1);
-                if (!rim.closed || !Covers(ring,island.center) || TwiceDirectedArea(rim.Edges())<=0) return false;
-                if (std::ranges::any_of(plan.primary,[&](const auto& other) {
-                    return &other!=&island && Covers(ring,other.center);
-                })) return false;
-                land=ring;
-                return true;
-            };
-            // Fixed sockets split a guide into open arcs. The region
-            // still owns the closed boundary through those same sockets.
-            if (!std::ranges::any_of(plan.shores,current))
-                for (const auto& region : plan.regions) if (std::ranges::any_of(region.rims,current)) break;
-        }
-        sources.push_back({int(sources.size()+1),land});
+        sources.push_back({int(sources.size()+1),CurrentIslandRims(map,plan,island)});
     }
     return CurveRegionValues(map.Extent(),sources);
 }
@@ -946,21 +980,13 @@ bool DivideCrossings(const HeightField& map,WaterPlan& plan,const BankAction& pe
 // approaches. Derive two rounded landing noses on the original oriented
 // axis. Reserve the three dry lanes through the macro edit. In particular,
 // a coast close to a corner can move along either axis without a dog-leg.
-bool ExtendLandings(const HeightField& map,WaterPlan& plan)
+static void ProjectLandings(std::span<BankApproach> sites,bool strait,
+    std::map<int,std::vector<RegionSpan>>& additions,std::vector<Point>& fixed)
 {
-    std::map<int,std::vector<RegionSpan>> additions;
-    std::vector<Point> fixed;
     constexpr int apron=BankApproach::Apron;
     constexpr int shoulder=BankApproach::HalfWidth;
-    // A close pair of opposite capes can leave the native two- or
-    // three-cell throat with at most one shoulder of growth per bank.
-    // Keep a separate full-width crossing and the same rounded aprons.
-    // The later shallow survey still has to bind all four bank ports.
-    const auto narrow=std::ranges::min_element(plan.approaches,{},&BankApproach::length);
-    const bool strait=plan.ExtraIslandDecks(map) && plan.approaches.size()>1 &&
-        map.symmetry.Reflection() && plan.regions.size()==1 && plan.regions.front().course.empty() &&
-        !narrow->highway && narrow->slack==shoulder && narrow->length<=4+2*shoulder;
-    for (auto& axis : plan.approaches) {
+    const auto narrow=std::ranges::min_element(sites,{},&BankApproach::length);
+    for (auto& axis : sites) {
         // Allow one shoulder at each end for the difference between a
         // nominal endpoint and the final three parallel native banks.
         const int need=axis.length>SingleWaterGap ? axis.length-(SingleWaterGap-2*shoulder) : 0;
@@ -1000,12 +1026,30 @@ bool ExtendLandings(const HeightField& map,WaterPlan& plan)
         if (right) nose(axis.to,axis.b,-right);
         axis.length-=left+right;
     }
+}
+
+bool ExtendLandings(const HeightField& map,WaterPlan& plan)
+{
+    std::map<int,std::vector<RegionSpan>> additions;
+    std::vector<Point> fixed;
+    constexpr int shoulder=BankApproach::HalfWidth;
+    // A close pair of opposite capes can leave the native two- or
+    // three-cell throat with at most one shoulder of growth per bank.
+    // Keep a separate full-width crossing and the same rounded aprons.
+    // The later shallow survey still has to bind all four bank ports.
+    const auto narrow=std::ranges::min_element(plan.approaches,{},&BankApproach::length);
+    const bool strait=plan.ExtraIslandDecks(map) && plan.approaches.size()>1 &&
+        map.symmetry.Reflection() && plan.regions.size()==1 && plan.regions.front().course.empty() &&
+        !narrow->highway && narrow->slack==shoulder && narrow->length<=4+2*shoulder;
+    ProjectLandings(plan.approaches,strait,additions,fixed);
     if (fixed.empty()) return false;
     auto& sea=plan.regions.front();
     for (auto& [id,rows] : additions) {
         auto& island=plan.primary.at(id-1);
         const auto caps=OutlineRegionSpans(UnionRegionSpans(std::move(rows)),true);
-        auto land=CombineRegionRims(island.rims,caps,RimOperation::Join);
+        // The axis was measured on the current coast. An old outline
+        // can leave a water gap behind a perfectly seated new landing.
+        auto land=CombineRegionRims(CurrentIslandRims(map,plan,island),caps,RimOperation::Join);
         if (land.size()!=1 || !land.front().closed)
             throw std::runtime_error("disconnected landing on island "+std::to_string(id));
         island.rims=std::move(land);
@@ -1032,10 +1076,9 @@ bool ExtendLandings(const HeightField& map,WaterPlan& plan)
     return true;
 }
 
-std::vector<BankApproach> SurveyBankAxes(const HeightField& map,const WaterPlan& plan,
+std::vector<BankApproach> SurveyBankAxes(const HeightField& map,const CurveRegionValues& coast,
     const CurveRegionValues& wet,std::span<const Contour> rims,int highways,bool bothDirections)
 {
-    const auto coast=IslandBankValues(map,plan);
     const auto source=[&](Point p) {
         if (!map.InsideLocalSize(p,0) || wet[map.Index(p)]) return 0;
         return coast[map.Index(p)];
@@ -1137,7 +1180,7 @@ void PlanRelayIslands(const HeightField& map,WaterPlan& plan,const CurveRegionVa
         const std::set<int> components(links.begin()+1,links.end());
         if (plan.approaches.size()+components.size()<plan.primary.size()) {
             const auto rims=std::span(plan.regions.front().rims).subspan(originalRims);
-            const auto candidates=SurveyBankAxes(map,plan,DescribeWaterOwners(map,plan),rims,0,true);
+            const auto candidates=SurveyBankAxes(map,IslandBankValues(map,plan),DescribeWaterOwners(map,plan),rims,0,true);
             const CrossingForest branches(links,candidates,plan.approaches);
             auto occupied=plan.approaches;
             const auto start=occupied.size();
@@ -1153,6 +1196,95 @@ void PlanRelayIslands(const HeightField& map,WaterPlan& plan,const CurveRegionVa
 }
 }
 
+static std::vector<BankApproach> MainlandAxes(const HeightField& map,const BankNetwork& banks,
+    const CurveRegionValues& wet,std::span<const Contour> rims)
+{
+    std::vector<std::vector<Contour>> parts;
+    std::vector<CurveRegionSource> sources;
+    for (const auto& rows : banks.land) {
+        parts.push_back(OutlineRegionSpans(rows,true));
+        sources.push_back({int(sources.size()+1),parts.back()});
+    }
+    const CurveRegionValues coast(map.Extent(),sources);
+    return SurveyBankAxes(map,coast,wet,rims,0,false);
+}
+
+void BankNetwork::CombineShortCrossings(const HeightField& map,const WaterPlan& water,const CurveRegionValues& wet)
+{
+    if (land.size()<2) return;
+    std::vector<Contour> rims;
+    for (const auto& region:water.regions)
+        rims.insert(rims.end(),region.rims.begin(),region.rims.end());
+    auto axes=MainlandAxes(map,*this,wet,rims);
+    std::erase_if(axes,[](const BankApproach& site){return site.length>SingleWaterGap;});
+    // Use all three lanes, dry approaches and mutually compatible heads.
+    // The crossing survey will still choose the physical bridges later.
+    CrossingForest forest(Labels(land.size()+1,1),axes);
+    if (forest.sites.empty()) return;
+    Labels groups(land.size()+1);
+    std::iota(groups.begin(),groups.end(),0);
+    for (const auto& site:forest.sites) {
+        const auto from=groups[site.from],to=groups[site.to];
+        std::ranges::replace(groups,from,to);
+    }
+    std::map<int,Rows> combined;
+    for (std::size_t i=0;i<land.size();++i) {
+        auto& rows=combined[groups[i+1]];
+        rows.insert(rows.end(),land[i].begin(),land[i].end());
+    }
+    land.clear();
+    for (auto& [id,rows]:combined) land.push_back(UnionRegionSpans(std::move(rows)));
+    group.resize(land.size());
+}
+
+void PlanMainlandLandings(const HeightField& map,std::span<ContactPlanner::Face> faces,
+    std::vector<RegionSpan>& clearings)
+{
+    // A basin clipped by the playable frame can split a continent just
+    // as effectively as a closed ring. Use the same physical three-lane
+    // survey and rounded landings before the shore is shaped. Interior
+    // pools with a single rim cannot disconnect the surrounding land.
+    if (std::ranges::all_of(faces,[&](const auto& face) {
+        return face.rims.size()==1 && std::ranges::all_of(face.rims.front().Edges(),
+            [&](auto e) { return map.InsideLocalSize(e.high,0); });
+    })) return;
+    std::vector<CurveRegionSource> bodies;
+    std::vector<Contour> rims;
+    for (const auto& face : faces) {
+        bodies.push_back({int(bodies.size()+1),face.rims});
+        rims.insert(rims.end(),face.rims.begin(),face.rims.end());
+    }
+    const CurveRegionValues wet(map.Extent(),bodies);
+    const auto banks=MainlandBanks(map,{},[&](Point p) {
+        return BoundarySurfaceCell{0,wet[map.Index(p)]};
+    },BankNetwork::Coast::Movable);
+    if (banks.land.size()<2) return;
+    const auto choices=MainlandAxes(map,banks,wet,rims);
+    CrossingForest forest(Labels(banks.land.size()+1,1),choices);
+    // Only borrow a bank apron. More distant crossings need an
+    // independently planned relay rather than a deep projecting cape.
+    std::erase_if(forest.sites,[](const auto& site) {
+        return site.length>SingleWaterGap+2*(BankApproach::Apron-BankApproach::HalfWidth);
+    });
+    std::map<int,std::vector<RegionSpan>> caps;
+    std::vector<Point> fixed;
+    ProjectLandings(forest.sites,false,caps,fixed);
+    if (fixed.empty()) return;
+    std::vector<RegionSpan> additions;
+    for (const auto& [id,rows] : caps)
+        additions.insert(additions.end(),rows.begin(),rows.end());
+    const auto noses=OutlineRegionSpans(UnionRegionSpans(std::move(additions)),true);
+    std::vector<std::vector<Contour>> adjusted;
+    for (const auto& face : faces) {
+        auto next=CombineRegionRims(face.rims,noses,RimOperation::Subtract,false);
+        if (next.size()!=face.rims.size()) return;
+        adjusted.push_back(std::move(next));
+    }
+    for (std::size_t i=0;i<faces.size();++i) faces[i].rims=std::move(adjusted[i]);
+    for (const auto p : fixed) clearings.push_back({p.y,p.x,p.x+1});
+    clearings=UnionRegionSpans(std::move(clearings));
+}
+
 // A prospective seat has three lanes and two deep, dry aprons. It is
 // measured from the directed coast before relief or highways can consume
 // the last crossing. This reserves bridge geometry only. The final span
@@ -1161,7 +1293,7 @@ void WaterPlan::SurveyApproaches(const HeightField& map,int highways,const BankS
 {
     if (!settlement.JoinsIslands()) return;
     const auto wet=DescribeWaterOwners(map,*this);
-    const auto choices=SurveyBankAxes(map,*this,wet,shores,highways,false);
+    const auto choices=SurveyBankAxes(map,IslandBankValues(map,*this),wet,shores,highways,false);
     if (trace) trace(*this,choices);
     std::vector<LandingGroup> groups;
     if (map.symmetry.Enabled() || std::ranges::any_of(primary,&PrimaryIsland::roadHub)) {

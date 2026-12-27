@@ -189,6 +189,25 @@ std::vector<RimEdge> WaveSection(std::span<const RimEdge> source,int offset,std:
     return result;
 }
 
+// Reversing a pair of perpendicular steps sweeps exactly the cell
+// shared by its two original faces. Opposite halves bend in opposite
+// directions without translating a complete strip of either terrace.
+static std::vector<RimEdge> StaggerElbows(std::span<const RimEdge> source,int side,const auto& movable)
+{
+    std::vector<RimEdge> bend(source.begin(),source.end());
+    for (std::size_t i=0;i+1<source.size();++i) {
+        const auto a=source[i],b=source[i+1];
+        if (a.outward%2==b.outward%2) continue;
+        const int turn=a.high==b.high ? 1 : -1;
+        if (turn!=(2*i<source.size() ? side : -side)) continue;
+        if (!movable(a.high) || !movable(a.Low()) || !movable(b.high) || !movable(b.Low())) continue;
+        bend[i]=FromCorner(a.Start(),(b.outward+1)%4);
+        bend[i+1]=FromCorner(bend[i].End(),(a.outward+1)%4);
+        ++i;
+    }
+    return bend;
+}
+
 std::vector<RimEdge> TaperSection(std::span<const RimEdge> source,Point normal,int offset,int peakPercent)
 {
     // A uniform translation of a window leaves a straight chord collinear
@@ -207,6 +226,39 @@ std::vector<RimEdge> TaperSection(std::span<const RimEdge> source,Point normal,i
         cursor=result.back().End();
     }
     JoinCorners(result,cursor,source.back().End(),true);
+    return result;
+}
+
+// One pair of perpendicular steps advances the same longitudinal
+// station on every parallel stair. Move both ends of a step pair in
+// this shared frame. A change of one unit normal to the stair leaves
+// two forward steps on one axis, so the joins cannot double back.
+static std::vector<RimEdge> ParallelCrests(std::span<const RimEdge> source,
+    const MapDomain& map,std::uint32_t seed)
+{
+    const auto start=source.front().Start();
+    const auto tangent=source[1].End()-start;
+    Point normal{-tangent.y,tangent.x};
+    const int middle=map.Width()+map.Height();
+    if ((middle-2*start.x)*normal.x+(middle-2*start.y)*normal.y<0) normal=Point{}-normal;
+    // The phase is a position in the drawing, independent of the tier
+    // and the index of the first visible edge. Leave both joins fixed.
+    constexpr int period=2*MapGenMacroTerrain::MaximumSimpleReach/3;
+    constexpr int rise=CliffPortApproach+1;
+    const int length=int(source.size())/2;
+    Point cursor=start;
+    std::vector<RimEdge> result;
+    result.reserve(source.size());
+    for (int i=1;i<=length;++i) {
+        const auto p=source[2*i-1].End();
+        const int u=p.x*tangent.x+p.y*tangent.y;
+        const int station=Station((u+2*map.Extent())/2+int(seed%period),period);
+        const int distance=std::abs(station-period/2);
+        const int height=std::clamp(period/2-distance-(period/2-rise)/2,0,std::min({rise,i,length-i}));
+        const Point q{p.x+normal.x*height,p.y+normal.y*height};
+        JoinCorners(result,cursor,q,source[2*i-2].outward%2==0);
+        cursor=q;
+    }
     return result;
 }
 
@@ -867,12 +919,13 @@ int ContourEditor::LayerAt(Point at) const
     return rules_.EditLayer(contour_,level,wet_ ? (*wet_)[ground_.Index(at)] : 0);
 }
 
-bool ContourEditor::CanChange(Point at,int layer) const
+bool ContourEditor::CanChange(Point at,int layer,const std::vector<bool>* locks) const
 {
+    const auto& keep=locks ? *locks : protectedCells_;
     const auto& fixed=ground_.fixtures.All();
     return (layer==BoundaryProfile::LeftLayer || layer==BoundaryProfile::RightLayer)
         && (!rules_.heightStep || !fixed.HoldsTier(at))
-        && (protectedCells_.empty() || !protectedCells_[ground_.Index(at)]);
+        && (keep.empty() || !keep[ground_.Index(at)]);
 }
 
 bool ContourEditor::Apply(std::span<const RimEdge> oldEdges,std::span<const RimEdge> newEdges,RimObstacle clearance,
@@ -1248,6 +1301,35 @@ bool DiscardSmallLoop(const MapDomain& domain,Contour& contour,const std::vector
     }
     contour={contour.low,contour.closed,{},contour.waterRegion,contour.heightStep};
     return true;
+}
+
+void ShapeParallelLedges(HeightField& ground,std::span<Contour> contours,
+    const std::vector<bool>& protectedCells,std::uint32_t seed)
+{
+    // A lower tier with an unresolved long reach needs room for its
+    // turn before the next tier can voluntarily narrow that same shelf.
+    // Protect only its inward approach, only for the optional accent.
+    const auto highest=std::ranges::max_element(contours,{},&Contour::low);
+    if (highest==contours.end()) return;
+    const auto top=highest->low;
+    for (int low=4;low<=top;low+=4) {
+        auto keep=protectedCells;
+        keep.resize(std::size_t(ground.Extent())*ground.Extent());
+        for (const auto& lower : contours) if (lower.low+4==low) {
+            const auto& rim=lower.Edges();
+            for (const auto& reach : MeasureMacroReaches(lower))
+                for (auto i=reach.first;i<reach.last;++i) {
+                    const auto e=rim[i%rim.size()];
+                    auto p=e.high;
+                    for (int j=0;j<CliffPortApproach;++j,p=p-Direction[e.outward]) {
+                        if (!ground.Contains(p) || ground.Level(p)!=low) break;
+                        keep[ground.Index(p)]=true;
+                    }
+                }
+        }
+        for (auto& contour : contours) if (contour.low==low)
+            ContourEditor(ground,contour,keep).ShapeParallelLedge(seed);
+    }
 }
 
 bool ContourEditor::ShapeParallelLedge(std::uint32_t seed)
@@ -1783,7 +1865,8 @@ CurveWaveSections ContourEditor::ShapeRuns(const CurveWave& wave,std::uint32_t s
     return sections;
 }
 
-int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(const RimEdge&)>& styleWindow,bool wholeGuide)
+int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(const RimEdge&)>& styleWindow,
+    bool wholeGuide,const std::vector<bool>* faceLocks)
 {
     auto& edges=contour_.edges_;
     if (edges.size()<19) return 0;
@@ -1948,9 +2031,9 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 JoinCorners(path,cursor,source.back().End(),true);
                 return path;
             };
-            const auto tryEdit=[&](int begin,int finish,Point delta,int wave,Point taperNormal={},int taperOffset=0,int taperPercent=0) {
+            const auto tryEdit=[&](int begin,int finish,Point delta,int wave,Point taperNormal={},int taperOffset=0,int taperPercent=0,std::vector<RimEdge> crest={},bool cornersOnly=false) {
                 const int originalBegin=begin,originalFinish=finish;
-                if (adaptable && !wave && !taperPercent) {
+                if (adaptable && !wave && !taperPercent && crest.empty()) {
                     // Repair the joins during full-guide acceptance. The
                     // earlier local style pass cannot move either seam.
                     // A normal displacement of a stair step can retrace
@@ -1966,14 +2049,20 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                     if (begin==finish) return false;
                 }
                 const auto source=std::span<const RimEdge>(edges).subspan(begin,finish-begin);
-                auto replacement=wave
+                auto replacement=!crest.empty() ? std::move(crest) : wave
                     ? WaveSection(source,wave,CoordinateHash(anchor.x,anchor.y,seed))
                     : taperPercent ? TrimOverlappingJoins(TaperSection(source,taperNormal,taperOffset,taperPercent))
                         : TrimOverlappingJoins(displaced(source,delta));
                 if (!std::ranges::all_of(replacement,[&](const RimEdge& edge) {
                     const auto normal=Direction[edge.outward];
-                    return (!styleWindow || styleWindow(edge)) && room(edge.high) && room(edge.Low())
-                        && (room(edge.high-normal) || room(edge.Low()+normal));
+                    // The sweep is always checked against the full
+                    // clearance in Apply. A one-cell elbow may look into
+                    // its neighbour's halo without moving that neighbour.
+                    const auto open=[&](Point p) {
+                        return CanChange(p,LayerAt(p),cornersOnly ? faceLocks : nullptr);
+                    };
+                    return (!styleWindow || styleWindow(edge)) && open(edge.high) && open(edge.Low())
+                        && (open(edge.high-normal) || open(edge.Low()+normal));
                 })) return false;
                 // Different requested depths often clip to the same
                 // section. Retain the first priority for identical joins.
@@ -2043,6 +2132,18 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 std::ranges::stable_sort(runs,std::greater{},[](const auto& run){return run.first;});
                 for (std::size_t i=0; i<std::min(stations.size(),runs.size()); ++i) stations[i]=runs[i].second;
             }
+            // A long oblique ledge needs coordinated turns on adjacent
+            // tiers. Use the first broad displacement for its longest
+            // uninterrupted stair rather than spending it on the centre.
+            int stair=0,pairs=0;
+            if (active && adaptable && broad) for (int i=first+3;i+1<last-3;) {
+                const auto start=i++;
+                if (edges[start].outward%2==edges[i].outward%2) continue;
+                ++i;
+                while (i<last-3 && edges[i].outward==edges[i-2].outward) ++i;
+                if ((i-start)/2>pairs) { stair=start; pairs=(i-start)/2; }
+            }
+            bool coordinate=pairs>=MapGenMacroTerrain::MaximumSimpleReach;
             for (std::size_t slot=0;slot<stations.size() && !changed;++slot) {
                 int station=stations[slot];
                 int windowFirst=first,windowLast=last;
@@ -2062,8 +2163,16 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                     }
                 }
                 for (const int width : widths) {
-                    const int begin=station-width/2, finish=begin+width;
-                    if (begin<windowFirst+3 || finish>windowLast-3) continue;
+                    int begin=station-width/2;
+                    if (begin<windowFirst+3 || begin+width>windowLast-3) continue;
+                    // A measured reach is not a fixed arc. When only
+                    // one side has room in the middle, use the two
+                    // nearby slots on its shoulders. Keep real joins
+                    // outside the edit; the full curve is remeasured.
+                    const bool shoulder=faceLocks && active && !broad && (slot==1 || slot==2) &&
+                        std::min(depthLimit(center,n),depthLimit(center,Point{}-n))<depths.front();
+                    if (shoulder) begin=std::clamp((slot==1 ? first : last)-width/2,3,count-3-width);
+                    const int finish=begin+width;
                     const auto source=std::span<const RimEdge>(edges).subspan(begin,width);
                     const auto chord=source.back().End()-source.front().Start();
                     const bool straight=std::ranges::all_of(source,[&](const RimEdge& edge) {
@@ -2075,10 +2184,15 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                         // Fit the existing offsets to the available faces. A clipped
                         // crest uses its full width instead of losing its shoulders.
                         const auto shift=[&](int k) { return Point{normal.x*side*k,normal.y*side*k}; };
-                        const int limit=straight ? depthLimit(station,shift(1)) : std::ranges::max(depths);
+                        const int limit=straight ? depthLimit(begin+width/2,shift(1)) : std::ranges::max(depths);
                         if (!limit) continue;
                         bool capped=false;
                         if (!std::ranges::any_of(depths,[&](int depth) {
+                            if (coordinate) {
+                                coordinate=false;
+                                auto section=std::span<const RimEdge>(edges).subspan(stair,2*pairs);
+                                return tryEdit(stair,stair+2*pairs,{},0,{},0,0,ParallelCrests(section,ground_,seed));
+                            }
                             if (depth>=limit && capped) return false;
                             if (depth>=limit) capped=true;
                             return tryEdit(begin,finish,shift(std::min(depth,limit)),
@@ -2095,12 +2209,6 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 return improvesFit(project(edit),edit) && commit(edit);
             });
             if (changed) break;
-            if (seam) {
-                std::rotate(edges.begin(),edges.end()-seam,edges.end());
-                padded={}; actual={};
-                guideFits(contour_);
-                violations(contour_);
-            }
             // Fallback only when the original displacement/wave candidates
             // could not advance this reach. A narrow translation inside a
             // long reach leaves Scan fitting across it, so apply tapered
@@ -2125,7 +2233,11 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                         const Point normal=std::abs(chord.x)>=std::abs(chord.y) ? Point{0,1} : Point{1,0};
                         for (int side : {preferred,-preferred}) {
                             for (int depth : {4,7,10}) {
-                                if (tryEdit(begin,begin+width,{},0,normal,side*depth,50)) {
+                                // Spend the first tapered proposal on the
+                                // measured one-cell turns of a tight stair.
+                                const bool elbows=faceLocks && active && pinched && depth==4 && chord.x && chord.y;
+                                if (elbows ? tryEdit(begin,begin+width,{},0,{},0,0,StaggerElbows(source,side,room),true)
+                                           : tryEdit(begin,begin+width,{},0,normal,side*depth,50)) {
                                     changed=true;
                                     break;
                                 }
@@ -2137,6 +2249,12 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 }
             }
             if (changed) break;
+            if (seam) {
+                std::rotate(edges.begin(),edges.end()-seam,edges.end());
+                padded={}; actual={};
+                guideFits(contour_);
+                violations(contour_);
+            }
         }
         if (changed) ++edited;
         else return edited;
@@ -2178,12 +2296,14 @@ std::optional<GuideMacroFault> FinalizeReliefGuide(HeightField& ground,Contour& 
             locked[index]=!protectedCells.empty() && protectedCells[index];
         }
     }
+    auto faces=protectedCells;
+    if (!fixedCuts.empty()) faces.resize(locked.size());
     for (const auto cut : fixedCuts) for (int i=cut.first;i<=cut.last;++i) {
         const auto edge=contour.Edges()[i%contour.Edges().size()];
         fixed.insert(edge);
-        for (auto p : {edge.high,edge.Low()}) if (ground.Contains(p)) locked[ground.Index(p)]=true;
+        for (auto p : {edge.high,edge.Low()}) if (ground.Contains(p)) faces[ground.Index(p)]=locked[ground.Index(p)]=true;
     }
-    ContourEditor(ground,contour,locked).ShapeMacroGuide(seed);
+    ContourEditor(ground,contour,locked).ShapeMacroGuide(seed,{},false,&faces);
     const auto shape=[&](Contour& arc) -> std::optional<GuideMacroFault> {
         const auto reaches=MeasureMacroReaches(arc);
         if (reaches.empty()) return {};
@@ -3792,6 +3912,32 @@ void SpaceFacingCurves(HeightField& ground,std::span<Contour> contours,const std
     for (std::size_t id=0; id<contours.size(); ++id) {
         const auto& edges=contours[id].Edges();
         for (int k=0;k<int(edges.size());++k) faces.emplace(edges[k],Face{id,k});
+    }
+    // A widening on one side of a folded rim can spend the same room
+    // as a widening on the other side. Keep a central row and its two
+    // native aprons on long returns. Short elbows still move as a unit.
+    // Only these optional shape exchanges use the reservation.
+    constexpr int core=2*FlatApronReach+1;
+    for (const auto& [edge,face] : faces) for (bool upper : {false,true}) {
+        const auto step=Direction[upper ? edge.outward^2 : edge.outward];
+        if (step.x<0 || step.y<0) continue;
+        const auto first=upper ? edge.high : edge.Low();
+        auto at=first;
+        for (int width=1;width<=core+2*CliffPortApproach;++width,at=at+step) {
+            const auto peer=faces.find({upper ? at : at+step,edge.outward^2});
+            if (peer==faces.end()) continue;
+            if (peer->second.owner!=face.owner) break;
+            const auto& rim=contours[face.owner];
+            int gap=std::abs(face.station-peer->second.station);
+            if (rim.closed) gap=std::min(gap,int(rim.Edges().size())-gap);
+            if (gap>2*(width+CliffPortApproach)) {
+                const int spare=std::max(0,(width-core)/2);
+                auto p=first+Point{step.x*spare,step.y*spare};
+                for (int i=spare;i<width-spare;++i,p=p+step)
+                    if (ground.Contains(p)) protectedCells[ground.Index(p)]=true;
+            }
+            break;
+        }
     }
     // A free strip must not be widened through the approach of
     // another arm. Keep the socket fan of a nearby open end intact.

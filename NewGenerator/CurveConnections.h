@@ -106,6 +106,7 @@ struct SocketRoom {
     // placement preference, never a reservation of native cells.
     std::set<Point> flatArms;
     std::set<Point> ApronEnvelope() const;
+    std::set<Point> ApronEnvelope(int reach) const;
     // The exposed low side is dry only when the port requires it.
     FixturePlanes dryFeet;
     static bool Conflicts(int landing,int apron);
@@ -174,6 +175,12 @@ struct FixedSpace {
         return landings.contains(p) || SurfaceBody(p) || HitsOverhead(p,level);
     }
     FixturePlanes landings,overhead;
+    // Actual cells whose sight lines must stay clear, on their own
+    // plane. A ground overlay has no entry in overhead.
+    std::vector<FixturePlanes::Part> exposed;
+    // Only the actual clear steps of a fixed walk need the six
+    // cliff-back probes. A projected road surface may be immune.
+    std::vector<std::pair<Point,int>> treads;
     // A crossing requires contact anywhere on the interval. Its
     // station follows the edited curve until the final connection.
     std::vector<CurveCrossing> crossings;
@@ -251,6 +258,8 @@ struct FixedSpace {
         mounted.insert(mounted.end(),space.mounted.begin(),space.mounted.end());
         landings.Include(space.landings);
         overhead.Include(space.overhead);
+        exposed.insert(exposed.end(),space.exposed.begin(),space.exposed.end());
+        treads.insert(treads.end(),space.treads.begin(),space.treads.end());
         crossings.insert(crossings.end(),space.crossings.begin(),space.crossings.end());
         faces.Include(space.faces);
         approaches.Include(space.approaches);

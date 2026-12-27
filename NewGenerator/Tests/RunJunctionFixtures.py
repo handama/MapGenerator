@@ -80,18 +80,49 @@ def main():
         directory = out / name
         directory.mkdir(exist_ok=True)
         entry = ['/DPlanWaterGuides=FrozenWater']
+        main = root / 'Main.cpp'
         if name in ('valley', 'lake', 'upper-lake'):
             entry.append('/DPlanDryGuides=FrozenRelief')
-        run([*flags, *entry, '/c', root / 'Main.cpp', '/FoFrozenMain.obj'])
+            # These fixtures supply both sides of the junction. A randomly
+            # drawn local section can already change the bank before the
+            # fixed plateau is inserted. Keep the original pair together.
+            source = main.read_text(encoding='utf-8-sig')
+            local = 'const bool localSections=generateGuides && settings.demands.empty() && settings.straightRamps.empty();'
+            require(source.count(local) == 1, 'cannot isolate the frozen relief from local composition')
+            main = out / 'FrozenMain.cpp'
+            main.write_text(source.replace(local, 'const bool localSections=false;'), encoding='utf-8')
+        run([*flags, *entry, '/c', main, '/FoFrozenMain.obj'])
         run([*flags, '/DINTEGRATION_FIXTURE', *definitions, test, 'FrozenMain.obj', *objects, '/Fe:FixtureCli.exe'])
         config = (871115102, 45, 17, 100, 81) if name == 'island' else (4, 40, 50, 50, 50)
         if name == 'upper-lake':
             config = (9, 40, 85, 50, 50)
         seed, water, connectivity, wave, slopes = map(str, config)
         yrm, report = directory / 'map.yrm', directory / 'audit.json'
-        run([out / 'FixtureCli.exe', '--ini', ini, '--tiles', tiles, '--out', yrm, '--stages', directory,
-             '--width', '200', '--height', '200', '--cliffs', '100', '--water', water, '--seed', seed,
-             '--connectivity', connectivity, '--terrain-wave', wave, '--slopes', slopes])
+        command = [out / 'FixtureCli.exe', '--ini', ini, '--tiles', tiles,
+                   '--width', '200', '--height', '200', '--cliffs', '100', '--water', water, '--seed', seed,
+                   '--connectivity', connectivity, '--terrain-wave', wave, '--slopes', slopes]
+        if name == 'valley':
+            # The frozen channel is wider than a wooden deck. At connectivity
+            # 50 the two mainland banks must share a walking component.
+            # Keep the original roadless input as a publication control.
+            control = out / 'valley-no-highway'
+            control.mkdir(exist_ok=True)
+            check = subprocess.run([*command, '--out', control / 'map.yrm', '--stages', control],
+                                   cwd=out, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            (control / 'run.log').write_bytes(check.stdout)
+            disconnected = table(control / 'mainland-access.tsv')
+            require(check.returncode == 1 and not (control / 'map.yrm').exists() and
+                    b'failed stage=readback-yrm reason=missing mainland connection' in check.stdout and
+                    len({r['component'] for r in disconnected}) == 2, 'disconnected valley control')
+            print('PASS roadless valley stopped at readback with two separate banks')
+            command.extend(['--highways', '75'])
+        run([*command, '--out', yrm, '--stages', directory])
+        if name == 'valley':
+            require((control / 'original-shores.txt').read_bytes() == (directory / 'original-shores.txt').read_bytes(),
+                    'changed frozen valley banks')
+            banks = table(directory / 'mainland-access.tsv')
+            require(len(banks) == 2 and len({r['component'] for r in banks}) == 1 and
+                    all(int(r['component']) for r in banks), 'valley highway did not link both banks')
         run([sys.executable, '-B', root.parent / 'Tools/CheckTerrain.py', yrm, '--report', report])
         require(json.loads(report.read_text(encoding='utf-8'))['hard_errors'] == 0, 'YRM audit failed')
         if name in ('tiers','tiers-lake'):

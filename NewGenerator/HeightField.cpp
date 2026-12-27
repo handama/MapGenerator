@@ -756,20 +756,22 @@ public:
         };
         auto parts=partition();
 
-        // An extension into a corner outside the common playable domain
-        // may join two shelves whose images are separated elsewhere.
+        // Oblique rounding can join two lobes along one axis and leave
+        // their rotated images apart. A frame extension can do the same
+        // thing to two shelves near a clipped corner.
         // Recover their common cores before spacing the shoulders. Grow
         // each extension only from its own core, stopping on the bisector.
         // A declared continuous frame connects the corners by design.
         // Cutting it back to the common core would erase its off-map
         // support and detach its extremities as isolated capes.
-        if (!water && !parent && !open && !action.Exact() && parts.size()>1) {
+        if ((water || (!parent && !open)) && !action.Exact() && parts.size()>1) {
+            const int minimum=water ? MinimumConnectedRegionArea : MinimumMainPlateauArea;
             const bool split=std::ranges::any_of(parts,[&](const Lobe& part) {
                 std::map<int,int> overlap;
                 int peers=0;
                 for (auto p:part) {
                     const auto q=projected(p,1);
-                    if (Has(shape,q) && ++overlap[labels[Index(q)]]==MinimumMainPlateauArea && ++peers>1)
+                    if (Has(shape,q) && ++overlap[labels[Index(q)]]==minimum && ++peers>1)
                         return true;
                 }
                 return false;
@@ -1539,7 +1541,22 @@ private:
                 if (best!=std::numeric_limits<double>::lowest())
                     for (auto d : Block) include(origin+d);
             }
-            while (!frontier.empty() && (areaTaken<target || parts>1)) {
+            // Clipped plateaus later lose every sample outside a
+            // complete cross section. Charge the same visible area
+            // here, while the original growth frontier is still live.
+            // The untrimmed count is a cheap necessary condition.
+            const bool clipped=bounded && !join && !anchors.empty() &&
+                std::ranges::find(support,0)!=support.end();
+            const auto enough=[&] {
+                if (areaTaken<target || parts>1) return false;
+                if (!clipped) return true;
+                const auto surviving=SupportedCells(result,SupportWidth());
+                int visible=0;
+                for (std::size_t i=0;i<surviving.size();++i)
+                    if (surviving[i]) visible+=coverage.empty() ? 1 : coverage[i];
+                return visible>=target;
+            };
+            while (!frontier.empty() && !enough()) {
                 const auto at=frontier.top();
                 frontier.pop();
                 include(at);
@@ -3123,7 +3140,7 @@ int FreeComposition::GrowRanges(HeightField& map,int density,std::uint32_t seed,
             continue;
         }
         const int offset=int(next.size()-bands.size());
-        std::map<int,const Contour*> inhabitedBanks;
+        std::map<int,const Contour*> throughBanks;
         for (int i=0;i<int(bands.size());++i) {
             for (const auto& rim:regions[next[i+offset]].rims) if (TwiceDirectedArea(rim.Edges())<0) {
                 const auto at=RoomCentre(MapInterior(map,{rim}),action.fronts[first+i].inside,1);
@@ -3159,34 +3176,10 @@ int FreeComposition::GrowRanges(HeightField& map,int density,std::uint32_t seed,
                 if (through) action.fronts.push_back({*at,*at,int(action.fronts.size()),4*tier,period,
                     false,0,period,-1,first+i});
                 else action.fronts.push_back({*at,*at,int(action.fronts.size()),4*tier,1,false,0,1,first+i});
-                if (inhabited) inhabitedBanks.emplace(int(action.fronts.size())-1,&rim);
+                if (through) throughBanks.emplace(int(action.fronts.size())-1,&rim);
             }
         }
-        // One shelf may surround a separate hollow for each home. Its
-        // outside bank maps to itself, but the inhabited inside banks
-        // travel with their homes. Publish only whole, unambiguous
-        // orbits of the projected interior witnesses on the same tier.
-        std::map<int,int> image;
-        for (const auto& [id,rim] : inhabitedBanks) {
-            const auto& face=action.fronts[id];
-            const int period=action.AccessOrder(id);
-            const auto p=action.Map(face.inside,action.order/period);
-            for (const auto& [other,bank] : inhabitedBanks) {
-                const auto& peer=action.fronts[other];
-                if (peer.enclosing!=action.fronts[face.enclosing].next ||
-                    period!=action.AccessOrder(other) || !Covers(std::span(bank,1),p)) continue;
-                if (!image.emplace(id,other).second) { image.erase(id); break; }
-            }
-        }
-        for (const auto& [id,peer] : image) {
-            int at=id;
-            for (int k=0;k<action.AccessOrder(id);++k) {
-                const auto nextBank=image.find(at);
-                if (nextBank==image.end()) { at=-1; break; }
-                at=nextBank->second;
-            }
-            if (at==id) action.fronts[id].next=peer;
-        }
+        action.LinkThroughBanks(throughBanks);
         if (offset) next.resize(1); // Only the continuous frame carries the reduced upper orbit.
         parents=std::move(next);
     }

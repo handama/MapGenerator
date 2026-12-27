@@ -977,7 +977,7 @@ PathGraph::WoodSurvey PathGraph::SurveyWood(const TerrainPlan& terrain,const std
     }
     // Only the island graph can propose a sea lane. Ordinary wood
     // proposals still exclude every sea and lake.
-    result.banks=BankNetwork::Survey(map,terrain.water,surface);
+    result.banks=BankNetwork::Survey(map,terrain.water,surface,BankNetwork::Coast::Movable);
     const bool joinInland=terrain.water.primary.empty() && result.banks.land.size()>1;
     const bool joinIslands=terrain.water.settlement.JoinsIslands() || joinInland;
     const auto sea=[&](Point p) {
@@ -1112,7 +1112,7 @@ PathGraph::WoodSurvey PathGraph::SurveyWood(const TerrainPlan& terrain,const std
         // Reject a bank in that space before measuring walking benefit.
         if (!span.elevated && std::ranges::any_of(terrain.water.junctions,[&](const auto& joint) {
             const auto vertex=joint.origin+joint.shape->vertex;
-            return std::min(Radius(vertex,span.first),Radius(vertex,span.last))<=CliffPortApproach+2;
+            return BankSocketRoom{span.first,span.last}.Contains(vertex);
         })) continue;
         bridge->passage=span.Passage(offset);
         result.Record(span.first,span.last,span.level,crossesSea ? "sea" : "other");
@@ -1147,7 +1147,7 @@ PathGraph::WoodSurvey PathGraph::SurveyWood(const TerrainPlan& terrain,const std
 }
 
 void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& bridges,
-    const std::set<Point>& clearance,const CliffRules& rules,std::vector<bool>& reserve,
+    const std::set<Point>& clearance,const CliffRules& rules,std::vector<bool>& reserve,FixedSpace& seats,
     const std::filesystem::path& directory) const
 {
     const auto& water=terrain.water;
@@ -1169,6 +1169,10 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
     }
     auto projected=SurveyWood(terrain,clearance,rules,bankSurvey);
     const auto reserveDeck=[&](const BridgeSpan& span) {
+        // The guide lock keeps the grade and the edited arc off the deck.
+        // Its projecting sockets can reach farther. Preserve the actual
+        // clearance for the ramp survey without installing a bridge.
+        seats.Add(span.Declaration(rules,map,surface));
         for (int i=-2;i<=span.Length()+2;++i) for (int lane=-1;lane<=1;++lane)
             reserve[map.Index(span.At(i,lane))]=true;
     };
@@ -1338,6 +1342,16 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
     using Site=WoodSurvey::Site;
     // Price the same straight approaches that trail growth will need.
     auto terrainWalk=Walking(terrain,ramps,waterBridges);
+    // A deck is a new connection, but its native supports also consume
+    // ground. Include existing supports before pricing any alternatives.
+    const auto foundations=[&](const FixedSpace& space,std::vector<Point>& cells) {
+        for (auto p : space.body)
+            if (!space.overlays.contains(p) && map.Contains(p)) cells.push_back(p);
+    };
+    std::vector<Point> existing;
+    for (const auto& [id,space] : map.fixtures.Items())
+        if (id.kind==FixtureId::Bridge) foundations(space,existing);
+    terrainWalk.ExcludeFoundations(std::move(existing));
     TrailSpace room(terrain,rules,terrainWalk,seed);
     for (const auto& line : sections_) room.Remember(line);
     for (auto& site : candidates) {
@@ -1575,10 +1589,13 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
         if (proposals.size()!=group.size()) continue;
         // Evaluate each bridge with its partners present, before exposing
         // any fixture. An optional group can never leave a lone shortcut.
+        std::vector<Point> supports;
+        for (const auto& proposal : proposals) foundations(proposal.space,supports);
         auto with=baseline;
         bool useful=true;
         for (auto& proposal : proposals) {
             if (&proposal!=&proposals.front()) with=baseline;
+            with.ExcludeFoundations(supports);
             for (const auto& other : proposals)
                 if (&other!=&proposal) other.site->bridge.span.Attach(with);
             const auto& s=proposal.site->bridge.span;
@@ -1615,7 +1632,30 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
                 return detour.status==LocalWalkGraph::Status::Reached && !BridgeBenefit(detour,via,true,false);
             })) { report("prior-bypass"); break; }
         }
+        // Judge the entire group with all decks and supports present.
+        // A shorter upper route cannot pay for splitting a required
+        // component below it. Different old components may still merge.
+        if (!supports.empty() && (joinIslands || !ramps.accessTargets.empty())) {
+            if (linked.label.empty()) linked=baseline.Components();
+            const auto after=with.Components();
+            std::map<std::size_t,std::size_t> image;
+            const auto keeps=[&](std::size_t from,std::size_t to) {
+                return !from || (to && image.try_emplace(from,to).first->second==to);
+            };
+            bool intact=true;
+            if (joinIslands) {
+                const auto before=banks.Representatives(map,linked.label);
+                const auto destinations=banks.Representatives(map,after.label);
+                for (std::size_t i=0;i<before.size();++i) intact&=keeps(before[i],destinations[i]);
+            }
+            for (const auto& access : ramps.accessTargets) for (auto p : {access.upper,access.lower}) {
+                const auto i=map.Index(p);
+                intact&=keeps(linked.label[i],after.label[i]);
+            }
+            if (!intact) { report("bank-cut"); continue; }
+        }
         auto addition=terrainWalk;
+        addition.ExcludeFoundations(supports);
         for (const auto& proposal : proposals) proposal.site->bridge.span.Attach(addition);
         // The candidate is read-only during this batch. Each travel
         // query owns its walk graph, and all must agree before insertion.
@@ -1671,6 +1711,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
             network.emplace_back(&bridge);
             if ((!site.crossesSea || !required) && remaining[bridge.span.elevated]) --remaining[bridge.span.elevated];
         }
+        terrainWalk.ExcludeFoundations(std::move(supports));
         baseline=std::move(with);
         linked.label.clear();
         if (required) surveyIslands();
@@ -1795,6 +1836,10 @@ void PathGraph::PlanTrails(TerrainPlan& terrain,RampPlan& ramps,std::span<const 
         // Match structural access across the family, leaving the native
         // road free to cross another pair of rows on this same tread.
         room.preserveRampAccess=map.symmetry.Enabled();
+        room.bankHeight=[&](Point p) {
+            const auto z=map.Level(p+ramp.origin);
+            return z==MapDomain::Outside ? z : z-ramp.datum;
+        };
         room.approach=[&](CliffPort p,int) { return space.Approach(At(p,ramp.origin)); };
         room.turnsAtLanding=[&](CliffPort p,int) { return !space.Straight(At(p,ramp.origin)); };
         room.landing=[&](Point p,int z) { return space.Landing(p+ramp.origin,z+ramp.datum); };

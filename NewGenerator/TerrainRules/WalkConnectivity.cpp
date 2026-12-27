@@ -83,6 +83,13 @@ int LocalWalkGraph::Level(int index) const
     return PlayableLevel(at,guides_->At(at,index));
 }
 
+void LocalWalkGraph::ExcludeFoundations(std::vector<Point> footprint)
+{
+    if (footprint.empty()) return;
+    if (guides_) guides_->frames.Add(MapDomain::Outside,std::move(footprint));
+    else for (auto p : footprint) SetLevel(p,MapDomain::Outside);
+}
+
 void LocalWalkGraph::Attach(const WaterBridgePlacement& bridge)
 {
     guides_.value().frames.AddSections(bridge.origin,bridge.shape->frames,
@@ -743,8 +750,13 @@ void WalkConnectivity::Apply(const Changes& changes,Changes* previous,std::map<P
         if (regions_) regions_->Invalidate(at);
         for (auto& t : transfers_) if (!t.dirty && std::ranges::binary_search(t.certificate,graph.Index(at)))
             t.dirty=true;
-        for (auto& c : circuits_) if (!c.dirty && std::ranges::binary_search(c.members,graph.Index(at)))
-            c.dirty=true;
+        for (auto& c : circuits_) {
+            const int i=graph.Index(at);
+            if (!c.dirty && std::ranges::binary_search(c.members,i)) c.dirty=true;
+            if (c.turns.empty() || c.turns[i]!=std::numeric_limits<int>::max()) continue;
+            if (level==c.level) c.added.insert(i);
+            else if (prior==c.level) c.added.erase(i);
+        }
         for (auto& c : crossings_) if (!c.dirty && std::ranges::find(c.certificate,graph.Index(at))!=c.certificate.end())
             c.dirty=true;
     }
@@ -867,9 +879,11 @@ bool WalkWindow::Trace(const LocalWalkGraph& graph,std::vector<int>& certificate
 // Find one closed walk at the given level with non-zero winding around the
 // symmetry pivot. Certificates only speed up checks; no route is reserved.
 bool LocalWalkGraph::TerraceCircuit(int level,std::vector<int>& cycle,std::span<const int> floors,
-    std::span<const int> blocked,std::vector<Point>* gaps) const
+    std::span<const int> blocked,std::vector<Point>* gaps,std::vector<int>* absence) const
 {
     cycle.clear();
+    if (absence) absence->clear();
+    bool consistent=absence && reciprocal_ && floors.empty() && blocked.empty();
     const auto& graph=*this;
     const auto& domain=Domain();
     const int extent=domain.Extent(),unseen=std::numeric_limits<int>::max();
@@ -909,6 +923,7 @@ bool LocalWalkGraph::TerraceCircuit(int level,std::vector<int>& cycle,std::span<
                     return false;
                 }
                 if (turns[b]==w) return false;
+                consistent=false;
                 std::vector<int> pathA,pathB,candidate;
                 for (int u=a; u>=0; u=parent[u]) pathA.push_back(u);
                 for (int u=b; u>=0; u=parent[u]) pathB.push_back(u);
@@ -956,7 +971,43 @@ bool LocalWalkGraph::TerraceCircuit(int level,std::vector<int>& cycle,std::span<
             });
         });
     }
+    if (consistent) *absence=std::move(turns);
     return false;
+}
+
+// On a reciprocal level graph the winding increments of every circuit
+// sum to zero if each edge is a difference of vertex labels. Removing
+// vertices preserves this property. Check just the added vertices and
+// their incident edges. An arbitrary starting label may be too strict
+// when two components join, so a conflict always falls back to the full
+// traversal. No positive route is ever inferred from this test.
+bool WalkConnectivity::Circuit::ProvesNoCircuit(const LocalWalkGraph& graph,std::span<const Point> gaps)
+{
+    if (turns.empty()) return false;
+    const auto& map=graph.Domain();
+    const int extent=map.Extent(),unseen=std::numeric_limits<int>::max();
+    const auto extend=[&](int i,int& value) {
+        const Point p{i%extent,i/extent};
+        value=unseen;
+        const bool mismatch=graph.VisitSteps(i,[&](LocalWalkGraph::Step step) {
+            const int j=step.peer;
+            if (turns[j]==unseen || !step.Open(level,level) || graph.Level(j)!=level) return false;
+            const int w=turns[j]+WindingStep({j%extent,j/extent},p,map.symmetry.center);
+            if (value==unseen) value=w;
+            return w!=value;
+        });
+        if (value==unseen) value=0;
+        return !mismatch;
+    };
+    // Each added-to-added edge is checked when its second end is
+    // labelled. Each possible shadow opening must be harmless alone.
+    const bool proved=std::ranges::all_of(added,[&](int i){return extend(i,turns[i]);}) &&
+        std::ranges::all_of(gaps,[&](Point p) {
+            int value;
+            return extend(graph.Index(p),value);
+        });
+    for (int i : added) turns[i]=unseen;
+    return proved;
 }
 
 // Consecutive legs with a shared waypoint describe a transfer on one
@@ -1455,7 +1506,15 @@ std::optional<WalkRejection> WalkConnectivity::Accept(const Changes& proposed,Ch
                     std::ranges::find(gaps,p)==gaps.end())
                     gaps.push_back(p);
             }
-        if (!graph.TerraceCircuit(c.level,replacement,{},{},&gaps)) {
+        if (c.ProvesNoCircuit(graph,gaps)) {
+            ++circuitProofs_;
+            gaps.clear();
+        } else {
+            ++circuitTraversals_;
+            c.added.clear();
+            graph.TerraceCircuit(c.level,replacement,{},{},&gaps,&c.turns);
+        }
+        if (replacement.empty()) {
             std::vector<Point> contacts;
             for (const auto& [at,prior] : displaced)
                 if (prior==c.level || graph.Level(graph.Index(at))==c.level) contacts.push_back(at);
@@ -1572,13 +1631,16 @@ std::vector<WalkConnectivity::StateRow> WalkConnectivity::Inspect()
     return rows;
 }
 
-std::size_t WalkConnectivity::OptimisticFailures(std::span<const Point> blocked) const
+std::size_t WalkConnectivity::OptimisticFailures(std::span<const Point> blocked,
+    std::span<const Point> retained) const
 {
     if (passages_.empty()) return 0;
     const auto& graph=*graph_;
     const auto& domain=graph.Domain();
     std::vector<int> component(graph.Size(),0);
     for (auto p:blocked) if (domain.Contains(p)) component[graph.Index(p)]=-1;
+    for (auto p:retained) if (domain.Contains(p) && Raw(p).walk==MapDomain::Outside)
+        component[graph.Index(p)]=-1;
     std::vector<int> queue;
     int count=0;
     const auto include=[&](int i) {
@@ -1632,8 +1694,10 @@ std::optional<std::size_t> WalkConnectivity::PassageId(Point first,Point last) c
     return {};
 }
 
-void WalkConnectivity::Report(std::ostream& output) const
+void WalkConnectivity::Report(std::ostream& output,bool statistics) const
 {
+    if (statistics && !circuits_.empty())
+        output<<"terrace-traversals\t"<<circuitTraversals_<<"\nterrace-absence-proofs\t"<<circuitProofs_<<'\n';
     output << "water-bridge-checks\t" << bridgeChecks_ << "\nrejected-water-bridge-routes\t" << bridgeRejections_ << '\n';
     output << "rejected-bank-cuts\t" << passageRejections_ << '\n';
     if (!transfers_.empty()) output<<"rejected-transfer-cuts\t"<<transferRejections_<<'\n';

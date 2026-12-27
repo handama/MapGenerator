@@ -1,0 +1,445 @@
+collection	seed	episode	stage	reason	first_x	first_y	last_x	last_y	span	guide_length	shape	failure	source	records
+29 轮与对照	22783512	round-26	solve-contours	contour 11 datum 0 has no native connection from (194,64) to (199,62) (native search budget exhausted, 10 guide edges)	194	64	199	62	7	10	端点间距 ≤10	端口无接片链	Release/Batch20261226Mix/round-26/results.tsv#8	4
+29 轮与对照	27136937	round-08	finalize-guides	relief guide 1 has a near-straight reach of 42.750731 cells at (200,106)							无端点记录	其他	Release/Batch20261226Mix/round-08/results.tsv#26	2
+29 轮与对照	121959842	round-03	water-plan	unavailable bank plots at (200,220)							无端点记录	其他	Release/Batch20261226Mix/round-03/results.tsv#2	2
+29 轮与对照	131897317	round-09	finalize-guides	relief guide 2 has a near-straight reach of 32.526912 cells at (156,164)							无端点记录	其他	Release/Batch20261226Mix/round-09/results.tsv#24	4
+29 轮与对照	279867854	round-21	road-plan	terminal edit cuts channel							无端点记录	其他	Release/Batch20261226Mix/round-21/results.tsv#4	2
+29 轮与对照	291539031	round-18	report-connectivity	required cliff 1 disconnected between (205,357) and (188,100)							无端点记录	其他	Release/Batch20261226Mix/round-18/results.tsv#41	1
+29 轮与对照	310092054	paired28-29-opening	solve-contours	contour 42 datum 0 has a connected chain from (181,303) to (184,307) (separated playable banks (137,90) to (183,307), 10 guide edges)	181	303	184	307	7	10	端点间距 ≤10	通行或台地回路	Release/Batch20261226Mix/paired28-29-opening/results.tsv#62	1
+29 轮与对照	337163240	chord25	finalize-guides	water guide 11 has a near-straight reach of 51.323119 cells at (385,190)							无端点记录	其他	Release/Batch20261226Mix/chord25/results.tsv#2	1
+29 轮与对照	337163240	round-21	plan-starts	missing mainland connection to bank 2 at (326,133)							无端点记录	其他	Release/Batch20261226Mix/round-21/results.tsv#12	4
+29 轮与对照	337163240	joint25	road-plan	no clear passage between fixed contacts at (337,189)							无端点记录	其他	Release/Batch20261226Mix/joint25/results.tsv#2	6
+29 轮与对照	337163240	cross25	solve-contours	contour 27 datum 0 has no native connection from (335,192) to (327,188) (no non-overlapping native connection, 25 guide edges)	335	192	327	188	12	25	明显绕行	端口无接片链	Release/Batch20261226Mix/cross25/results.tsv#6	9
+29 轮与对照	348849487	round-03	report-connectivity	required cliff 0 disconnected between (347,202) and (62,157)							无端点记录	其他	Release/Batch20261226Mix/round-03/results.tsv#31	4
+29 轮与对照	358284938	round-23	solve-contours	contour 19 datum 0 has no native connection from (191,251) to (184,248) (no non-overlapping native connection, 16 guide edges)	191	251	184	248	10	16	明显绕行	端口无接片链	Release/Batch20261226Mix/round-23/results.tsv#28	2
+29 轮与对照	375500831	round-27	path-clearance	pier crosses its supporting boundary at (238,69)							无端点记录	其他	Release/Batch20261226Mix/round-27/results.tsv#38	1
+29 轮与对照	375500831	econom27needle	road-plan	no clear passage between fixed contacts at (236,131)							无端点记录	其他	Release/Batch20261226Mix/econom27needle/results.tsv#3	5
+29 轮与对照	408838972	round-06	finalize-guides	relief guide 2 has a near-straight reach of 113.216607 cells at (86,152)							无端点记录	其他	Release/Batch20261226Mix/round-06/results.tsv#28	4
+29 轮与对照	449042125	round-15	road-plan	no physical contact position							无端点记录	其他	Release/Batch20261226Mix/round-15/results.tsv#15	3
+29 轮与对照	451456063	round-01	plan-starts	missing mainland connection to bank 2 at (264,74)							无端点记录	其他	Release/Batch20261226Mix/round-01/results.tsv#9	8
+29 轮与对照	451645646	round-08	fill-structure-surface	disconnected water region 1							无端点记录	其他	Release/Batch20261226Mix/round-08/results.tsv#17	1
+29 轮与对照	475949435	round-08	solve-contours	contour 11 datum 0 has a connected chain from (347,157) to (340,156) (separated playable banks (162,173) to (339,153), 9 guide edges)	347	157	340	156	8	9	端点间距 ≤10	通行或台地回路	Release/Batch20261226Mix/round-08/results.tsv#4	2
+29 轮与对照	484081020	round-12	road-plan	duplicate directed relief edge at (206,311) regions 1 and 2							无端点记录	其他	Release/Batch20261226Mix/round-12/results.tsv#12	1
+29 轮与对照	601123288	round-21	finalize-guides	relief guide 2 has a near-arc reach of 30.162554 cells at (203,129)							无端点记录	其他	Release/Batch20261226Mix/round-21/results.tsv#40	4
+29 轮与对照	612807986	round-16	report-connectivity	required cliff 7 disconnected between (264,93) and (249,58)							无端点记录	其他	Release/Batch20261226Mix/round-16/results.tsv#36	3
+29 轮与对照	639001597	paired28-29-opening	solve-contours	contour 11 datum 0 has a connected chain from (71,255) to (63,251) (separated playable banks (228,124) to (69,249), 14 guide edges)	71	255	63	251	12	14	端点间距 >10	通行或台地回路	Release/Batch20261226Mix/paired28-29-opening/results.tsv#72	1
+29 轮与对照	642242404	round-02	report-connectivity	lost walk around terrace at +8							无端点记录	其他	Release/Batch20261226Mix/round-02/results.tsv#9	2
+29 轮与对照	655869953	round-13	plan-economy	insufficient accessible exterior mineral capacity, home=52525 outside=31450 required=31515							无端点记录	其他	Release/Batch20261226Mix/round-13/results.tsv#24	2
+29 轮与对照	737414488	paired28-29-opening	solve-contours	contour 18 datum 0 has no native connection from (101,231) to (101,237) (native search budget exhausted, encountered unjoined socket at (101,229), 9 guide edges)	101	231	101	237	6	9	端点间距 ≤10	端口无接片链	Release/Batch20261226Mix/paired28-29-opening/results.tsv#34	1
+29 轮与对照	740181497	round-10	fill-structure-surface	permanent deck has no open sea at (172,93)							无端点记录	其他	Release/Batch20261226Mix/round-10/results.tsv#30	1
+29 轮与对照	740181497	fix11b	process	NO_RESULT							无端点记录	其他	Release/Batch20261226Mix/fix11b/results.tsv#4	1
+29 轮与对照	740181497	h24	solve-contours	contour 3 datum 0 has no native connection from (178,97) to (168,98) (no non-overlapping native connection, 24 guide edges)	178	97	168	98	11	24	明显绕行	端口无接片链	Release/Batch20261226Mix/h24/results.tsv#3	4
+29 轮与对照	752921818	paired28-29-opening	pave-roads	native curve at (133,163): no non-overlapping native connection, encountered fixed terrain footprint or clearance at (129,163), encountered unjoined socket at (132,160), section 2							无端点记录	其他	Release/Batch20261226Mix/paired28-29-opening/results.tsv#17	1
+29 轮与对照	779794708	round-11	plan-starts	no compatible walk components for starting groups							无端点记录	其他	Release/Batch20261226Mix/round-11/results.tsv#32	3
+29 轮与对照	779794708	fix11b	process	NO_RESULT							无端点记录	其他	Release/Batch20261226Mix/fix11b/results.tsv#2	1
+29 轮与对照	781976691	round-17	solve-contours	contour 0 datum 8 has no native connection from (233,269) to (237,260) (no non-overlapping native connection, 17 guide edges)	233	269	237	260	13	17	端点间距 >10	端口无接片链	Release/Batch20261226Mix/round-17/results.tsv#3	3
+29 轮与对照	886878459	round-22	report-connectivity	required cliff 11 disconnected between (43,199) and (44,179)							无端点记录	其他	Release/Batch20261226Mix/round-22/results.tsv#19	3
+29 轮与对照	895948534	round-06	plan-starts	missing mainland connection to bank 2 at (198,38)							无端点记录	其他	Release/Batch20261226Mix/round-06/results.tsv#50	1
+29 轮与对照	915387249	round-01	plan-starts	missing mainland connection to bank 3 at (298,142)							无端点记录	其他	Release/Batch20261226Mix/round-01/results.tsv#2	1
+29 轮与对照	1028882631	round-03	plan-ramps	no complete group of corresponding bridge sites for island 2 at (140,261)							无端点记录	其他	Release/Batch20261226Mix/round-03/results.tsv#10	4
+29 轮与对照	1041434410	round-12	solve-contours	contour 1 datum 0 has a connected chain from (185,117) to (198,134) (separated playable banks (193,88) to (195,140), 32 guide edges)	185	117	198	134	30	32	端点间距 >10	通行或台地回路	Release/Batch20261226Mix/round-12/results.tsv#2	3
+29 轮与对照	1047880607	round-19	solve-contours	contour 9 datum 4 has no native connection from (290,202) to (293,202) (no non-overlapping native connection, 4 guide edges)	290	202	293	202	3	4	端点间距 ≤10	端口无接片链	Release/Batch20261226Mix/round-19/results.tsv#24	4
+29 轮与对照	1057607016	paired28-29-opening	water-plan	no supported reaches contour, faces 261/257->1 552/255->-1 552/255->-1 122/115->1 122/115->2 261/257->10 261/257->2 552/255->-1 122/115->10 122/115->7 552/255->-1 261/257->7, target=4739, room=42665 selected=4312 spaced=3740 at (200,200)							无端点记录	其他	Release/Batch20261226Mix/paired28-29-opening/results.tsv#44	1
+29 轮与对照	1084156551	round-19	road-plan	no clear passage between fixed contacts at (301,183)							无端点记录	其他	Release/Batch20261226Mix/round-19/results.tsv#2	9
+29 轮与对照	1141200934	extent25	plan-waterfalls	inflow does not divide the receiving reach							无端点记录	其他	Release/Batch20261226Mix/extent25/results.tsv#2	2
+29 轮与对照	1160589901	paired28-29-opening	pave-roads	native curve at (180,298): native search budget exhausted, encountered fixed terrain footprint or clearance at (177,296), encountered unjoined socket at (176,298), section 20							无端点记录	其他	Release/Batch20261226Mix/paired28-29-opening/results.tsv#18	1
+29 轮与对照	1191699952	round-14	water-plan	disconnected landing on island 1							无端点记录	其他	Release/Batch20261226Mix/round-14/results.tsv#17	2
+29 轮与对照	1195732417	round-17	plan-guides	disconnected inner ledge							无端点记录	其他	Release/Batch20261226Mix/round-17/results.tsv#20	3
+29 轮与对照	1220378852	round-19	road-plan	no clear passage between fixed contacts at (235,196)							无端点记录	其他	Release/Batch20261226Mix/round-19/results.tsv#6	9
+29 轮与对照	1232088272	round-22	plan-economy	unspent home mineral budget, home=44900 minimum=45000 plot capacity=64550							无端点记录	其他	Release/Batch20261226Mix/round-22/results.tsv#11	11
+29 轮与对照	1247031386	round-07	solve-contours	contour 21 datum 0 has no native connection from (354,235) to (335,229) (native search budget exhausted, encountered unjoined socket at (334,230), 29 guide edges)	354	235	335	229	25	29	端点间距 >10	端口无接片链	Release/Batch20261226Mix/round-07/results.tsv#22	2
+29 轮与对照	1267694011	round-09	plan-starts	missing mainland connection to bank 2 at (105,142)							无端点记录	其他	Release/Batch20261226Mix/round-09/results.tsv#33	3
+29 轮与对照	1268959009	round-20	fill-structure-surface	cliff covers native ramp course at (311,150)							无端点记录	其他	Release/Batch20261226Mix/round-20/results.tsv#46	5
+29 轮与对照	1269321119	round-11	solve-contours	contour 4 datum 0 has a connected chain from (222,181) to (222,177) (blocked landing (224,178) to (224,178), 6 guide edges)	222	181	222	177	4	6	端点间距 ≤10	通行或台地回路	Release/Batch20261226Mix/round-11/results.tsv#24	4
+29 轮与对照	1274882323	paired28-29-opening	road-plan	no complete elevated span at (4,203) section 0							无端点记录	其他	Release/Batch20261226Mix/paired28-29-opening/results.tsv#80	1
+29 轮与对照	1291937661	round-14	fill-structure-surface	disconnected water region 4							无端点记录	其他	Release/Batch20261226Mix/round-14/results.tsv#4	1
+29 轮与对照	1332888233	extent25	solve-contours	contour 9 datum 4 has a connected chain from (242,47) to (238,39) (native contacts isolated a connected face, 12 guide edges)	242	47	238	39	12	12	端点间距 >10	已接片但边界不合格	Release/Batch20261226Mix/extent25/results.tsv#6	1
+29 轮与对照	1332888233	round-25	water-plan	symmetric area plan rejected: inflow							无端点记录	其他	Release/Batch20261226Mix/round-25/results.tsv#6	4
+29 轮与对照	1405017271	round-23	report-connectivity	required cliff 27 disconnected between (23,211) and (47,233)							无端点记录	其他	Release/Batch20261226Mix/round-23/results.tsv#50	4
+29 轮与对照	1463639022	round-01	place-bridge-huts	no accessible repair hut for internal bridge at (159,171)							无端点记录	其他	Release/Batch20261226Mix/round-01/results.tsv#4	1
+29 轮与对照	1534219263	round-17	solve-contours	contour 6 datum 0 has no native connection from (226,248) to (226,244) (no non-overlapping native connection, 5 guide edges)	226	248	226	244	4	5	端点间距 ≤10	端口无接片链	Release/Batch20261226Mix/round-17/results.tsv#39	3
+29 轮与对照	1542266611	round-14	report-connectivity	required cliff 4 disconnected between (157,61) and (162,52)							无端点记录	其他	Release/Batch20261226Mix/round-14/results.tsv#19	5
+29 轮与对照	1550502329	round-20	plan-starts	missing mainland connection to bank 2 at (194,57)							无端点记录	其他	Release/Batch20261226Mix/round-20/results.tsv#41	4
+29 轮与对照	1554207851	round-05	report-connectivity	required cliff 27 disconnected between (131,321) and (125,313)							无端点记录	其他	Release/Batch20261226Mix/round-05/results.tsv#13	5
+29 轮与对照	1570131578	round-27	plan-economy	unspent home mineral budget, home=40200 minimum=45000 plot capacity=101400							无端点记录	其他	Release/Batch20261226Mix/round-27/results.tsv#32	2
+29 轮与对照	1573074290	round-09	solve-contours	contour 22 datum 0 has no native connection from (192,174) to (189,166) (native search budget exhausted, 13 guide edges)	192	174	189	166	11	13	端点间距 >10	端口无接片链	Release/Batch20261226Mix/round-09/results.tsv#51	5
+29 轮与对照	1605821718	round-05	solve-contours	contour 31 datum 0 has a connected chain from (210,310) to (217,307) (arc changed face incidence, 20 guide edges)	210	310	217	307	10	20	明显绕行	已接片但边界不合格	Release/Batch20261226Mix/round-05/results.tsv#44	1
+29 轮与对照	1618054263	all26v1	report-connectivity	required cliff 4 disconnected between (277,121) and (263,76)							无端点记录	其他	Release/Batch20261226Mix/all26v1/results.tsv#59	1
+29 轮与对照	1618054263	round-19	solve-contours	contour 39 datum 0 has a connected chain from (202,397) to (208,390) (no continuous native edge trace, 12 guide edges)	202	397	208	390	13	12	端点间距 >10	已接片但边界不合格	Release/Batch20261226Mix/round-19/results.tsv#32	2
+29 轮与对照	1714694316	round-04	pave-roads	native curve at (171,296): no non-overlapping native connection, encountered fixed terrain footprint or clearance at (169,295), encountered unjoined socket at (173,295), section 33, nearest rejected contact with section 32 at (169,293) (3 steps from guide)							无端点记录	其他	Release/Batch20261226Mix/round-04/results.tsv#8	2
+29 轮与对照	1726207948	round-06	water-plan	no supported split contour, faces 1956/867->-1 1956/867->-1 1956/867->-1 1956/867->-1, target=8179, room=43165 selected=8520 spaced=7824 at (200,200)							无端点记录	其他	Release/Batch20261226Mix/round-06/results.tsv#4	2
+29 轮与对照	1752616737	round-17	solve-contours	inner cycle changed enclosing face at (264,270)							无端点记录	内环所属区域	Release/Batch20261226Mix/round-17/results.tsv#44	2
+29 轮与对照	1755529946	round-13	pave-roads	native curve at (173,97): native search budget exhausted, encountered fixed terrain footprint or clearance at (171,99), encountered unjoined socket at (169,101), section 4							无端点记录	其他	Release/Batch20261226Mix/round-13/results.tsv#10	1
+29 轮与对照	1755529946	fix13b	solve-contours	contour 16 datum 0 has a connected chain from (206,305) to (212,307) (arc changed face incidence, 9 guide edges)	206	305	212	307	8	9	端点间距 ≤10	已接片但边界不合格	Release/Batch20261226Mix/fix13b/results.tsv#4	3
+29 轮与对照	1772505140	lip25check	plan-waterfalls	inflow does not divide the receiving reach							无端点记录	其他	Release/Batch20261226Mix/lip25check/results.tsv#2	1
+29 轮与对照	1783351563	paired28-29-opening	report-connectivity	required cliff 0 disconnected between (191,29) and (202,16)							无端点记录	其他	Release/Batch20261226Mix/paired28-29-opening/results.tsv#23	1
+29 轮与对照	1789289507	round-05	road-plan	inner cycle changed enclosing face at (325,188)							无端点记录	其他	Release/Batch20261226Mix/round-05/results.tsv#27	1
+29 轮与对照	1832094999	all24v1	plan-economy	insufficient accessible exterior mineral capacity, home=48300 outside=26650 required=28980							无端点记录	其他	Release/Batch20261226Mix/all24v1/results.tsv#58	2
+29 轮与对照	1832094999	round-22	solve-contours	contour 17 datum 0 has no native connection from (140,275) to (141,266) (no non-overlapping native connection, 15 guide edges)	140	275	141	266	10	15	明显绕行	端口无接片链	Release/Batch20261226Mix/round-22/results.tsv#7	4
+29 轮与对照	1845718923	round-23	solve-contours	contour 39 datum 0 has a connected chain from (191,120) to (189,120) (separated pending path ports, 6 guide edges)	191	120	189	120	2	6	明显绕行	通行或台地回路	Release/Batch20261226Mix/round-23/results.tsv#51	4
+29 轮与对照	1848182394	round-26	plan-starts	missing mainland connection to bank 2 at (255,114)							无端点记录	其他	Release/Batch20261226Mix/round-26/results.tsv#31	3
+29 轮与对照	1850728401	round-12	report-connectivity	required cliff 7 disconnected between (299,154) and (307,184)							无端点记录	其他	Release/Batch20261226Mix/round-12/results.tsv#46	2
+29 轮与对照	1878635368	round-05	solve-contours	contour 13 datum 0 has a connected chain from (303,264) to (299,270) (separated playable banks (244,226) to (299,267), 10 guide edges)	303	264	299	270	10	10	端点间距 ≤10	通行或台地回路	Release/Batch20261226Mix/round-05/results.tsv#7	3
+29 轮与对照	1917715466	fix6e	report-connectivity	required cliff 16 disconnected between (109,160) and (199,384)							无端点记录	其他	Release/Batch20261226Mix/fix6e/results.tsv#4	2
+29 轮与对照	1917715466	round-06	solve-contours	contour 21 datum 0 has no native connection from (196,332) to (192,326) (native search budget exhausted, encountered unjoined socket at (197,328), 19 guide edges)	196	332	192	326	10	19	明显绕行	端口无接片链	Release/Batch20261226Mix/round-06/results.tsv#14	3
+29 轮与对照	1987969495	round-02	road-plan	no complete elevated span at (192,9) section 0							无端点记录	其他	Release/Batch20261226Mix/round-02/results.tsv#28	4
+29 轮与对照	2005674849	lip25check	plan-waterfalls	inflow does not divide the receiving reach							无端点记录	其他	Release/Batch20261226Mix/lip25check/results.tsv#3	1
+29 轮与对照	2014451357	round-13	plan-economy	insufficient accessible exterior mineral capacity, home=49100 outside=28550 required=29460							无端点记录	其他	Release/Batch20261226Mix/round-13/results.tsv#18	2
+29 轮与对照	2019446267	round-02	solve-contours	contour 6 datum 0 has a connected chain from (134,211) to (131,216) (separated playable banks (151,258) to (105,220), 7 guide edges)	134	211	131	216	8	7	端点间距 ≤10	通行或台地回路	Release/Batch20261226Mix/round-02/results.tsv#36	2
+29 轮与对照	2063493496	round-04	solve-contours	fixed terminal no longer matches its curve endpoint							无端点记录	固定端口错位	Release/Batch20261226Mix/round-04/results.tsv#20	2
+29 轮与对照	2086406117	round-23	solve-contours	contour 11 datum 0 has a connected chain from (270,184) to (265,182) (separated playable banks (272,188) to (270,182), 7 guide edges)	270	184	265	182	7	7	端点间距 ≤10	通行或台地回路	Release/Batch20261226Mix/round-23/results.tsv#17	1
+29 轮与对照	2094411156	round-02	water-plan	invalid surveyed valley							无端点记录	其他	Release/Batch20261226Mix/round-02/results.tsv#4	1
+29 轮与对照	2108293007	round-01	report-connectivity	required cliff 27 disconnected between (386,195) and (324,148)							无端点记录	其他	Release/Batch20261226Mix/round-01/results.tsv#46	3
+29 轮与对照	2111961706	round-22	solve-contours	contour 38 datum 0 has no native connection from (53,231) to (54,224) (native search budget exhausted, 9 guide edges)	53	231	54	224	8	9	端点间距 ≤10	端口无接片链	Release/Batch20261226Mix/round-22/results.tsv#13	6
+29 轮与对照	2127991000	round-16	plan-economy	unspent home mineral budget, home=28925 minimum=45000 plot capacity=117150							无端点记录	其他	Release/Batch20261226Mix/round-16/results.tsv#16	4
+29 轮与对照	2145246599	all25v1	path-clearance	insufficient bridge saving at (213,165)							无端点记录	其他	Release/Batch20261226Mix/all25v1/results.tsv#68	6
+29 轮与对照	2145246599	all26v1	place-bridge-huts	no accessible repair hut for internal bridge at (63,140)							无端点记录	其他	Release/Batch20261226Mix/all26v1/results.tsv#70	1
+29 轮与对照	2145246599	round-24	report-connectivity	required cliff 14 disconnected between (41,177) and (42,224)							无端点记录	其他	Release/Batch20261226Mix/round-24/results.tsv#26	4
+600 张批次	15885755	original-r1	plan-economy	insufficient accessible exterior mineral capacity, home=45050 outside=19150 required=27030							无端点记录	其他	Release/Batch20261224Fix/random200-r1.log	4
+600 张批次	57809179	original-r3	pave-roads	native curve at (305,220): no non-overlapping native connection, encountered fixed terrain f							无端点记录	其他	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	123157665	original-r1	solve-contours	contour 17 datum 0 has no native connection from (225,294) to (218,290) (no non-overlapp	225	294	218	290	11		端点间距 >10	端口无接片链	Release/Batch20261224Fix/random200-r1.log	4
+600 张批次	167678205	original-r1	report-connectivity	asymmetric outer bypass around divider heads							无端点记录	其他	Release/Batch20261224Fix/random200-r1.log	4
+600 张批次	174473713	totalD	solve-contours	contour 13 datum 4 has a connected chain from (228,248) to (223,258) (separated playable banks (112,161) to (226,229), 15 guide edges)	228	248	223	258	15	15	端点间距 >10	通行或台地回路	Release/Batch20261224Fix/perf/totalD/results.tsv	1
+600 张批次	208292367	totalA	solve-contours	contour 2 datum 0 has a connected chain from (233,235) to (249,210) (lost terrace circuit (203,142) to (252,197), 42 guide edges)	233	235	249	210	41	42	端点间距 >10	通行或台地回路	Release/Batch20261224Fix/perf/totalA/results.tsv	1
+600 张批次	222394421	totalB	solve-contours	contour 1 datum 4 has a connected chain from (321,161) to (307,154) (separated playable banks (345,180) to (294,139), 31 guide edges)	321	161	307	154	21	31	端点间距 >10	通行或台地回路	Release/Batch20261224Fix/perf/totalB/results.tsv	1
+600 张批次	243889055	original-r2	plan-economy	unspent home mineral budget, home=43450 minimum=45000 plot capacity=121100							无端点记录	其他	Release/Batch20261224Fix/random200-r2-missing.log	3
+600 张批次	324575871	original-r3	solve-contours	contour 10 datum 4 has a connected chain from (84,284) to (105,267) (separated playable	84	284	105	267	38		端点间距 >10	通行或台地回路	Release/Batch20261224Fix/random200-r3.log	1
+600 张批次	351929249	original-r2	pave-roads	native curve at (223,287): no non-overlapping native connection, encountered fixed terrain f							无端点记录	其他	Release/Batch20261224Fix/random200-r2.log	3
+600 张批次	377717339	original-r1	water-plan	unresolved island landing or disconnected sea							无端点记录	其他	Release/Batch20261224Fix/random200-r1.log	3
+600 张批次	394109585	original-r3	solve-contours	contour 5 datum 0 has a connected chain from (265,153) to (274,142) (separated playable	265	153	274	142	20		端点间距 >10	通行或台地回路	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	434924067	original-r2	solve-contours	contour 4 datum 0 has a connected chain from (304,158) to (313,163) (separated playable	304	158	313	163	14		端点间距 >10	通行或台地回路	Release/Batch20261224Fix/random200-r2.log	3
+600 张批次	462891577	original-r1	pave-roads	native curve at (72,223): native search budget exhausted, encountered fixed terrain footprin							无端点记录	其他	Release/Batch20261224Fix/random200-r1.log	3
+600 张批次	494760281	original-r3	finalize-guides	relief guide 1 has a near-straight reach of 36.390246 cells at (250,165)							无端点记录	其他	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	494760281	totalB	solve-contours	contour 3 datum 0 has a connected chain from (181,287) to (154,259) (separated playable banks (228,95) to (149,239), 59 guide edges)	181	287	154	259	55	59	端点间距 >10	通行或台地回路	Release/Batch20261224Fix/perf/totalB/results.tsv	1
+600 张批次	546784425	original-r1	pave-roads	native curve at (198,327): native search budget exhausted, encountered fixed terrain footpri							无端点记录	其他	Release/Batch20261224Fix/random200-r1.log	3
+600 张批次	551064087	original-r3	TIMEOUT	TIMEOUT							无端点记录	其他	Release/Batch20261224Fix/random200-r3.log	1
+600 张批次	551064087	totalJ-base	solve-contours	contour 0 datum 0 has a connected chain from (188,118) to (186,110) (separated playable banks (216,303) to (177,134), 10 guide edges)	188	118	186	110	10	10	端点间距 ≤10	通行或台地回路	Release/Batch20261224Fix/perf/totalJ-base/results.tsv	2
+600 张批次	612548693	original-r3	plan-starts	no common walk components for symmetric 6x6 cores, eligible centers=15893 complete groups=0							无端点记录	其他	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	645042263	totalC	road-plan	no clear passage between fixed contacts at (197,59)							无端点记录	其他	Release/Batch20261224Fix/perf/totalC/results.tsv	1
+600 张批次	690138905	original-r2	plan-starts	no common walk components for symmetric 6x6 cores, eligible centers=21369 complete groups=0							无端点记录	其他	Release/Batch20261224Fix/random200-r2.log	3
+600 张批次	699143241	totalC	road-plan	no clear passage between fixed contacts at (86,190)							无端点记录	其他	Release/Batch20261224Fix/perf/totalC/results.tsv	1
+600 张批次	739267749	original-r3	solve-contours	contour 1 datum 0 has no native connection from (194,190) to (186,190) (no non-overlappi	194	190	186	190	8		端点间距 ≤10	端口无接片链	Release/Batch20261224Fix/random200-r3.log	1
+600 张批次	785956591	totalC	road-plan	no clear passage between fixed contacts at (244,90)							无端点记录	其他	Release/Batch20261224Fix/perf/totalC/results.tsv	1
+600 张批次	786915577	original-r1	plan-starts	no common walk components for symmetric 6x6 cores, eligible centers=17723 complete groups=0							无端点记录	其他	Release/Batch20261224Fix/random200-r1.log	3
+600 张批次	1014744881	totalA	solve-contours	contour 1 datum 0 has a connected chain from (151,75) to (156,73) (separated playable banks (120,114) to (134,92), 9 guide edges)	151	75	156	73	7	9	端点间距 ≤10	通行或台地回路	Release/Batch20261224Fix/perf/totalA/results.tsv	1
+600 张批次	1022659931	original-r3	TIMEOUT	TIMEOUT							无端点记录	其他	Release/Batch20261224Fix/random200-r3.log	2
+600 张批次	1022659931	totalK-base	solve-contours	contour 1 datum 0 has a connected chain from (118,222) to (121,215) (separated playable banks (226,169) to (119,211), 12 guide edges)	118	222	121	215	10	12	端点间距 ≤10	通行或台地回路	Release/Batch20261224Fix/perf/totalK-base/results.tsv	1
+600 张批次	1045227415	original-r3	solve-contours	contour 13 datum 4 has a connected chain from (104,304) to (119,293) (separated playable	104	304	119	293	26		端点间距 >10	通行或台地回路	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	1047500871	original-r3	plan-starts	no common walk components for symmetric 6x6 cores, eligible centers=13459 complete groups=0							无端点记录	其他	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	1115996467	original-r2	plan-starts	no common walk components for symmetric 6x6 cores, eligible centers=13805 complete groups=0							无端点记录	其他	Release/Batch20261224Fix/random200-r2.log	3
+600 张批次	1119695781	original-r1	report-connectivity	asymmetric outer bypass around divider heads							无端点记录	其他	Release/Batch20261224Fix/random200-r1.log	3
+600 张批次	1119715785	totalB	solve-contours	contour 18 datum 0 has no native connection from (243,66) to (250,79) (native search budget exhausted, encountered unjoined socket at (248,77), 26 guide edges)	243	66	250	79	20	26	端点间距 >10	端口无接片链	Release/Batch20261224Fix/perf/totalB/results.tsv	1
+600 张批次	1136927327	original-r2	solve-contours	inner cycle changed enclosing face at (206,134)							无端点记录	内环所属区域	Release/Batch20261224Fix/random200-r2.log	3
+600 张批次	1200005765	totalA	solve-contours	contour 6 datum 0 has no native connection from (78,151) to (82,148) (no non-overlapping native connection, 13 guide edges)	78	151	82	148	7	13	明显绕行	端口无接片链	Release/Batch20261224Fix/perf/totalA/results.tsv	1
+600 张批次	1217475789	original-r2	plan-economy	insufficient accessible exterior mineral capacity, home=0 outside=0 required=0							无端点记录	其他	Release/Batch20261224Fix/random200-r2.log	3
+600 张批次	1234872779	original-r2	water-plan	ambiguous island in corresponding basin at (222,157)							无端点记录	其他	Release/Batch20261224Fix/random200-r2.log	3
+600 张批次	1262938059	original-r1	solve-contours	contour 23 datum 0 has a connected chain from (301,235) to (319,228) (separated playable	301	235	319	228	25		端点间距 >10	通行或台地回路	Release/Batch20261224Fix/random200-r1.log	3
+600 张批次	1272537095	totalA	water-plan	narrow divide lost a bank							无端点记录	其他	Release/Batch20261224Fix/perf/totalA/results.tsv	1
+600 张批次	1289406767	original-r2	road-plan	no clear passage between fixed contacts at (229,245)							无端点记录	其他	Release/Batch20261224Fix/random200-r2-missing.log	3
+600 张批次	1342552491	original-r1	pave-roads	native curve at (72,208): native search budget exhausted, encountered fixed terrain footprin							无端点记录	其他	Release/Batch20261224Fix/random200-r1.log	3
+600 张批次	1343720847	other541	solve-contours	contour 3 datum 4 has a connected chain from (217,108) to (218,103) (separated playable banks (303,186) to (209,79), 9 guide edges)	217	108	218	103	6	9	端点间距 ≤10	通行或台地回路	Release/Batch20261224Fix/perf/other541/results.tsv	3
+600 张批次	1345066969	original-r3	report-connectivity	required cliff 3 disconnected between (201,204) and (220,167)							无端点记录	其他	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	1360336833	totalA	solve-contours	contour 4 datum 0 has no native connection from (98,203) to (99,211) (no non-overlapping native connection, 12 guide edges)	98	203	99	211	9	12	端点间距 ≤10	端口无接片链	Release/Batch20261224Fix/perf/totalA/results.tsv	1
+600 张批次	1370611981	original-r2	solve-contours	contour 4 datum 0 has a connected chain from (97,223) to (99,216) (separated playable ba	97	223	99	216	9		端点间距 ≤10	通行或台地回路	Release/Batch20261224Fix/random200-r2.log	1
+600 张批次	1375884741	totalD	solve-contours	inner cycle changed enclosing face at (163,259)							无端点记录	内环所属区域	Release/Batch20261224Fix/perf/totalD/results.tsv	1
+600 张批次	1396847691	totalA	pave-roads	native curve at (222,264): no non-overlapping native connection, encountered fixed terrain footprint or clearance at (249,302), encountered unjoined socket at (251,300), section 26, nearest rejected contact with section 16 at (198,264) (24 steps from guide)							无端点记录	其他	Release/Batch20261224Fix/perf/totalA/results.tsv	1
+600 张批次	1449712743	original-r3	road-plan	no clear passage between fixed contacts at (164,233)							无端点记录	其他	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	1462946367	original-r3	road-plan	terminal edit cuts channel							无端点记录	其他	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	1462946367	totalB	solve-contours	contour 5 datum 0 has a connected chain from (207,208) to (215,212) (separated playable banks (221,205) to (103,200), 13 guide edges)	207	208	215	212	12	13	端点间距 >10	通行或台地回路	Release/Batch20261224Fix/perf/totalB/results.tsv	1
+600 张批次	1479752883	original-r1	solve-contours	contour 19 datum 0 has no native connection from (130,271) to (121,276) (no non-overlapp	130	271	121	276	14		端点间距 >10	端口无接片链	Release/Batch20261224Fix/random200-r1.log	3
+600 张批次	1490905315	original-r3	plan-economy	insufficient accessible exterior mineral capacity, home=47925 outside=19900 required=28755							无端点记录	其他	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	1526495137	original-r3	solve-contours	contour 0 datum 0 has a connected chain from (271,140) to (276,135) (separated playable	271	140	276	135	10		端点间距 ≤10	通行或台地回路	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	1556689119	totalC	road-plan	no clear passage between fixed contacts at (62,201)							无端点记录	其他	Release/Batch20261224Fix/perf/totalC/results.tsv	1
+600 张批次	1575525063	original-r3	pave-roads	native curve at (99,232): native search budget exhausted, encountered fixed terrain footprin							无端点记录	其他	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	1575525063	totalB	solve-contours	contour 14 datum 0 has a connected chain from (288,232) to (307,200) (separated playable banks (250,257) to (315,179), 61 guide edges)	288	232	307	200	51	61	端点间距 >10	通行或台地回路	Release/Batch20261224Fix/perf/totalB/results.tsv	1
+600 张批次	1599656737	totalC	road-plan	no clear passage between fixed contacts at (148,141)							无端点记录	其他	Release/Batch20261224Fix/perf/totalC/results.tsv	1
+600 张批次	1686701035	totalC	road-plan	no clear passage between fixed contacts at (316,159)							无端点记录	其他	Release/Batch20261224Fix/perf/totalC/results.tsv	1
+600 张批次	1691721673	original-r2	road-plan	terminal edit cuts channel							无端点记录	其他	Release/Batch20261224Fix/random200-r2.log	3
+600 张批次	1692073455	original-r3	water-plan	no supported reaches contour, faces, room=67402 selected=274 spaced=0 at (200,200)							无端点记录	其他	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	1705848123	totalD	solve-contours	contour 19 datum 0 has no native connection from (171,254) to (174,257) (no non-overlapping native connection, 14 guide edges)	171	254	174	257	6	14	明显绕行	端口无接片链	Release/Batch20261224Fix/perf/totalD/results.tsv	1
+600 张批次	1717271061	original-r3	road-plan	bad allocation							无端点记录	其他	Release/Batch20261224Fix/random200-r3.log	1
+600 张批次	1717271061	totalB	solve-contours	contour 51 datum 0 has a connected chain from (122,204) to (116,194) (separated playable banks (115,222) to (123,197), 18 guide edges)	122	204	116	194	16	18	端点间距 >10	通行或台地回路	Release/Batch20261224Fix/perf/totalB/results.tsv	1
+600 张批次	1737496359	original-r1	road-plan	no clear passage between fixed contacts at (232,188)							无端点记录	其他	Release/Batch20261224Fix/random200-r1.log	3
+600 张批次	1738456251	totalD	solve-contours	contour 37 datum 4 has a connected chain from (207,338) to (214,339) (separated playable banks (307,264) to (213,337), 8 guide edges)	207	338	214	339	8	8	端点间距 ≤10	通行或台地回路	Release/Batch20261224Fix/perf/totalD/results.tsv	1
+600 张批次	1790605301	totalC	road-plan	no clear passage between fixed contacts at (217,134)							无端点记录	其他	Release/Batch20261224Fix/perf/totalC/results.tsv	1
+600 张批次	1816746257	totalB	solve-contours	contour 1 datum 4 has a connected chain from (196,137) to (185,130) (lost terrace circuit (227,125) to (273,196), 24 guide edges)	196	137	185	130	18	24	端点间距 >10	通行或台地回路	Release/Batch20261224Fix/perf/totalB/results.tsv	1
+600 张批次	1839821985	totalB	solve-contours	contour 11 datum 0 has a connected chain from (5,204) to (17,204) (no continuous native edge trace, 28 guide edges)	5	204	17	204	12	28	明显绕行	已接片但边界不合格	Release/Batch20261224Fix/perf/totalB/results.tsv	1
+600 张批次	1848023057	original-r2	solve-contours	contour 18 datum 0 has no native connection from (206,269) to (211,269) (no non-overlapp	206	269	211	269	5		端点间距 ≤10	端口无接片链	Release/Batch20261224Fix/random200-r2.log	3
+600 张批次	1868948833	totalD	pave-roads	native curve at (150,152): native search budget exhausted, encountered fixed terrain footprint or clearance at (150,151), encountered unjoined socket at (153,151), section 2							无端点记录	其他	Release/Batch20261224Fix/perf/totalD/results.tsv	1
+600 张批次	1882589419	totalG	solve-contours	contour 9 datum 0 has no native connection from (92,233) to (86,234) (native search budget exhausted, encountered unjoined socket at (99,251), 20 guide edges)	92	233	86	234	7	20	明显绕行	端口无接片链	Release/Batch20261224Fix/perf/totalG/results.tsv	1
+600 张批次	1897635503	original-r3	solve-contours	contour 1 datum 0 has no native connection from (187,112) to (180,115) (no non-overlappi	187	112	180	115	10		端点间距 ≤10	端口无接片链	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	1961399025	original-r2	plan-starts	missing mainland connection to bank 2 at (299,106)							无端点记录	其他	Release/Batch20261224Fix/random200-r2.log	3
+600 张批次	1964772441	original-r3	solve-contours	contour 9 datum 8 has a connected chain from (117,227) to (109,231) (separated playable	117	227	109	231	12		端点间距 >10	通行或台地回路	Release/Batch20261224Fix/random200-r3.log	1
+600 张批次	1968809873	original-r3	solve-contours	contour 14 datum 0 has a connected chain from (139,269) to (145,266) (separated playable	139	269	145	266	9		端点间距 ≤10	通行或台地回路	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	1981072517	original-r1	plan-economy	insufficient accessible exterior mineral capacity, home=0 outside=0 required=0							无端点记录	其他	Release/Batch20261224Fix/random200-r1.log	3
+600 张批次	2000538409	original-r2	solve-contours	inner cycle changed enclosing face at (227,163)							无端点记录	内环所属区域	Release/Batch20261224Fix/random200-r2.log	3
+600 张批次	2025375779	original-r3	pave-roads	native curve at (214,140): no non-overlapping native connection, section 6							无端点记录	其他	Release/Batch20261224Fix/random200-r3.log	3
+600 张批次	2036244761	original-r1	solve-contours	contour 1 datum 0 has a connected chain from (224,254) to (235,254) (lost terrace circui	224	254	235	254	11		端点间距 >10	通行或台地回路	Release/Batch20261224Fix/random200-r1.log	3
+600 张批次	2036543453	original-r2	plan-starts	no common walk components for symmetric 6x6 cores, eligible centers=11188 complete groups=0							无端点记录	其他	Release/Batch20261224Fix/random200-r2.log	3
+600 张批次	2108926681	original-r2	plan-economy	insufficient accessible exterior mineral capacity, home=54050 outside=20275 required=32430							无端点记录	其他	Release/Batch20261224Fix/random200-r2.log	3
+历史索引	29873137	20261218-174257	plan-guides	duplicate directed guide edge at (251,281) on curves 16 and 34							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#12	2
+历史索引	60951804	Validation/VBwaplay	audit-traffic	RuntimeError: lane stops inside ('66', '21')							无端点记录	其他	docs/交通系统失败记录.tsv#535	1
+历史索引	60951804	Validation/UZhundred	solve-contours	contour 42 datum 0 has a connected chain from (269,332) to (252,332) (the actual edges do not form a continuous boundary, 18 guide edges)	269	332	252	332	17	18	端点间距 >10	已接片但边界不合格	docs/交通系统失败记录.tsv#507	9
+历史索引	120949816	20261218-091755	path-clearance								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#26	1
+历史索引	136997070	TWverify	path-clearance	curve clearance blocked at (196,210) by surface							无端点记录	其他	docs/交通系统失败记录.tsv#9	1
+历史索引	151789700	20261218-091755	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#18	1
+历史索引	240657553	URhundred	audit-yrm	wood_bridge_clearance(41,241) wood_bridge_head(39,238) filler_only_loop(214,209) filler_only_loop(215,209) filler_only_loop(214,210) filler_only_loop(215,210)							无端点记录	其他	docs/交通系统失败记录.tsv#377	2
+历史索引	247645912	UFverify	road-plan	no clear passage between fixed contacts at (200,114)							无端点记录	其他	docs/交通系统失败记录.tsv#27	11
+历史索引	247645912	UZhundred	solve-contours	contour 49 datum 0 has no native connection from (160,74) to (166,68) (no non-overlapping native connection, 13 guide edges)	160	74	166	68	12	13	端点间距 >10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#21	23
+历史索引	265592272	URhundred	solve-contours	contour 33 datum 0 has a connected chain from (150,334) to (133,332) (the actual edges do not form a continuous boundary, 31 guide edges)	150	334	133	332	19	31	明显绕行	已接片但边界不合格	docs/交通系统失败记录.tsv#372	1
+历史索引	283704381	20261218-091755	path-clearance								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#24	1
+历史索引	285329461	20261219-001110	solve-contours	contour 5 datum 0 has a connected chain from (267,126) to (261,118) (the actual edges do not form a continuous boundary, 17 guide edges)	267	126	261	118	14	17	端点间距 >10	已接片但边界不合格	docs/路网与岸崖联合求解研究/历史失败索引.tsv#32	2
+历史索引	285892926	20261218-230324	solve-contours	contour 2 datum 0 has a connected chain from (176,305) to (172,303) (the actual edges do not form a continuous boundary, 16 guide edges)	176	305	172	303	6	16	明显绕行	已接片但边界不合格	docs/路网与岸崖联合求解研究/历史失败索引.tsv#23	2
+历史索引	310996485	20261218-174257	confirm-structure	duplicate directed guide edge at (31,217) on curves 6 and 32							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#10	2
+历史索引	318131885	Validation/VBwaplay	audit-traffic	RuntimeError: lane stops inside ('54', '21')							无端点记录	其他	docs/交通系统失败记录.tsv#537	1
+历史索引	318131885	URhundred	pave-roads	native curve at (289,90): no non-overlapping native connection, section 27 blocked by section 6 at (286,92)							无端点记录	其他	docs/交通系统失败记录.tsv#407	2
+历史索引	332526827	Validation/VBwaplay	audit-traffic	RuntimeError: lane stops inside ('62', '21')							无端点记录	其他	docs/交通系统失败记录.tsv#534	1
+历史索引	332526827	URhundred	pave-roads	native curve at (14,210): no non-overlapping native connection							无端点记录	其他	docs/交通系统失败记录.tsv#382	2
+历史索引	346045485	UZhundred	solve-contours	contour 13 datum 0 has a connected chain from (63,227) to (63,227) (the actual edges do not form a continuous boundary, 18 guide edges)	63	227	63	227	0	18	同点闭合	已接片但边界不合格	Release/路网失败现场/岸崖实铺/现场索引.tsv#9	9
+历史索引	384770635	20261218-174257	solve-contours	contour 11 datum 0 has no native connection from (227,108) to (239,108) (no non-overlapping native connection, 16 guide edges)	227	108	239	108	12	16	端点间距 >10	端口无接片链	docs/路网与岸崖联合求解研究/历史失败索引.tsv#6	2
+历史索引	433894671	20261219-001110	solve-contours	contour 1 datum 0 has no native connection from (232,116) to (236,116) (no non-overlapping native connection, 4 guide edges)	232	116	236	116	4	4	端点间距 ≤10	端口无接片链	docs/路网与岸崖联合求解研究/历史失败索引.tsv#42	2
+历史索引	445061201	UNkplay	fill-structure-surface	surface cannot support fixed frame at (195,29)							无端点记录	其他	docs/交通系统失败记录.tsv#141	2
+历史索引	445061201	UNnplay	pave-roads	native curve at (374,210): no non-overlapping native connection							无端点记录	其他	docs/交通系统失败记录.tsv#150	10
+历史索引	445061201	UIfullB	solve-contours	contour 59 datum 0 has no native connection from (75,125) to (88,123) (entry cannot reach the exit, 1 inlet seats and 5 outlet seats, 16 guide edges)	75	125	88	123	15	16	端点间距 >10	端口无接片链	docs/交通系统失败记录.tsv#67	13
+历史索引	461963334	20261218-174257	finalize-guides	water guide 6 has a near-straight reach of 43.353921 cells at (234,199)							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#2	2
+历史索引	475261260	UFverify	road-plan	no clear passage between fixed contacts at (108,112)							无端点记录	其他	docs/交通系统失败记录.tsv#33	1
+历史索引	475261260	UZhundred	solve-contours	contour 83 datum 0 has no native connection from (159,103) to (162,86) (no non-overlapping native connection, 24 guide edges)	159	103	162	86	20	24	端点间距 >10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#34	14
+历史索引	499365876	UZhundred	solve-contours	contour 8 datum 0 has no native connection from (323,152) to (326,157) (no non-overlapping native connection, 10 guide edges)	323	152	326	157	8	10	端点间距 ≤10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#7	6
+历史索引	645826899	20261219-001110	plan-guides	duplicate directed guide edge at (283,137) on curves 2 and 20							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#33	2
+历史索引	648086725	Validation/VEmplay	pave-roads	native curve at (45,182): no non-overlapping native connection							无端点记录	其他	docs/交通系统失败记录.tsv#730	4
+历史索引	648086725	UFverify	road-plan	no clear passage between fixed contacts at (33,187)							无端点记录	其他	docs/交通系统失败记录.tsv#20	1
+历史索引	648086725	UZhundred	solve-contours	contour 56 datum 0 has no native connection from (40,213) to (46,213) (native search budget exhausted, 9 guide edges)	40	213	46	213	6	9	端点间距 ≤10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#6	10
+历史索引	650853303	URhundred	audit-yrm	filler_only_loop(152,265) filler_only_loop(153,265) filler_only_loop(152,266) filler_only_loop(153,266) filler_only_loop(234,145) filler_only_loop(235,145) filler_only_loop(234,146) filler_only_loop(235,146) filler_only_loop(239,145) filler_only_loop(240,145) filler_only_loop(239,146) filler_only_loop(240,146)							无端点记录	其他	docs/交通系统失败记录.tsv#398	2
+历史索引	670177114	UIfullA	solve-contours	contour 30 datum 0 has no native connection from (133,333) to (130,329) (15 native chains did not trace a continuous arc; native chains do not form a legal surface in this window, 6 guide edges)	133	333	130	329	7	6	端点间距 ≤10	端口无接片链	docs/交通系统失败记录.tsv#60	2
+历史索引	675562595	Validation/VFeplay	audit-yrm	shore_land_side(136,335)							无端点记录	其他	docs/交通系统失败记录.tsv#812	1
+历史索引	675562595	UUverify	road-plan	no clear passage between fixed contacts at (193,326)							无端点记录	其他	docs/交通系统失败记录.tsv#431	1
+历史索引	675562595	UZhundred	solve-contours	contour 7 datum 0 has no native connection from (133,115) to (133,122) (no non-overlapping native connection, 8 guide edges)	133	115	133	122	7	8	端点间距 ≤10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#15	24
+历史索引	690764300	UNqplay	audit-yrm	cliff_shore_clearance(97,176) cliff_shore_clearance(206,164) cliff_shore_clearance(207,165) cliff_shore_clearance(250,142) cliff_shore_clearance(251,143) cliff_shore_clearance(295,205) cliff_shore_clearance(297,207) cliff_shore_clearance(297,186) road_shore_reservation(44,195) road_shore_reservation(50,181) road_shore_reservation(66,241) road_shore_reservation(76,205) road_shore_reservation(76,206) road_shore_reservation(76,207) road_shore_reservation(76,208) road_shore_reservation(86,181) road_shore_reservation(286,194) road_shore_reservation(286,195) road_shore_reservation(286,196) road_shore_reservation(286,197) road_shore_reservation(286,198) road_shore_reservation(286,199) road_shore_reservation(316,120) road_shore_reservation(316,121) shore_macro_monotony(90,195)							无端点记录	其他	docs/交通系统失败记录.tsv#164	9
+历史索引	690764300	UNfplay	fill-structure-surface	shore contour 39 has no room for a legal 1–2-cell beach sequence at (75,197)							无端点记录	其他	docs/交通系统失败记录.tsv#126	3
+历史索引	690764300	UNsplay	pave-roads	native curve at (77,210): no non-overlapping native connection, section 306 blocked by section 68 at (76,208)							无端点记录	其他	docs/交通系统失败记录.tsv#173	7
+历史索引	690764300	UKcplay	solve-contours	contour 39 datum 0 has no native connection from (83,194) to (78,214) (entry cannot reach the exit, 6 inlet seats and 4 outlet seats, candidate sealed the fixed approach at (80,212), 27 guide edges)	83	194	78	214	25	27	端点间距 >10	端口无接片链	docs/交通系统失败记录.tsv#81	13
+历史索引	718440254	URhundred	solve-contours	contour 13 datum 4 has a connected chain from (330,176) to (340,170) (the actual edges do not form a continuous boundary, 17 guide edges)	330	176	340	170	16	17	端点间距 >10	已接片但边界不合格	docs/交通系统失败记录.tsv#383	1
+历史索引	719375370	20261218-230324	fill-structure-surface	uncovered edge of contour 4 at (61,210)							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#28	2
+历史索引	814205491	20261218-161903	confirm-structure								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#93	1
+历史索引	819414558	20261218-230324	fill-structure-surface	uncovered edge of contour 20 at (320,243)							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#21	2
+历史索引	840095986	20261219-165415	pave-roads	native curve at (251,151): no non-overlapping native connection, encountered fixed terrain footprint or clearance at (252,151)							无端点记录	其他	docs/路网与岸崖联合求解研究/evidence/geometry-history.tsv#6	2
+历史索引	850590558	URhundred	solve-contours	contour 49 datum 0 has no native connection from (105,222) to (92,230) (no non-overlapping native connection, 23 guide edges)	105	222	92	230	21	23	端点间距 >10	端口无接片链	docs/交通系统失败记录.tsv#358	1
+历史索引	853377582	UFverify	road-plan	no clear passage between fixed contacts at (177,369)							无端点记录	其他	docs/交通系统失败记录.tsv#21	4
+历史索引	853377582	URhundred	solve-contours	contour 41 datum 0 has a connected chain from (26,204) to (13,212) (the actual edges do not form a continuous boundary, 29 guide edges)	26	204	13	212	21	29	端点间距 >10	已接片但边界不合格	docs/交通系统失败记录.tsv#361	4
+历史索引	900216089	20261218-174257	plan-guides	duplicate directed guide edge at (372,206) on curves 16 and 26							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#15	2
+历史索引	933825544	20261218-230324	confirm-structure	duplicate directed guide edge at (348,162) on curves 10 and 27							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#20	2
+历史索引	952472927	20261219-151749	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#64	1
+历史索引	988110392	UHverify	road-plan	no clear passage between fixed contacts at (34,178)							无端点记录	其他	docs/交通系统失败记录.tsv#45	10
+历史索引	988110392	UZhundred	solve-contours	contour 37 datum 0 has no native connection from (353,248) to (341,240) (no non-overlapping native connection, 22 guide edges)	353	248	341	240	20	22	端点间距 >10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#28	16
+历史索引	1056419396	20261218-091755	path-clearance								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#28	1
+历史索引	1068231801	20261218-230324	plan-guides	duplicate directed guide edge at (234,292) on curves 13 and 23							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#24	2
+历史索引	1070914988	20261218-230324	confirm-structure	duplicate directed guide edge at (176,361) on curves 18 and 32							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#27	2
+历史索引	1091537083	20261218-161903	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#89	1
+历史索引	1113343450	20261218-230324	fill-structure-surface	uncovered edge of contour 15 at (283,227)							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#22	2
+历史索引	1148982108	20261218-161903	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#88	1
+历史索引	1204083124	20261219-151749	path-clearance								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#41	1
+历史索引	1207636116	Validation/VAbplay	audit-traffic	RuntimeError: paving-local-exchanges.tsv line 5 committed a failed exchange							无端点记录	其他	docs/交通系统失败记录.tsv#498	1
+历史索引	1207636116	URhundred	solve-contours	contour 42 datum 0 has a connected chain from (374,193) to (377,178) (the actual edges do not form a continuous boundary, 26 guide edges)	374	193	377	178	18	26	端点间距 >10	已接片但边界不合格	docs/交通系统失败记录.tsv#352	5
+历史索引	1253455218	20261218-174257	solve-contours	contour 38 datum 0 has a connected chain from (211,363) to (212,373) (the actual edges do not form a continuous boundary, 15 guide edges)	211	363	212	373	11	15	端点间距 >10	已接片但边界不合格	docs/路网与岸崖联合求解研究/历史失败索引.tsv#4	2
+历史索引	1270300708	20261218-161810	finalize-guides								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#81	1
+历史索引	1279821450	20261218-174257	solve-contours	contour 43 datum 0 has no native connection from (219,256) to (227,263) (no non-overlapping native connection, 14 guide edges)	219	256	227	263	15	14	端点间距 >10	端口无接片链	docs/路网与岸崖联合求解研究/历史失败索引.tsv#5	2
+历史索引	1280636802	20261218-174257	solve-contours	contour 10 datum 4 has a connected chain from (315,238) to (313,250) (the actual edges do not form a continuous boundary, 15 guide edges)	315	238	313	250	14	15	端点间距 >10	已接片但边界不合格	docs/路网与岸崖联合求解研究/历史失败索引.tsv#11	2
+历史索引	1317082982	URhundred	road-plan	no clear passage between fixed contacts at (183,227)							无端点记录	其他	docs/交通系统失败记录.tsv#396	3
+历史索引	1317082982	UZhundred	solve-contours	contour 59 datum 0 has no native connection from (317,235) to (329,240) (no non-overlapping native connection, 22 guide edges)	317	235	329	240	17	22	端点间距 >10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#16	3
+历史索引	1359835962	Validation/VBxfplay	audit-yrm	bridge_deck_occluded(303,150) bridge_deck_occluded(303,151) bridge_deck_occluded(304,150) bridge_deck_occluded(304,151) bridge_deck_occluded(305,150) bridge_deck_occluded(305,151) bridge_deck_occluded(306,150) bridge_deck_occluded(306,151) bridge_deck_occluded(307,151)							无端点记录	其他	docs/交通系统失败记录.tsv#543	1
+历史索引	1359835962	Validation/UZhundred	pave-roads	native curve at (194,390): no non-overlapping native connection							无端点记录	其他	docs/交通系统失败记录.tsv#480	2
+历史索引	1359835962	URhundred	solve-contours	contour 5 datum 4 has no native connection from (221,236) to (203,237) (no non-overlapping native connection, 22 guide edges)	221	236	203	237	19	22	端点间距 >10	端口无接片链	docs/交通系统失败记录.tsv#348	3
+历史索引	1407701059	URhundred	solve-contours	contour 21 datum 0 has a connected chain from (73,273) to (72,264) (the actual edges do not form a continuous boundary, 11 guide edges)	73	273	72	264	10	11	端点间距 ≤10	已接片但边界不合格	docs/交通系统失败记录.tsv#391	1
+历史索引	1456439076	UZhundred	solve-contours	contour 37 datum 0 has no native connection from (317,209) to (311,215) (no non-overlapping native connection, 15 guide edges)	317	209	311	215	12	15	端点间距 >10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#11	6
+历史索引	1501669287	URhundred	audit-network	RuntimeError: low bridge 153 displaced off its water reach							无端点记录	其他	docs/交通系统失败记录.tsv#409	3
+历史索引	1501669287	Validation/VDfplay	audit-traffic	RuntimeError: low bridge 153 displaced off its water reach							无端点记录	其他	docs/交通系统失败记录.tsv#595	1
+历史索引	1501669287	VBxfplay	pave-roads	native curve at (222,150): no non-overlapping native connection							无端点记录	其他	Release/路网失败现场/岸崖实铺/现场索引.tsv#33	8
+历史索引	1528901445	UXverify	road-plan	no clear passage between fixed contacts at (32,184)							无端点记录	其他	docs/交通系统失败记录.tsv#460	1
+历史索引	1528901445	UZhundred	solve-contours	contour 54 datum 0 has no native connection from (53,216) to (48,213) (no non-overlapping native connection, 9 guide edges)	53	216	48	213	8	9	端点间距 ≤10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#3	13
+历史索引	1573227586	20261219-001110	solve-contours	contour 35 datum 0 has a connected chain from (182,322) to (160,324) (the actual edges do not form a continuous boundary, 41 guide edges)	182	322	160	324	24	41	明显绕行	已接片但边界不合格	docs/路网与岸崖联合求解研究/历史失败索引.tsv#34	2
+历史索引	1592243720	URhundred	audit-yrm	filler_only_loop(229,235) filler_only_loop(230,235) filler_only_loop(229,236) filler_only_loop(230,236) filler_only_loop(252,292) filler_only_loop(253,292) filler_only_loop(252,293) filler_only_loop(253,293)							无端点记录	其他	docs/交通系统失败记录.tsv#379	2
+历史索引	1607521277	Validation/VDcplay	audit-network	RuntimeError: expect a direct crossing for 22 at (315, 282)..(315, 284)							无端点记录	其他	docs/交通系统失败记录.tsv#584	2
+历史索引	1607521277	UFverify	road-plan	no clear passage between fixed contacts at (312,285)							无端点记录	其他	docs/交通系统失败记录.tsv#31	13
+历史索引	1607521277	UZhundred	solve-contours	contour 9 datum 0 has no native connection from (163,125) to (163,130) (no non-overlapping native connection, 8 guide edges)	163	125	163	130	5	8	端点间距 ≤10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#29	7
+历史索引	1614836985	UZhundred	solve-contours	contour 9 datum 4 has a connected chain from (113,124) to (113,124) (the actual edges do not form a continuous boundary, 28 guide edges)	113	124	113	124	0	28	同点闭合	已接片但边界不合格	Release/路网失败现场/岸崖实铺/现场索引.tsv#23	4
+历史索引	1676957093	20261218-161903	solve-contours								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#94	1
+历史索引	1702141958	URhundred	pave-roads	native curve at (15,211): no non-overlapping native connection							无端点记录	其他	docs/交通系统失败记录.tsv#405	3
+历史索引	1710486561	20261218-174257	plan-guides	duplicate directed guide edge at (181,126) on curves 0 and 24							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#17	2
+历史索引	1745407842	20261218-174257	check-ground-bridges	blocked under elevated deck at (238,137)							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#9	2
+历史索引	1817696126	Validation/UZhundred	audit-traffic	RuntimeError: paving-local-exchanges.tsv line 3 committed a failed exchange							无端点记录	其他	docs/交通系统失败记录.tsv#528	1
+历史索引	1858483763	20261218-091755	path-clearance								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#31	1
+历史索引	1872667228	20261218-131338	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#34	1
+历史索引	1923569570	20261218-230324	solve-contours	contour 7 datum 0 has no native connection from (125,156) to (125,156) (no non-overlapping native connection, 4 guide edges)	125	156	125	156	0	4	同点闭合	端口无接片链	docs/路网与岸崖联合求解研究/历史失败索引.tsv#25	2
+历史索引	1925481311	Validation/VEabplay	audit-traffic	RuntimeError: shore land face lacks same-level sand or shore at [((86, 215), (86, 214))] (1 faces)							无端点记录	其他	docs/交通系统失败记录.tsv#786	2
+历史索引	1925481311	URhundred	audit-yrm	wood_bridge_clearance(286,86) wood_bridge_head(283,84)							无端点记录	其他	docs/交通系统失败记录.tsv#362	1
+历史索引	1925481311	UZhundred	solve-contours	contour 55 datum 0 has no native connection from (83,220) to (83,214) (no non-overlapping native connection, 15 guide edges)	83	220	83	214	6	15	明显绕行	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#8	20
+历史索引	1925706452	20261219-165415	road-plan	no clear passage between fixed contacts at (184,306)							无端点记录	其他	docs/路网与岸崖联合求解研究/evidence/geometry-history.tsv#5	2
+历史索引	1929580382	20261219-151749	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#70	1
+历史索引	1937293862	20261218-230324	plan-guides	bank contact lost its opposite owner							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#30	2
+历史索引	1939628974	20261218-230324	solve-contours	contour 7 datum 0 has a connected chain from (146,135) to (131,129) (the actual edges do not form a continuous boundary, 41 guide edges)	146	135	131	129	21	41	明显绕行	已接片但边界不合格	docs/路网与岸崖联合求解研究/历史失败索引.tsv#29	2
+历史索引	1945915603	20261218-091755	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#19	1
+历史索引	1954816283	20261219-001110	solve-contours	contour 7 datum 0 has a connected chain from (289,185) to (296,188) (the actual edges do not form a continuous boundary, 12 guide edges)	289	185	296	188	10	12	端点间距 ≤10	已接片但边界不合格	docs/路网与岸崖联合求解研究/历史失败索引.tsv#36	2
+历史索引	1967169089	20261218-091755	path-clearance								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#23	1
+历史索引	1985663082	URhundred	road-plan	no clear passage between fixed contacts at (253,254)							无端点记录	其他	docs/交通系统失败记录.tsv#397	1
+历史索引	1985663082	USproof	solve-contours	contour 53 datum 0 has no native connection from (201,201) to (210,210) (no non-overlapping native connection, 24 guide edges)	201	201	210	210	18	24	端点间距 >10	端口无接片链	docs/交通系统失败记录.tsv#412	2
+历史索引	2023222339	20261218-161903	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#92	1
+历史索引	2039598681	20261219-001110	solve-contours	contour 3 datum 0 has no native connection from (196,68) to (195,72) (no non-overlapping native connection, 4 guide edges)	196	68	195	72	5	4	端点间距 ≤10	端口无接片链	docs/路网与岸崖联合求解研究/历史失败索引.tsv#37	2
+历史索引	2042239273	20261218-174257	finalize-guides	relief guide 10 has a near-straight reach of 47.729708 cells at (297,233)							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#13	2
+历史索引	2069863152	20261218-230324	pave-roads	native curve at (350,203): no non-overlapping native connection, encountered fixed terrain footprint or clearance at (351,204)							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#19	2
+历史索引	2096476327	UZhundred	solve-contours	contour 44 datum 0 has no native connection from (145,141) to (170,149) (native search budget exhausted, 40 guide edges)	145	141	170	149	33	40	端点间距 >10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#12	3
+历史索引	2103733230	URhundred	solve-contours	contour 23 datum 0 has a connected chain from (279,171) to (277,168) (the actual edges do not form a continuous boundary, 31 guide edges)	279	171	277	168	5	31	明显绕行	已接片但边界不合格	docs/交通系统失败记录.tsv#369	1
+历史索引	2128268678	20261218-131338	solve-contours								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#36	1
+历史索引	2153975256	UFverify	road-plan	no clear passage between fixed contacts at (204,220)							无端点记录	其他	docs/交通系统失败记录.tsv#18	8
+历史索引	2153975256	UKcplay	solve-contours	contour 8 datum 0 has no native connection from (169,141) to (169,138) (entry cannot reach the exit, 7 inlet seats and 3 outlet seats, candidate sealed the fixed approach at (170,136), 5 guide edges)	169	141	169	138	3	5	端点间距 ≤10	端口无接片链	docs/交通系统失败记录.tsv#82	40
+历史索引	2157698005	20261219-151749	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#47	1
+历史索引	2177536089	20261218-131338	finalize-guides								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#37	1
+历史索引	2254551506	20261218-091755	solve-contours								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#27	1
+历史索引	2262605684	20261219-165415	fill-structure-surface	disconnected water region 1							无端点记录	其他	docs/路网与岸崖联合求解研究/evidence/geometry-history.tsv#3	2
+历史索引	2293795401	Validation/VCdplay	fill-structure-surface	native footprint disagrees with its projected region at (306,294)							无端点记录	其他	docs/交通系统失败记录.tsv#573	1
+历史索引	2293795401	UZhundred	solve-contours	contour 48 datum 0 has a connected chain from (303,260) to (320,254) (the actual edges do not form a continuous boundary, 32 guide edges)	303	260	320	254	23	32	端点间距 >10	已接片但边界不合格	Release/路网失败现场/岸崖实铺/现场索引.tsv#5	5
+历史索引	2319546093	20261218-174257	pave-roads	native curve at (231,189): no non-overlapping native connection, encountered fixed terrain footprint or clearance at (230,190)							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#14	2
+历史索引	2329659093	Validation/VEacplay	audit-traffic	RuntimeError: discarded a fixed, open or protected loop 25							无端点记录	其他	docs/交通系统失败记录.tsv#788	3
+历史索引	2329659093	UZhundred	fill-structure-surface	final boundaries do not separate their sides at (72,270)							无端点记录	其他	Release/路网失败现场/岸崖实铺/现场索引.tsv#27	6
+历史索引	2329659093	Validation/VExplay	pave-roads	native curve at (75,151): no non-overlapping native connection, section 116 blocked by section 115 at (77,150)							无端点记录	其他	docs/交通系统失败记录.tsv#775	2
+历史索引	2329659093	UFverify	road-plan	unbound native terminal at (53,162)							无端点记录	其他	docs/交通系统失败记录.tsv#30	1
+历史索引	2329659093	URhundred	solve-contours	contour 24 datum 0 has a connected chain from (92,272) to (73,272) (the actual edges do not form a continuous boundary, 32 guide edges)	92	272	73	272	19	32	明显绕行	已接片但边界不合格	docs/交通系统失败记录.tsv#370	2
+历史索引	2346523325	20261219-151749	road-plan	curve clearance blocked at (137,160) by junction or flat passage							无端点记录	其他	docs/路网与岸崖联合求解研究/evidence/geometry-history.tsv#2	2
+历史索引	2384435335	20261218-161903	solve-contours								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#91	1
+历史索引	2403912056	URhundred	check-ground-bridges	blocked bridge landing at (220,210)							无端点记录	其他	docs/交通系统失败记录.tsv#350	2
+历史索引	2403912056	TWverify	confirm-structure	invalid bridge surface at (259,59)							无端点记录	其他	docs/交通系统失败记录.tsv#11	1
+历史索引	2403912056	VBxhplay	solve-contours	contour 17 datum 4 has no native connection from (223,217) to (222,212) (no non-overlapping native connection, 8 guide edges)	223	217	222	212	6	8	端点间距 ≤10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#4	7
+历史索引	2426310494	20261219-151749	finalize-guides								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#48	1
+历史索引	2441311655	20261219-151749	solve-contours								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#76	1
+历史索引	2479454216	UHverify	road-plan	no clear passage between fixed contacts at (142,185)							无端点记录	其他	docs/交通系统失败记录.tsv#35	10
+历史索引	2479454216	UZhundred	solve-contours	contour 26 datum 0 has no native connection from (139,291) to (139,288) (no non-overlapping native connection, 5 guide edges)	139	291	139	288	3	5	端点间距 ≤10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#2	9
+历史索引	2488094916	20261218-131338	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#33	1
+历史索引	2519653692	URhundred	audit-yrm	filler_only_loop(160,263) filler_only_loop(161,263) filler_only_loop(160,264) filler_only_loop(161,264)							无端点记录	其他	docs/交通系统失败记录.tsv#345	2
+历史索引	2567105314	20261219-165415	solve-contours	contour 41 datum 0 has no native connection from (142,175) to (144,168) (no non-overlapping native connection, 9 guide edges)	142	175	144	168	9	9	端点间距 ≤10	端口无接片链	docs/路网与岸崖联合求解研究/evidence/geometry-history.tsv#4	2
+历史索引	2574657944	20261218-174257	finalize-guides	relief guide 0 has a near-straight reach of 63.702433 cells at (226,36)							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#3	2
+历史索引	2599799465	UMeplay	fill-structure-surface	disconnected water region 4							无端点记录	其他	docs/交通系统失败记录.tsv#112	1
+历史索引	2599799465	UNnplay	pave-roads	native curve at (282,150): no non-overlapping native connection							无端点记录	其他	docs/交通系统失败记录.tsv#151	7
+历史索引	2599799465	TSverify	road-plan	no clear passage between fixed contacts at (156,88)							无端点记录	其他	docs/交通系统失败记录.tsv#3	12
+历史索引	2599799465	UKcplay	solve-contours	contour 44 datum 0 has no native connection from (184,338) to (176,344) (entry cannot reach the exit, 5 inlet seats and 5 outlet seats, candidate sealed the fixed approach at (182,341), 14 guide edges)	184	338	176	344	14	14	端点间距 >10	端口无接片链	docs/交通系统失败记录.tsv#85	20
+历史索引	2619649338	20261218-161903	solve-contours								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#86	1
+历史索引	2635752097	Validation/VEnplay	check-ground-bridges	blocked under elevated deck at (194,193)							无端点记录	其他	docs/交通系统失败记录.tsv#733	1
+历史索引	2635752097	UAverify	confirm-structure	invalid bridge surface at (166,196)							无端点记录	其他	docs/交通系统失败记录.tsv#17	2
+历史索引	2635752097	URhundred	fill-structure-surface	final boundaries do not separate their sides at (78,213)							无端点记录	其他	docs/交通系统失败记录.tsv#387	1
+历史索引	2635752097	UZhundred	solve-contours	inner cycle changed enclosing face at (195,87)							无端点记录	内环所属区域	Release/路网失败现场/岸崖实铺/现场索引.tsv#31	8
+历史索引	2636739850	Validation/VBwaplay	audit-traffic	RuntimeError: lane stops inside ('64', '21')							无端点记录	其他	docs/交通系统失败记录.tsv#538	1
+历史索引	2636739850	TWverify	confirm-structure	inconsistent incident sides at (190,237)							无端点记录	其他	docs/交通系统失败记录.tsv#13	1
+历史索引	2636739850	URhundred	pave-roads	native curve at (135,66): no non-overlapping native connection							无端点记录	其他	docs/交通系统失败记录.tsv#357	2
+历史索引	2636739850	UAverify	road-plan	no clear passage between fixed contacts at (112,119)							无端点记录	其他	docs/交通系统失败记录.tsv#16	2
+历史索引	2645133098	20261219-001110	finalize-guides	relief guide 6 has a near-arc reach of 30.539305 cells at (62,178)							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#35	2
+历史索引	2676946836	20261218-091755	finalize-guides								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#29	1
+历史索引	2689170027	20261218-091755	path-clearance								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#21	1
+历史索引	2694325326	UZhundred	solve-contours	contour 24 datum 0 has no native connection from (99,127) to (104,116) (no non-overlapping native connection, 19 guide edges)	99	127	104	116	16	19	端点间距 >10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#20	4
+历史索引	2702513233	20261218-091755	path-clearance								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#22	1
+历史索引	2722101147	URhundred	audit-traffic	RuntimeError: 2 path cells lost during fill at [(226, 343), (226, 344)]							无端点记录	其他	docs/交通系统失败记录.tsv#408	2
+历史索引	2722101147	Validation/UZhundred	check-ground-bridges	blocked bridge landing at (238,211)							无端点记录	其他	docs/交通系统失败记录.tsv#520	1
+历史索引	2769944296	20261219-151749	path-clearance								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#61	1
+历史索引	2779990042	20261218-161810	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#82	1
+历史索引	2818377816	UZhundred	fill-structure-surface	ramp landing at (57,163) tile 0 height 4 or at (57,168) tile 73 height 4							无端点记录	其他	Release/路网失败现场/岸崖实铺/现场索引.tsv#19	3
+历史索引	2818377816	UHverify	road-plan	ambiguous cliff contour							无端点记录	其他	docs/交通系统失败记录.tsv#38	1
+历史索引	2826034350	UNhplay	audit-yrm	cliff_shore_clearance(12,209) cliff_shore_clearance(11,210) cliff_shore_clearance(32,186) cliff_shore_clearance(33,186) cliff_shore_clearance(34,186) cliff_shore_clearance(35,186) cliff_shore_clearance(36,186) cliff_shore_clearance(37,187) cliff_shore_clearance(38,187) cliff_shore_clearance(39,187) cliff_shore_clearance(40,187) cliff_shore_clearance(41,187) cliff_shore_clearance(42,187) cliff_shore_clearance(43,187) cliff_shore_clearance(44,187) cliff_shore_clearance(45,187) cliff_shore_clearance(46,187) cliff_shore_clearance(47,187) cliff_shore_clearance(48,187) cliff_shore_clearance(55,178) cliff_shore_clearance(143,95) cliff_shore_clearance(178,250) cliff_shore_clearance(179,250) cliff_shore_clearance(180,250) cliff_shore_clearance(181,250) cliff_shore_clearance(182,250) cliff_shore_clearance(183,250) cliff_shore_clearance(184,250) cliff_shore_clearance(185,250) cliff_shore_clearance(186,250) cliff_shore_clearance(203,320) cliff_shore_clearance(202,319) cliff_shore_clearance(228,104) cliff_shore_clearance(274,212) cliff_shore_clearance(274,213) ramp_shore_clearance(53,183) road_shore_reservation(72,181) road_shore_reservation(133,118) road_shore_reservation(135,238) road_shore_reservation(135,239) road_shore_reservation(135,240) road_shore_reservation(193,329) road_shore_reservation(193,330)							无端点记录	其他	docs/交通系统失败记录.tsv#128	3
+历史索引	2826034350	UNfplay	fill-structure-surface	shore contour 21 has no room for a legal 1–2-cell beach sequence at (126,180)							无端点记录	其他	docs/交通系统失败记录.tsv#123	3
+历史索引	2826034350	TWverify	path-clearance	bridge transit failed at (135,104)							无端点记录	其他	docs/交通系统失败记录.tsv#10	1
+历史索引	2826034350	UJfplay	pave-roads	native curve at (135,116): entry cannot reach the exit, 6 inlet seats and 0 outlet seats, 11 fixed terrain footprint or clearance							无端点记录	其他	docs/交通系统失败记录.tsv#75	4
+历史索引	2826034350	UUbplan	road-plan	inner cycle changed enclosing face at (216,189)							无端点记录	其他	docs/交通系统失败记录.tsv#416	1
+历史索引	2826034350	Validation/VExplay	solve-contours	contour 24 datum 0 has a connected chain from (14,202) to (10,209) (the actual edges do not form a continuous boundary, 11 guide edges)	14	202	10	209	11	11	端点间距 >10	已接片但边界不合格	docs/交通系统失败记录.tsv#773	3
+历史索引	2829546571	Validation/VAbplay	audit-traffic	RuntimeError: paving-local-exchanges.tsv line 3 committed a failed exchange							无端点记录	其他	docs/交通系统失败记录.tsv#497	1
+历史索引	2829546571	TWverify	confirm-structure	invalid bridge surface at (104,96)							无端点记录	其他	docs/交通系统失败记录.tsv#12	1
+历史索引	2829546571	UIfullB	solve-contours	contour 45 datum 0 has no native connection from (113,278) to (105,265) (entry cannot reach the exit, 6 inlet seats and 5 outlet seats, 41 guide edges)	113	278	105	265	21	41	明显绕行	端口无接片链	docs/交通系统失败记录.tsv#68	5
+历史索引	2897006300	20261218-174257	solve-contours	inner cycle changed enclosing face at (218,259)							无端点记录	内环所属区域	docs/路网与岸崖联合求解研究/历史失败索引.tsv#16	2
+历史索引	2969047736	Validation/VBwaplay	audit-traffic	RuntimeError: lane stops inside ('72', '19')							无端点记录	其他	docs/交通系统失败记录.tsv#536	1
+历史索引	2969047736	URhundred	pave-roads	native curve at (74,270): no non-overlapping native connection							无端点记录	其他	docs/交通系统失败记录.tsv#356	2
+历史索引	2980622974	20261218-161810	solve-contours								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#79	1
+历史索引	2999195134	20261219-001110	finalize-guides	relief guide 11 has a near-straight reach of 33.273488 cells at (233,324)							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#40	2
+历史索引	3020911261	20261218-091755	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#30	1
+历史索引	3028876663	20261218-091755	solve-contours								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#20	1
+历史索引	3055003380	TSverify	road-plan	no clear passage between fixed contacts at (158,283)							无端点记录	其他	docs/交通系统失败记录.tsv#2	2
+历史索引	3055003380	UZhundred	solve-contours	contour 42 datum 4 has a connected chain from (281,99) to (286,87) (the actual edges do not form a continuous boundary, 19 guide edges)	281	99	286	87	17	19	端点间距 >10	已接片但边界不合格	Release/路网失败现场/岸崖实铺/现场索引.tsv#10	19
+历史索引	3057684212	20261218-174257	plan-guides	duplicate directed guide edge at (320,228) on curves 21 and 31							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#8	2
+历史索引	3070378360	UNfull	audit-yrm	road_shore_reservation(136,108) road_shore_reservation(152,119) road_shore_reservation(153,119) road_shore_reservation(154,119) road_shore_reservation(155,119) road_shore_reservation(156,119) road_shore_reservation(157,119) road_shore_reservation(158,119) road_shore_reservation(166,44) road_shore_reservation(256,114) road_shore_reservation(256,115) road_shore_reservation(256,116) road_shore_reservation(256,117) road_shore_reservation(256,118) road_shore_reservation(261,119) road_shore_reservation(262,119) road_shore_reservation(263,119) road_shore_reservation(264,119) road_shore_reservation(265,119) road_shore_reservation(266,119) road_shore_reservation(284,92) road_shore_reservation(312,119) road_shore_reservation(313,119) road_shore_reservation(314,119) road_shore_reservation(315,119) road_shore_reservation(316,119) road_shore_reservation(317,119) road_shore_reservation(330,269)							无端点记录	其他	docs/交通系统失败记录.tsv#199	4
+历史索引	3070378360	UJcplay	check-ground-bridges	discontinuous bridge approach at (201,241)							无端点记录	其他	docs/交通系统失败记录.tsv#70	1
+历史索引	3070378360	UNfplay	fill-structure-surface	shore contour 21 has no room for a legal 1–2-cell beach sequence at (165,43)							无端点记录	其他	docs/交通系统失败记录.tsv#122	1
+历史索引	3070378360	UIfullA	pave-roads	native curve at (330,270): entry cannot reach the exit, 0 inlet seats and 1 outlet seats, 9 fixed terrain footprint or clearance, 1 native socket outside the map, 2 outside the editable arc							无端点记录	其他	docs/交通系统失败记录.tsv#59	2
+历史索引	3070378360	UNdplay	solve-contours	contour 8 datum 0 has no native connection from (201,242) to (198,243) (native search budget exhausted, 6 guide edges)	201	242	198	243	4	6	端点间距 ≤10	端口无接片链	docs/交通系统失败记录.tsv#115	1
+历史索引	3108993479	UFverify	road-plan	no clear passage between fixed contacts at (251,267)							无端点记录	其他	docs/交通系统失败记录.tsv#25	4
+历史索引	3108993479	UZhundred	solve-contours	contour 79 datum 0 has no native connection from (13,207) to (12,211) (no non-overlapping native connection, 5 guide edges)	13	207	12	211	5	5	端点间距 ≤10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#13	5
+历史索引	3193355401	20261219-001110	solve-contours	contour 21 datum 0 has no native connection from (137,270) to (141,268) (no non-overlapping native connection, 6 guide edges)	137	270	141	268	6	6	端点间距 ≤10	端口无接片链	docs/路网与岸崖联合求解研究/历史失败索引.tsv#46	2
+历史索引	3221027715	20261219-001110	solve-contours	contour 48 datum 0 has a connected chain from (135,133) to (129,160) (the actual edges do not form a continuous boundary, 39 guide edges)	135	133	129	160	33	39	端点间距 >10	已接片但边界不合格	docs/路网与岸崖联合求解研究/历史失败索引.tsv#31	2
+历史索引	3267105870	UNkplay	audit-yrm	cliff_shore_clearance(128,130) cliff_shore_clearance(151,177) cliff_shore_clearance(173,152) cliff_shore_clearance(178,171) cliff_shore_clearance(208,178) cliff_shore_clearance(282,124) ramp_shore_clearance(152,182) ramp_shore_clearance(152,183) road_shore_reservation(106,117) road_shore_reservation(153,181) road_shore_reservation(196,171) road_shore_reservation(286,90)							无端点记录	其他	docs/交通系统失败记录.tsv#140	3
+历史索引	3267105870	UNhplay	check-ground-bridges	blocked under elevated deck at (74,185)							无端点记录	其他	docs/交通系统失败记录.tsv#130	1
+历史索引	3267105870	UKcplay	fill-structure-surface	disconnected water region 1							无端点记录	其他	docs/交通系统失败记录.tsv#84	1
+历史索引	3267105870	UIfullB	solve-contours	contour 9 datum 0 has no native connection from (280,125) to (280,128) (cannot cover curve station at (281,125), candidate sealed the fixed approach at (282,131), 5 guide edges)	280	125	280	128	3	5	端点间距 ≤10	端口无接片链	docs/交通系统失败记录.tsv#66	3
+历史索引	3301665496	VBxfplay	pave-roads	native curve at (195,63): no non-overlapping native connection, section 28 blocked by section 14 at (194,61)							无端点记录	其他	Release/路网失败现场/岸崖实铺/现场索引.tsv#22	4
+历史索引	3301665496	Validation/VDdplay	solve-contours	contour 39 datum 0 has a connected chain from (161,235) to (167,236) (the actual edges do not form a continuous boundary, 8 guide edges)	161	235	167	236	7	8	端点间距 ≤10	已接片但边界不合格	docs/交通系统失败记录.tsv#588	9
+历史索引	3319866722	UFverify	road-plan	no clear passage between fixed contacts at (136,335)							无端点记录	其他	docs/交通系统失败记录.tsv#23	2
+历史索引	3319866722	UZhundred	solve-contours	contour 39 datum 0 has no native connection from (133,327) to (132,331) (no non-overlapping native connection, 5 guide edges)	133	327	132	331	5	5	端点间距 ≤10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#14	13
+历史索引	3378263039	UWpair	audit-traffic	RuntimeError: elevated lanes differ from the physical span							无端点记录	其他	docs/交通系统失败记录.tsv#455	2
+历史索引	3378263039	UTcheck	audit-yrm	wood_bridge_clearance(379,179) wood_bridge_head(380,178)							无端点记录	其他	docs/交通系统失败记录.tsv#414	2
+历史索引	3378263039	UHverify	confirm-structure	inconsistent incident sides at (126,257)							无端点记录	其他	docs/交通系统失败记录.tsv#47	6
+历史索引	3378263039	UFverify	road-plan	no clear passage between fixed contacts at (75,127)							无端点记录	其他	docs/交通系统失败记录.tsv#28	1
+历史索引	3388840035	UFverify	road-plan	no clear passage between fixed contacts at (98,180)							无端点记录	其他	docs/交通系统失败记录.tsv#29	6
+历史索引	3388840035	UZhundred	solve-contours	contour 48 datum 0 has no native connection from (118,218) to (98,198) (no non-overlapping native connection, 46 guide edges)	118	218	98	198	40	46	端点间距 >10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#25	8
+历史索引	3403584746	20261219-001110	solve-contours	contour 16 datum 0 has no native connection from (166,233) to (161,234) (no non-overlapping native connection, 7 guide edges)	166	233	161	234	6	7	端点间距 ≤10	端口无接片链	docs/路网与岸崖联合求解研究/历史失败索引.tsv#44	2
+历史索引	3406231185	20261219-001110	solve-contours	contour 18 datum 0 has no native connection from (145,291) to (145,291) (no non-overlapping native connection, 4 guide edges)	145	291	145	291	0	4	同点闭合	端口无接片链	docs/路网与岸崖联合求解研究/历史失败索引.tsv#43	2
+历史索引	3427302493	20261218-091755	pave-roads								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#32	1
+历史索引	3446130669	20261218-161810	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#84	1
+历史索引	3450209914	UPvplay	audit-yrm	road_shore_reservation(374,184)							无端点记录	其他	docs/交通系统失败记录.tsv#311	1
+历史索引	3450209914	UPsplay	pave-roads	native curve at (375,183): no non-overlapping native connection							无端点记录	其他	docs/交通系统失败记录.tsv#309	2
+历史索引	3450209914	UHverify	road-plan	no clear passage between fixed contacts at (158,155)							无端点记录	其他	docs/交通系统失败记录.tsv#43	4
+历史索引	3450209914	UZhundred	solve-contours	contour 49 datum 0 has a connected chain from (74,192) to (74,192) (the actual edges do not form a continuous boundary, 32 guide edges)	74	192	74	192	0	32	同点闭合	已接片但边界不合格	Release/路网失败现场/岸崖实铺/现场索引.tsv#24	52
+历史索引	3467785179	URhundred	fill-structure-surface	inconsistent sides of final boundary at (112,143)							无端点记录	其他	docs/交通系统失败记录.tsv#368	1
+历史索引	3467785179	Validation/VEabplay	solve-contours	contour 2 datum 0 has a connected chain from (113,146) to (108,142) (the actual edges do not form a continuous boundary, 8 guide edges)	113	146	108	142	9	8	端点间距 ≤10	已接片但边界不合格	docs/交通系统失败记录.tsv#784	6
+历史索引	3488280928	UFverify	road-plan	no clear passage between fixed contacts at (50,229)							无端点记录	其他	docs/交通系统失败记录.tsv#32	13
+历史索引	3488280928	UZhundred	solve-contours	contour 37 datum 0 has no native connection from (33,229) to (49,241) (no non-overlapping native connection, 28 guide edges)	33	229	49	241	28	28	端点间距 >10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#35	17
+历史索引	3498173672	20261218-230324	solve-contours	contour 8 datum 0 has a connected chain from (281,96) to (273,88) (the actual edges do not form a continuous boundary, 21 guide edges)	281	96	273	88	16	21	端点间距 >10	已接片但边界不合格	docs/路网与岸崖联合求解研究/历史失败索引.tsv#26	2
+历史索引	3500408192	Validation/UZhundred	audit-yrm	filler_only_loop(160,244) filler_only_loop(161,244) filler_only_loop(160,245) filler_only_loop(161,245)							无端点记录	其他	docs/交通系统失败记录.tsv#493	1
+历史索引	3500408192	UHverify	road-plan	no clear passage between fixed contacts at (222,217)							无端点记录	其他	docs/交通系统失败记录.tsv#42	1
+历史索引	3500408192	URhundred	solve-contours	contour 49 datum 0 has a connected chain from (133,333) to (134,326) (the actual edges do not form a continuous boundary, 9 guide edges)	133	333	134	326	8	9	端点间距 ≤10	已接片但边界不合格	docs/交通系统失败记录.tsv#366	2
+历史索引	3524826817	UZhundred	solve-contours	contour 20 datum 0 has a connected chain from (369,190) to (376,177) (the actual edges do not form a continuous boundary, 22 guide edges)	369	190	376	177	20	22	端点间距 >10	已接片但边界不合格	Release/路网失败现场/岸崖实铺/现场索引.tsv#17	14
+历史索引	3530444718	Validation/VDcplay	road-plan	incompatible network heights at (75,270) section 43 need=3 have=4							无端点记录	其他	docs/交通系统失败记录.tsv#579	2
+历史索引	3530444718	UZhundred	solve-contours	contour 47 datum 0 has a connected chain from (347,254) to (340,254) (the actual edges do not form a continuous boundary, 8 guide edges)	347	254	340	254	7	8	端点间距 ≤10	已接片但边界不合格	Release/路网失败现场/岸崖实铺/现场索引.tsv#32	5
+历史索引	3559528860	20261218-161903	finalize-guides								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#90	1
+历史索引	3609883150	UFverify	road-plan	no clear passage between fixed contacts at (259,270)							无端点记录	其他	docs/交通系统失败记录.tsv#26	13
+历史索引	3609883150	UZhundred	solve-contours	contour 81 datum 0 has no native connection from (306,185) to (320,179) (no non-overlapping native connection, 26 guide edges)	306	185	320	179	20	26	端点间距 >10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#18	16
+历史索引	3611540374	20261219-001110	plan-guides	duplicate directed guide edge at (216,374) on curves 20 and 23							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#45	2
+历史索引	3624851399	UZhundred	solve-contours	contour 23 datum 0 has a connected chain from (203,312) to (198,327) (the actual edges do not form a continuous boundary, 30 guide edges)	203	312	198	327	20	30	明显绕行	已接片但边界不合格	Release/路网失败现场/岸崖实铺/现场索引.tsv#36	16
+历史索引	3658335142	20261218-091755	check-ground-bridges								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#25	1
+历史索引	3663436903	URhundred	audit-yrm	wood_bridge_clearance(346,146) wood_bridge_head(343,144)							无端点记录	其他	docs/交通系统失败记录.tsv#380	1
+历史索引	3768000805	20261219-151749	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#49	1
+历史索引	3799440777	20261218-131338	solve-contours								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#35	1
+历史索引	3838234460	Validation/UZhundred	audit-yrm	bridge_deck_occluded(106,121) bridge_deck_occluded(107,121) bridge_deck_occluded(108,121)							无端点记录	其他	docs/交通系统失败记录.tsv#519	1
+历史索引	3838234460	TSverify	road-plan	no clear passage between fixed contacts at (128,180)							无端点记录	其他	docs/交通系统失败记录.tsv#5	2
+历史索引	3838234460	URhundred	solve-contours	contour 74 datum 4 has a connected chain from (73,273) to (70,264) (the actual edges do not form a continuous boundary, 10 guide edges)	73	273	70	264	12	10	端点间距 >10	已接片但边界不合格	docs/交通系统失败记录.tsv#404	1
+历史索引	3838772600	UZhundred	solve-contours	contour 28 datum 0 has no native connection from (220,202) to (217,217) (no non-overlapping native connection, 18 guide edges)	220	202	217	217	18	18	端点间距 >10	端口无接片链	Release/路网失败现场/岸崖实铺/现场索引.tsv#30	10
+历史索引	3844456818	Validation/VBxeplay	check-ground-bridges	blocked bridge landing at (277,197)							无端点记录	其他	docs/交通系统失败记录.tsv#539	2
+历史索引	3844456818	UWborder	pave-roads	native curve at (135,331): no non-overlapping native connection							无端点记录	其他	docs/交通系统失败记录.tsv#453	2
+历史索引	3844456818	UFverify	road-plan	no clear passage between fixed contacts at (180,377)							无端点记录	其他	docs/交通系统失败记录.tsv#22	11
+历史索引	3844456818	Validation/VBwaplay	solve-contours	contour 1 datum 0 has no native connection from (151,54) to (145,55) (no non-overlapping native connection, 8 guide edges)	151	54	145	55	7	8	端点间距 ≤10	端口无接片链	docs/交通系统失败记录.tsv#531	1
+历史索引	3860527610	20261218-161810	finalize-guides								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#83	1
+历史索引	3868465150	URhundred	solve-contours	contour 31 datum 0 has a connected chain from (113,220) to (116,222) (the actual edges do not form a continuous boundary, 11 guide edges)	113	220	116	222	5	11	明显绕行	已接片但边界不合格	docs/交通系统失败记录.tsv#349	4
+历史索引	3951767059	20261218-174257	plan-guides	inner cycle changed enclosing face at (122,126)							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#7	2
+历史索引	4043527688	URhundred	audit-yrm	bridge_deck_occluded(207,151) bridge_deck_occluded(208,151)							无端点记录	其他	docs/交通系统失败记录.tsv#371	2
+历史索引	4055175675	20261219-001110	solve-contours	contour 37 datum 0 has no native connection from (267,261) to (268,272) (no non-overlapping native connection, 15 guide edges)	267	261	268	272	12	15	端点间距 >10	端口无接片链	docs/路网与岸崖联合求解研究/历史失败索引.tsv#39	2
+历史索引	4076942079	20261218-161810	fill-structure-surface								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#85	1
+历史索引	4096683372	20261219-001110	finalize-guides	relief guide 1 has a near-arc reach of 30.396320 cells at (192,41)							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#41	2
+历史索引	4103726828	URhundred	audit-yrm	bridge_deck_occluded(225,40) bridge_deck_occluded(225,41) bridge_deck_occluded(225,42) bridge_deck_occluded(226,38) bridge_deck_occluded(226,39) bridge_deck_occluded(226,40) bridge_deck_occluded(226,41) bridge_deck_occluded(226,42) bridge_deck_occluded(226,43) bridge_deck_occluded(226,44) bridge_deck_occluded(226,45) bridge_deck_occluded(226,46) bridge_deck_occluded(226,47) bridge_deck_occluded(226,48) bridge_deck_occluded(226,49)							无端点记录	其他	docs/交通系统失败记录.tsv#406	2
+历史索引	4103726828	UFverify	road-plan	no clear passage between fixed contacts at (194,126)							无端点记录	其他	docs/交通系统失败记录.tsv#34	4
+历史索引	4131858054	20261218-230324	fill-structure-surface	exposed upper face at (391,209) requires level 8 at (390,209), found 4							无端点记录	其他	docs/路网与岸崖联合求解研究/历史失败索引.tsv#18	2
+历史索引	4132012846	Validation/UZhundred	audit-traffic	RuntimeError: 2 path cells lost during fill at [(346, 222), (346, 223)]							无端点记录	其他	docs/交通系统失败记录.tsv#529	1
+历史索引	4135261909	URhundred	solve-contours	contour 4 datum 4 has a connected chain from (172,98) to (184,113) (the actual edges do not form a continuous boundary, 37 guide edges)	172	98	184	113	27	37	端点间距 >10	已接片但边界不合格	docs/交通系统失败记录.tsv#354	1
+历史索引	4165041677	URhundred	audit-yrm	wood_bridge_clearance(81,119) wood_bridge_head(79,118) bridge_deck_occluded(265,180) bridge_deck_occluded(265,181) bridge_deck_occluded(266,180) bridge_deck_occluded(266,181) bridge_deck_occluded(267,180) bridge_deck_occluded(267,181) bridge_deck_occluded(268,180) bridge_deck_occluded(268,181) bridge_deck_occluded(269,180) bridge_deck_occluded(269,181) bridge_deck_occluded(270,180) bridge_deck_occluded(270,181) bridge_deck_occluded(271,181)							无端点记录	其他	docs/交通系统失败记录.tsv#389	2
+历史索引	4165041677	UFverify	road-plan	open return on displaced ring at (112,233)							无端点记录	其他	docs/交通系统失败记录.tsv#24	1
+历史索引	4165041677	Validation/VDsurvey	solve-contours	contour 56 datum 0 has no native connection from (318,246) to (311,240) (no non-overlapping native connection, 15 guide edges)	318	246	311	240	13	15	端点间距 >10	端口无接片链	docs/交通系统失败记录.tsv#674	4
+历史索引	4181972802	UNfull	audit-yrm	cliff_shore_clearance(132,105) cliff_shore_clearance(173,74) cliff_shore_clearance(236,260) cliff_shore_clearance(239,262) cliff_shore_clearance(240,263) cliff_shore_clearance(240,264) cliff_shore_clearance(282,256) cliff_shore_clearance(302,245) cliff_shore_clearance(303,246) cliff_shore_clearance(305,248) cliff_shore_clearance(311,248) cliff_shore_clearance(313,250) cliff_shore_clearance(374,176) ramp_shore_clearance(118,207) ramp_shore_clearance(118,208) ramp_shore_clearance(287,257) ramp_shore_clearance(288,257) road_shore_reservation(117,209) road_shore_reservation(127,209) road_shore_reservation(136,97) road_shore_reservation(231,61) road_shore_reservation(286,258) road_shore_reservation(306,241) road_shore_reservation(307,241) road_shore_reservation(335,241) road_shore_reservation(367,181) road_shore_reservation(368,181) road_shore_reservation(371,209)							无端点记录	其他	docs/交通系统失败记录.tsv#198	5
+历史索引	4181972802	UKeplay	check-ground-bridges	missing approach at (104,96)							无端点记录	其他	docs/交通系统失败记录.tsv#86	1
+历史索引	4181972802	UNnplay	fill-structure-surface	exposed upper face at (190,186) requires level 12 at (190,185), found 8							无端点记录	其他	docs/交通系统失败记录.tsv#148	3
+历史索引	4181972802	TSverify	path-clearance	curve clearance blocked at (164,363) by surface							无端点记录	其他	docs/交通系统失败记录.tsv#4	2
+历史索引	4181972802	URbplay	pave-roads	native curve at (165,332): no non-overlapping native connection							无端点记录	其他	docs/交通系统失败记录.tsv#338	1
+历史索引	4181972802	UIfullB	solve-contours	contour 24 datum 0 has no native connection from (280,257) to (280,260) (cannot cover curve station at (281,257), candidate sealed the fixed approach at (279,256), 5 guide edges)	280	257	280	260	3	5	端点间距 ≤10	端口无接片链	docs/交通系统失败记录.tsv#65	15
+历史索引	4213596274	20261218-161810	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#80	1
+历史索引	4224950338	20261218-161903	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#87	1
+历史索引	4242093444	20261218-131338	road-plan								无端点记录	仅阶段	docs/路网与岸崖联合求解研究/evidence/temperate-cases.tsv#38	1
+历史索引	4290661145	20261219-001110	solve-contours	contour 16 datum 0 has a connected chain from (253,212) to (264,224) (the actual edges do not form a continuous boundary, 25 guide edges)	253	212	264	224	23	25	端点间距 >10	已接片但边界不合格	docs/路网与岸崖联合求解研究/历史失败索引.tsv#38	2

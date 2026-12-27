@@ -186,8 +186,24 @@ def check_stage_order(directory, ini_path, has_ramps, has_water=False):
     owned = {(int(row["x"]), int(row["y"])) for row in native_owners}
     # A path node is stamped with the other key pieces. Its owner is
     # the confirmed path graph, not a cliff or shore contour.
-    nodes_at = {(int(r["x"]), int(r["y"])) for r in rows("confirmed-fixtures.tsv")
+    fixtures = rows("confirmed-fixtures.tsv")
+    nodes_at = {(int(r["x"]), int(r["y"])) for r in fixtures
                 if r["kind"] == "node" and r["role"] == "body"}
+    # A pier is stamped before paving, but has no incident cliff to
+    # claim its frames. Match the registered mount and body to that
+    # early snapshot before allowing any non-contour bridge frames.
+    mounts = {(int(r["x"]), int(r["y"])) for r in fixtures
+              if r["kind"] == "bridge" and r["role"] == "mount"}
+    piers = {}
+    if mounts:
+        body = {(int(r["x"]), int(r["y"])) for r in fixtures
+                if r["kind"] == "bridge" and r["role"] == "body"}
+        tiles = set(theater_tiles(ini_path, "BridgeSet")) | set(theater_tiles(ini_path, "WoodBridgeSet"))
+        unclaimed = body - owned
+        piers = {r[:2]: r for r in footprint(directory / "head-stamps.state")
+                 if r[:2] in unclaimed and r[2] in tiles}
+        require({p for p, r in piers.items() if r[3] == 0} == mounts,
+                "bridge pier stamps differ from the confirmed mounts")
     if nodes_at:
         key = {tuple(r[:2]): r for r in footprint(directory / "path-stamps.state") if any(r[2:])}
         require(nodes_at <= key.keys(), "a confirmed road node was not stamped before paving")
@@ -198,6 +214,8 @@ def check_stage_order(directory, ini_path, has_ramps, has_water=False):
         at = tuple(stamp[:2])
         if at in nodes_at:
             require(key[at] == stamp == final, f"fixed road node changed during paving at {at}")
+        elif at in piers:
+            require(piers[at] == stamp == final, f"fixed bridge pier changed during paving at {at}")
         elif at in owned:
             require(stamp == final, f"fill or overlay changed native frame at {stamp[:2]}")
         else:

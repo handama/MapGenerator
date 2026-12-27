@@ -11,6 +11,13 @@ struct BendRate {
     // Centreline cells left after charging bends on the two continuations.
     std::array<int,2> ends{};
     std::optional<int> straightCells;
+    // A continuation not yet priced can only extend the visible run
+    // touching that end. Losing the centre seam starts a new run.
+    std::array<bool,2> deferred{};
+
+    bool FitsVisible(int cells,int bends,bool fromEntry,bool toExit) const {
+        return (fromEntry && deferred[0]) || (toExit && deferred[1]) || Fits(cells,bends);
+    }
 
     bool AllowsTurns(int bends) const {
         return !straightCells || Fits(*straightCells+ends[0]+ends[1],bends);

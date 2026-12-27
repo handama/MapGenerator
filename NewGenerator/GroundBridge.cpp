@@ -728,13 +728,15 @@ FixedSpace BridgeSpan::Space(const CliffRules& rules,const MapDomain& domain,con
         }
         space.mounted.push_back(pier);
     }
-    std::vector<Point> deck;
+    std::vector<Point> deck,visible;
     for (int row=DeckFirst(); row<DeckPast(); ++row) for (int lane=-1; lane<=1; ++lane) {
-        if (elevated) deck.push_back(At(row,lane));
-        else if (const auto at=At(row,lane); domain.Contains(at)) {
-            space.OccupyOverlay(at);
-        }
+        const auto at=At(row,lane);
+        if (elevated) deck.push_back(at);
+        if (!domain.Contains(at)) continue;
+        visible.push_back(at);
+        if (!elevated) space.OccupyOverlay(at);
     }
+    if (!visible.empty()) space.exposed.push_back({level,std::move(visible)});
     space.overhead.Add(level,std::move(deck));
     // A trail can use either outer lane of a three-wide landing.
     // Once attached, its actual mouth owns the common socket room.
@@ -893,15 +895,19 @@ void PathBridges::BindHeadStations(std::span<const Contour> relief,std::span<con
     // edge identifies the bank even if another edit reordered shores.
     for (auto& bridge : spans) if (!bridge.span.elevated) {
         for (auto& hit : bridge.banks) {
+            if (bool(hit.fromOwner)==bool(hit.toOwner)) continue;
+            const auto region=std::size_t(std::max(hit.fromOwner,hit.toOwner));
             const auto dry=hit.fromOwner ? hit.to : hit.from;
             const auto wet=hit.fromOwner ? hit.from : hit.to;
             const auto matches=[&](const RimEdge& edge){return edge.high==dry && edge.Low()==wet;};
-            if (hit.contour>=relief.size() && hit.contour-relief.size()<shores.size()) {
+            if (hit.contour>=relief.size() && hit.contour-relief.size()<shores.size() &&
+                shores[hit.contour-relief.size()].waterRegion==region) {
                 const auto& edges=shores[hit.contour-relief.size()].Edges();
                 if (hit.edge<edges.size() && matches(edges[hit.edge])) continue;
             }
             bool found=false;
             for (std::size_t i=0;i<shores.size();++i) {
+                if (shores[i].waterRegion!=region) continue;
                 const auto& edges=shores[i].Edges();
                 const auto it=std::ranges::find_if(edges,matches);
                 if (it==edges.end()) continue;

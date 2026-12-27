@@ -590,7 +590,11 @@ bool FitRampSurface(const HeightField& ground,const CliffBackRules& backs,int da
             // A flat landing is already part of the fixed grade even
             // when it has no TMP. Its Height can cover the lower tread.
             if (const auto flat=treadClearance.find(p);flat!=treadClearance.end()) return flat->second;
-            return MapDomain::Outside;
+            // A diagonal probe can reach the upper bank past the
+            // last actual tread. Its height also covers a clear step,
+            // even when no native subcell is required at the bank.
+            const int level=levelAt(p);
+            return level==MapDomain::Outside ? level : level-datum;
         }).has_value();
     };
     const auto usable=[&](const RampFrame& cell) {

@@ -6,6 +6,7 @@
 #include "RiverCourse.h"
 #include "StudioRandom.h"
 #include "GroundBridge.h"
+#include "BankLinks.h"
 #include "../MapGenerator/MapGenHillSurface.h"
 #include "../MapGenerator/MapGenMacroTerrain.h"
 
@@ -733,7 +734,9 @@ struct Drawing {
     bool Inward(const BasinRecipe& recipe,int highways) {
         WaterBody channel{};
         const auto section=DrawBasin(map,recipe,water.target,shapeSeed,channel);
-        if (!PlanBody(map,water,std::move(channel))) return false;
+        std::string issue;
+        if (!PlanBody(map,water,std::move(channel),{},&issue))
+            return Reject(issue.empty() ? "invalid inflow" : issue+" in inflow",section.sink);
         plan.arrangement="inward";
         if (highways>=50) water.bypasses=static_cast<WaterPlan::Bypasses>(recipe.bypasses);
         plan.basin=recipe;
@@ -3919,6 +3922,7 @@ struct Drawing {
             return Reject("no supported "+std::string(requested)+" contour, faces"+detail+", target="+std::to_string(s.target)+", room="+std::to_string(s.room)+
                 " selected="+std::to_string(s.selected)+" spaced="+std::to_string(s.spaced),centre.Cell());
         }
+        if (Connectivity::Main(settlement.connectivity)) PlanMainlandLandings(map,lakes,space);
         // Shore styling is part of the same survey as the drawing.
         // It may round a bay into its shoulder but it must not swing
         // through the strip of a designed passage. No traffic route or
@@ -4475,7 +4479,17 @@ void RegionalPlan::PlanSections(HeightField& map,WaterPlan& water,ContactPlanner
                     pit ? MinimumPlateauSection : CliffPortApproach+1,contacts.shared);
                 Rows inside;
                 for (auto a:line) HomeRoom(inside,Position(a.p),a.radius);
-                nested[k]=OutlineRegionSpans(UnionRegionSpans(std::move(inside)),!pit);
+                inside=UnionRegionSpans(std::move(inside));
+                nested[k]=OutlineRegionSpans(inside,!pit);
+                // Overlapping station disks describe one solid section.
+                // When the spine bends back toward itself their union can
+                // enclose a small void. Keep the envelope only after
+                // proving the stations form one connected component.
+                if (nested[k].size()>1 && RegionComponents(inside).size()==1) {
+                    std::erase_if(nested[k],[&](const Contour& rim) {
+                        return !Covers(std::span{&rim,1},line.front().p);
+                    });
+                }
                 if (nested[k].size()!=1) {
                     if (paired) { valid=false; break; }
                     throw std::logic_error("disconnected inner ledge");

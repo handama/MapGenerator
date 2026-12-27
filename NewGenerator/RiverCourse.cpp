@@ -395,7 +395,27 @@ std::vector<Contour> SectionRims(const HeightField& map,std::span<const GuideSec
         cutTriangle({a,d,c});
     }
     auto rows=UnionRegionSpans(std::move(cuts));
+    // A variation may widen an existing mouth, but it must not create
+    // a second contact with the diagonal perimeter across a dry gap.
+    // An exterior shoulder is just as sensitive as the interior bank.
+    const auto before=rows;
     VaryDiagonalRuns(rows,seed);
+    for (std::size_t i=0;i<rows.size();++i) {
+        auto& row=rows[i];
+        const auto [first,last]=map.AxisRange(row.y);
+        if (first>last) continue;
+        for (int x:{first,last}) {
+            if (x<row.first || x>=row.past || (before[i].first<=x && x<before[i].past)) continue;
+            const auto touches=[&](int y) {
+                const auto [lo,hi]=map.AxisRange(y);
+                const int u=x==first ? lo : hi;
+                return lo<=hi && Covers(before,{u,y});
+            };
+            if (touches(row.y-1) || touches(row.y+1)) continue;
+            if (x<before[i].first) row.first=before[i].first;
+            else row.past=before[i].past;
+        }
+    }
     return OutlineRegionSpans(rows,insideOnRight);
 }
 namespace

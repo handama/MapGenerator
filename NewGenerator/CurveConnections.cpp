@@ -293,8 +293,29 @@ FixtureLayout::Data& FixtureLayout::Write()
     return *data_;
 }
 
+// The first socket is compulsory. The rest of room.upper is a
+// preference because an editable arm may turn out of the sight line.
+static SpaceConflict SocketShadow(const FixedSpace& holder,const FixedSpace& receiver)
+{
+    if (holder.sockets.empty()) return {};
+    for (const auto& [p,z] : receiver.treads) for (auto offset : BackProbes) {
+        const auto q=p+offset;
+        if (holder.sockets.contains(q) && CastsCliffShadow(z,holder.tops.Plane(q).value_or(-1)))
+            return {q,"fixed socket shadows a required tread"};
+    }
+    for (const auto& part : receiver.exposed) for (Point p : part.footprint) {
+        MapGenConnections::XY hit;
+        if (MapGenConnections::TerrainViewBlocked({p.x,p.y},part.datum,[&](auto xy) {
+            const Point q{xy.first,xy.second};
+            return holder.sockets.contains(q) ? holder.tops.Plane(q).value_or(-1) : -1;
+        },&hit)) return {{hit.first,hit.second},"fixed socket blocks required view"};
+    }
+    return {};
+}
+
 SpaceConflict FixedSpace::OccludedSocket(const FixedSpace& other) const
 {
+    if (auto why=SocketShadow(*this,other)) return why;
     for (Point p : sockets) {
         if (!other.SurfaceBody(p)) continue;
         // Directly mated native ports have no intervening ordinary frame.
@@ -670,10 +691,15 @@ SpaceConflict FixedSpace::Conflict(const FixedSpace& other) const
 
 std::set<Point> SocketRoom::ApronEnvelope() const
 {
+    return ApronEnvelope(FlatApronReach);
+}
+
+std::set<Point> SocketRoom::ApronEnvelope(int reach) const
+{
     std::set<Point> cells;
     for (auto at : flatArms)
-        for (int dy=-FlatApronReach;dy<=FlatApronReach;++dy)
-            for (int dx=-FlatApronReach;dx<=FlatApronReach;++dx)
+        for (int dy=-reach;dy<=reach;++dy)
+            for (int dx=-reach;dx<=reach;++dx)
                 cells.insert(at+Point{dx,dy});
     return cells;
 }
@@ -774,6 +800,8 @@ bool FixedSpace::MeetsOtherApproach(const MapDomain& domain,const FixedSpace& pr
 
 SpaceConflict FixedSpace::ApproachConflict(const FixedSpace& other,const Mates* mates) const
 {
+    if (auto why=SocketShadow(*this,other)) return why;
+    if (auto why=SocketShadow(other,*this)) return why;
     for (const auto* area : {&other.body,&other.clearance}) for (auto p : *area)
         if (approaches.contains(p)) return {p,"reserved port approach"};
     for (auto [p,z] : other.approaches.Cells()) {
@@ -874,6 +902,8 @@ void FixedSpace::Clip(MapBounds bounds)
     }
     for (auto* part : {&overlays,&uneven,&clearance,&socketFaces,&apron,&room.flatArms}) std::erase_if(*part,outside);
     for (auto& [port,area] : portSpace) std::erase_if(area,outside);
+    for (auto& part : exposed) std::erase_if(part.footprint,outside);
+    std::erase_if(treads,[&](const auto& step) { return outside(step.first); });
     // Overhead is the full cross section of a span, like a wall or a
     // socket. It describes clearance and never writes a ground frame.
     for (auto* plane : {&landings,&faces,&tops,&approaches,&room.upper,&room.aprons,&room.dryFeet})
@@ -1761,9 +1791,9 @@ private:
         if (witnesses.empty()) return result;
         // Rank the terminals against every incident face. With only the
         // chord witnesses, an unmarked arm falls back to a shortest join
-        // even when its detour would cross an island. During the actual
-        // edit the surrounding arms participate in the exchange. Keep
-        // the displaced faces and explicit landmarks as winding labels.
+        // even when its detour would cross an island. Keep every witness
+        // when both terminals are fixed. A moving end can still exchange
+        // faces with its neighbours, subject to the explicit landmarks.
         if (measuring_ || (arm.access.ends[0] && arm.access.ends[1])) {
             result.insert(result.end(),witnesses.begin(),witnesses.end());
             return result;
@@ -1811,7 +1841,23 @@ private:
         exclude(vertices,occupied);
         FixedSpaceProjection::Exclude(rows,shape.clearance,*outer);
         rows=UnionRegionSpans(std::move(rows));
+        // A planned face uses its interior witness to find its opposite
+        // entrance. A rigid slide that leaves that point outside would
+        // silently turn both fronts into unrelated singletons. Let the
+        // ordinary exposed-arc exchange reshape the ring in that case.
+        std::optional<Point> landmark;
+        const auto& action=domain_.symmetry;
+        if (!action.fronts.empty()) {
+            const int front=action.Fronts(guides_).at(arm.line);
+            if (front>=0) landmark=action.fronts[front].inside;
+        }
         const auto shift=FixedOffsets{rows,shape}.Nearest([&](Point d) {
+            if (landmark && !shape.clearance.contains(*landmark-d)) return false;
+            // A rigid move has no open arc on which to enforce winding.
+            // Keep both membership and exclusion for every retained
+            // landmark, including those on neighbouring water bodies.
+            for (auto p : graph_->Landmarks())
+                if (shape.clearance.contains(p)!=shape.clearance.contains(p-d)) return false;
             for (auto e : source) {
                 e.high=e.high+d;
                 if (!e.InMap(domain_) || !SupportsGuideEdge(fixtures,guides_[arm.line],arm.access,e)) return false;
@@ -2140,9 +2186,55 @@ private:
     }
 };
 
+// Across a concave corner the two diagonal cells share just one
+// neighbour on their own side of the curve. A projection onto the
+// LocalSize edge can leave both cells playable and still lose that
+// neighbour. Count new cuts before choosing the orientation of a joint.
+static int ClippedCorners(const MapDomain& map,const Contour& curve,std::span<const RimEdge> path)
+{
+    const auto& profile=ProfileFor(curve);
+    const auto right=profile.SurfaceForSide(curve,BoundaryProfile::RightLayer);
+    const auto left=profile.SurfaceForSide(curve,BoundaryProfile::LeftLayer);
+    const auto clipped=[&](Point a,Point b,Point other,BoundarySurfaceCell side) {
+        return !side.waterOwner && !map.InsideLocalSize(a+b-other,side.level) &&
+            map.InsideLocalSize(a,side.level) && map.InsideLocalSize(b,side.level);
+    };
+    int cuts=0;
+    for (std::size_t i=1;i<path.size();++i) {
+        const auto& a=path[i-1];
+        const auto& b=path[i];
+        if (a.outward==b.outward) continue;
+        if (a.Low()==b.Low()) cuts+=clipped(a.high,b.high,a.Low(),right);
+        if (a.high==b.high) cuts+=clipped(a.Low(),b.Low(),a.high,left);
+    }
+    return cuts;
+}
+
 std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Point shift,const TerminalFit* best,
     bool requireReachable) const
 {
+    // A fixed strip or an obstacle blocks both orientations of an
+    // incident edge, except where a socket can use its own reserved
+    // room or turn across its own face. Remove every such cell from
+    // this fast rejection index. It is local to one fixture layout.
+    std::vector<unsigned char> closed;
+    const auto indexBarriers=[&] {
+        closed.resize(std::size_t(domain_.Extent())*domain_.Extent());
+        const auto mark=[&](Point p,bool blocked) {
+            if (domain_.Contains(p)) closed[domain_.Index(p)]=blocked;
+        };
+        const auto& layout=domain_.fixtures;
+        layout.Obstacles().VisitBlocked([&](Point p){mark(p,true);});
+        for (auto [p,level] : layout.Strips().Cells()) mark(p,true);
+        for (const auto& item : arms_) for (const auto& end : item.access.ends) if (end) {
+            const RimEdge root{end->port.cell,CliffOutward(end->port)};
+            mark(root.high,false);
+            mark(root.Low(),false);
+            const auto& ports=layout.Items().at(end->owner).portSpace;
+            if (auto it=ports.find(end->port);it!=ports.end())
+                for (auto p : it->second) mark(p,false);
+        }
+    };
     // Reachability ranks before crossings and displacement. One sealed
     // arm rules out this projection even if a sibling can take a detour.
     if (graph_ && (requireReachable || (best && !best->unreachable))) for (const auto& arm : arms_) {
@@ -2152,7 +2244,9 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
         const auto marks=graph_->Witnesses(arm.line);
         if (marks.size()<2) continue;
         const auto guide=arm.Project(a,b,graph_);
+        if (closed.empty()) indexBarriers();
         if (SealedFaceSeparation(domain_,guide,marks,[&](RimEdge e) {
+            if (closed[domain_.Index(e.high)] || closed[domain_.Index(e.Low())]) return false;
             return (e.End()==b || !fixed_.contains(e.End())) &&
                 SupportsGuideEdge(domain_.fixtures,guides_[arm.line],arm.access,e);
         })) return {};
@@ -2209,13 +2303,9 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
                 break;
             }
             const int along=toward.x*v.x+toward.y*v.y;
-            // Both fixed sockets face into the ordinary run. When
-            // their incident edges have passed one another, a direct
-            // approach is no longer available. Prefer a placement
-            // that reaches both without a return beyond either lip.
-            if (!i && along<0 && arm.access.ends[1] &&
-                arm.access.ends[1]->port.facing==(tip->port.facing^2) && !arm.Joined(a,b))
-                ++fit.separated;
+            // Facing away from the chord may require a return along
+            // the lip. The measured route determines separation. Charge
+            // the approach below without declaring a connected arm cut.
             if (along>=0) continue;
             // Estimate the return through the socket's own declared
             // approach. No extra straight run or space is required.
@@ -2226,7 +2316,19 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
                 reach=std::max(reach,step.x*v.x+step.y*v.y);
             }
             // Reversing this projection travels both out and back.
-            fit.reverse+=reach+reach;
+            const bool parallel=arm.access.ends[1-i] && std::ranges::any_of(arms_,[&](const auto& peer){
+                if (&arm==&peer || !peer.access.ends[0] || !peer.access.ends[1]) return false;
+                return std::minmax(peer.access.ends[0]->owner,peer.access.ends[1]->owner)==
+                    std::minmax(arm.access.ends[0]->owner,arm.access.ends[1]->owner);
+            });
+            fit.reverse+=(parallel ? 4 : 2)*reach;
+            // A pending arm has no measured return yet. Facing away
+            // under a fixed crossing would take its approach through
+            // the deck twice. Prefer the open side until the opposite
+            // contact supplies a real route and proves the return fits.
+            if (arm.pending[1-i] && std::ranges::any_of(room,[&](Point p) {
+                return domain_.fixtures.All().overhead.contains(p);
+            })) ++fit.separated;
         }
         if (arm.pending[0] || arm.pending[1]) {
             fit.length+=std::abs(delta.x)+std::abs(delta.y);
@@ -2298,6 +2400,8 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
         // A shortcut may then look valid relative to its projection
         // while the projection itself has swept over a whole island.
         if (!distance.empty() && !arm.PreservesFaces(distance,graph_)) ++fit.separated;
+        if (const auto cuts=ClippedCorners(domain_,curve,distance);
+            cuts && cuts>ClippedCorners(domain_,curve,arm.source)) ++fit.separated;
         fit.length+=distance.size();
         // A displaced perimeter endpoint can run past the original
         // terminal of a different arm. That can invert the intervening

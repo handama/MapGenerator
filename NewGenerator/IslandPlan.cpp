@@ -645,6 +645,26 @@ BreakRows BridgeSpan::SeaGap(const MapDomain& map,const PathSurface& surface) co
     return result;
 }
 
+// A permanent break owns a physical opening, including both damaged
+// end rows. Protect the shortest interval inside its surveyed gap that
+// still leaves two representable stubs. The final tear may move or grow
+// when it is bound to the actual closed shore.
+void PathBridges::ProtectSeaGaps(const MapDomain& map,std::vector<bool>& cells) const
+{
+    using namespace MapGenWoodBridges;
+    for (const auto& link : spans) if (const auto& span=link.span;span.scenic) {
+        auto [first,last]=*span.scenic;
+        const int latest=span.DeckFirst()+MaxOverlayCells-1;
+        const int earliest=span.DeckPast()-MaxOverlayCells;
+        const int width=std::max(DecorativeGapMinimum+1,earliest-latest);
+        const int center=(first+last-width)/2;
+        const int begin=std::clamp(center,std::max(first,earliest-width),std::min(last-width,latest));
+        cells.resize(std::size_t(map.Extent())*map.Extent());
+        for (int row=begin;row<=begin+width;++row) for (int lane=-1;lane<=1;++lane)
+            cells[map.Index(span.At(row,lane))]=true;
+    }
+}
+
 // The island partition fixes *which* decks must never connect. Settle
 // the two exposed ends against the actual closed shore, before gameplay.
 // Moving a tear within its span changes neither the deck nor the graph.

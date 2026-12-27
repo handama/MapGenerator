@@ -308,6 +308,9 @@ CurveSimplicity MeasureCurveSimplicity(const Contour& contour);
 std::vector<MapGenMacroTerrain::Reach> MeasureMacroReaches(const Contour& contour,bool wholeGuide=false,
     MapGenMacroTerrain::ReachStarts starts=MapGenMacroTerrain::ReachStarts::Disjoint);
 
+void ShapeParallelLedges(HeightField& ground,std::span<Contour> contours,
+    const std::vector<bool>& protectedCells,std::uint32_t seed);
+
 struct GuideMacroFault {
     Point at;
     double length;
@@ -346,7 +349,8 @@ public:
         CurveRegionValues* wet=nullptr,WalkConnectivity* walking=nullptr,CurveCrossings crossings={});
 
     CurveWaveSections ShapeRuns(const CurveWave& wave,std::uint32_t seed);
-    int ShapeMacroGuide(std::uint32_t seed,const std::function<bool(const RimEdge&)>& styleWindow={},bool wholeGuide=false);
+    int ShapeMacroGuide(std::uint32_t seed,const std::function<bool(const RimEdge&)>& styleWindow={},
+        bool wholeGuide=false,const std::vector<bool>* faceLocks=nullptr);
     bool ConnectCut(std::span<CurveCut> cuts,std::size_t selected,std::span<const RimEdge> fixedArc,int stepLength);
     bool MakeRoom(RimObstacle obstacle,int reach,ContourSweep* sweep=nullptr);
     bool ShapeParallelLedge(std::uint32_t seed);
@@ -355,7 +359,7 @@ public:
 private:
     bool ShiftLoop(RimObstacle obstacle,std::span<const Contour> neighbours);
     int LayerAt(Point at) const;
-    bool CanChange(Point at,int layer) const;
+    bool CanChange(Point at,int layer,const std::vector<bool>* locks=nullptr) const;
     void VaryRepeatedBends(const CurveWave& wave,std::uint32_t seed);
     int RefineSimpleRuns(std::span<const RimEdge> guide,const CurveWave& wave,double areaBalance,int targetArea);
     // The two rims enclose the edit, completed at free ends by the map perimeter.

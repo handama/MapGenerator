@@ -342,7 +342,7 @@ FrameAttachment AttachNativeFrame(const MapDomain& ground,const CliffRules& rule
                     if (competing) competing->insert(p);
                 }
             }
-            if (!dry || !shape.beach.minimum.empty()) continue;
+            if (!profile.NeedsFreeApron(shape,frame)) continue;
         }
         for (const auto delta : Direction) {
             const auto peer=at+delta;
@@ -350,13 +350,13 @@ FrameAttachment AttachNativeFrame(const MapDomain& ground,const CliffRules& rule
             const auto other=settled(peer);
             if (!other.frame || !other.shape) continue;
             const auto& adjoining=ProfileFor(other.shape->family);
-            if (profile.needsFlatApron==adjoining.needsFlatApron) continue;
+            if (!profile.CheckDryGapWith(adjoining)) continue;
             if (dry) {
                 if (!BehindNativeFace(ground,fixed,peer,datum+frame.elevation,settled,datum)) {
                     result.conflict=peer;
                     result.dryContacts.emplace_back(at,peer);
                 }
-            } else if (!WetShoreFrame(*other.frame) && other.shape->beach.minimum.empty()) {
+            } else if (adjoining.NeedsFreeApron(*other.shape,*other.frame)) {
                 const int level=(other.settled ? other.settled->low : datum)+other.frame->elevation;
                 const auto withCurrent=[&](Point p) {
                     const auto part=std::ranges::find(shape.frames,p-origin,&CliffFrame::offset);

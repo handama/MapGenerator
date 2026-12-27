@@ -136,6 +136,8 @@ struct RetainedArc {
     // Set only when the rest of this closed contour is physical.
     std::optional<int> closingArea;
 
+    bool Separates(const MapDomain& domain,std::span<const RimEdge> guide) const;
+
     void Hold(const RimEdge& edge) {
         vertices.insert(edge.Start());
         vertices.insert(edge.End());

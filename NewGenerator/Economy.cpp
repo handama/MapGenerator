@@ -585,6 +585,7 @@ PlayableMap::GrowthPlan PlayableMap::GrowthLimit(const AccessCosts& costs,std::s
     if (budget) {
         const int wanted=std::max(9,DepositsFor(MineralBudget::OutsideFloor(money.home),true));
         FieldRoom extension;
+        std::vector<std::vector<Point>> parcels(count);
         for (int a=0;a<count;++a) if (open[a]) {
             const auto center=anchor[a];
             const int z=cells[domain.Index(center)].elevation;
@@ -601,10 +602,95 @@ PlayableMap::GrowthPlan PlayableMap::GrowthLimit(const AccessCosts& costs,std::s
                 return true;
             };
             extension.Measure(FieldReach(wanted),wanted,within);
-            for (auto d : extension.queue) {
-                potentialMines.push_back(center+d);
-                plan.exterior.push_back(center+d);
+            for (auto d : extension.queue) parcels[a].push_back(center+d);
+        }
+        // A team with several bases on one shelf can have a very
+        // narrow middle district. Moving individual cells after the
+        // plots grow may leave no corresponding centre. Price a whole
+        // spare parcel before displacing either player's home ground.
+        if (symmetric && formation.members>1) {
+            std::vector<std::pair<int,int>> needs;
+            for (int m=0;m<formation.members;++m) {
+                int free=wanted;
+                for (int k=0;k<formation.order;++k) {
+                    const int a=formation.Slot(m,k);
+                    free=std::min(free,int(std::ranges::count_if(parcels[a],[&](Point p) {
+                        return until[domain.Index(p)]>=plan.limit;
+                    })));
+                }
+                if (free<wanted) needs.emplace_back(free,m);
             }
+            std::ranges::sort(needs);
+            std::vector<bool> held(cells.size());
+            const auto protect=[&](Point p) {
+                held[domain.Index(p)]=true;
+                for (int d=0;d<8;++d)
+                    if (domain.Contains(p+GridStep(d))) held[domain.Index(p+GridStep(d))]=true;
+            };
+            for (auto p:potentialLots) protect(p);
+            for (const auto& parcel:parcels) for (auto p:parcel) protect(p);
+            auto log=Open(stages,"starting-exchanges.tsv","member\tavailable\tneeded\tx\ty\tsteps\tspread");
+            std::vector<int> surplus(count);
+            for (int a=0;a<count;++a) surplus[a]=supply[a][area]-wanted;
+            for (const auto& [free,m]:needs) {
+                // Compare complete centres by the worst trip and its
+                // spread. The connected fringes grow independently.
+                std::vector<std::tuple<int,int,Point>> offers;
+                const auto donor=[&](Point p,int k) {
+                    if (!domain.Contains(p)) return -1;
+                    const auto i=domain.Index(p);
+                    const int id=district[i];
+                    if (id<0 || id/formation.members!=k || held[i] || until[i]<area ||
+                        surplus[id]<wanted || !frontage[i] || costs[formation.Slot(m,k)][i]==NoRoute)
+                        return -1;
+                    return id;
+                };
+                Each([&](Point p,std::size_t i) {
+                    if (rings[i].last<area) return;
+                    int near=NoRoute,far=0;
+                    for (int k=0;k<formation.order;++k) {
+                        const auto q=domain.symmetry.Map(p,k);
+                        if (donor(q,k)<0) return;
+                        const auto j=domain.Index(q);
+                        if (rings[j].last<area) return;
+                        const int steps=costs[formation.Slot(m,k)][j];
+                        near=std::min(near,steps);
+                        far=std::max(far,steps);
+                    }
+                    offers.emplace_back(far,far-near,p);
+                });
+                std::ranges::sort(offers);
+                for (const auto& [trip,spread,p]:offers) {
+                    std::vector<std::vector<Point>> sites(formation.order);
+                    bool full=true;
+                    for (int k=0;k<formation.order && full;++k) {
+                        const auto q=domain.symmetry.Map(p,k);
+                        const int b=donor(q,k),z=cells[domain.Index(q)].elevation;
+                        const auto center=objects.starts[formation.Slot(m,k)].at;
+                        const auto v=q-center;
+                        full=extension.Measure(FieldReach(wanted),wanted,[&](Point d) {
+                            const auto r=q+d;
+                            if (donor(r,k)!=b || cells[domain.Index(r)].elevation!=z) return false;
+                            const auto u=r-center;
+                            const std::int64_t along=u.x*v.x+u.y*v.y;
+                            return along>0 && along*along>std::int64_t(StartPlot::DiskSquared(area))*Dist2(v,{});
+                        })==wanted;
+                        if (full) for (auto d:extension.queue) sites[k].push_back(q+d);
+                    }
+                    if (!full) continue;
+                    for (int k=0;k<formation.order;++k) {
+                        surplus[district[domain.Index(sites[k].front())]]-=wanted;
+                        for (auto r:sites[k]) protect(r);
+                        parcels[formation.Slot(m,k)]=std::move(sites[k]);
+                    }
+                    log<<m<<'\t'<<free<<'\t'<<wanted<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<trip<<'\t'<<spread<<'\n';
+                    break;
+                }
+            }
+        }
+        for (int a=0;a<count;++a) for (auto p:parcels[a]) {
+            potentialMines.emplace_back(p,a);
+            plan.exterior.push_back(p);
         }
     }
     return plan;
@@ -1278,22 +1364,32 @@ struct MineralOffers {
             for (auto j : neighbours[i]) if (contains(j)) value+=frame(count[j])-frame(count[j]-1);
             return value;
         };
-        // Quoting a pillar on the very first complete 3x3 often prices it
-        // as a fringe site forever. Prefer sites with a full second ring
-        // inside even the most expensive affordable prefix. Keep the
-        // ordinary 3x3 domain for small/narrow fields without that capacity.
+        // A full second ring gives predictable smoothing. A narrow
+        // parcel may support only some such pillars. Compare the actual
+        // loss on the same affordable prefix for all other complete
+        // rings, before committing any of the ordered pillar sites.
         std::set<int> inner;
-        const int paid=maximum/MaxFrame;
-        for (int i=0;i<paid && int(inner.size())<wanted;++i) {
-            if (std::ranges::any_of(inner,[&](int j){return Dist2(growth[i],growth[j])<9;})) continue;
-            const auto supported=[&] {
-                for (int y=-2;y<=2;++y) for (int x=-2;x<=2;++x) {
-                    const auto it=index.find(growth[i]+Point{x,y});
-                    if (it==index.end() || it->second>=paid) return false;
+        if (wanted) {
+            const int paid=maximum/MaxFrame;
+            std::vector<int> density(paid,1);
+            for (int i=0;i<paid;++i) for (int j : neighbours[i])
+                if (j>=0 && j<paid) ++density[i];
+            std::vector<std::pair<int,int>> sites;
+            for (int i=0;i<paid;++i) if (density[i]==9) {
+                int cost=frame(9);
+                bool interior=true;
+                for (int j : neighbours[i]) {
+                    interior&=density[j]==9;
+                    cost+=frame(density[j])-frame(density[j]-1);
                 }
-                return true;
-            };
-            if (supported() && permit(growth[i])) inner.insert(i);
+                sites.emplace_back(interior ? 0 : cost,i);
+            }
+            std::ranges::sort(sites);
+            for (auto [cost,i] : sites) {
+                if (int(inner.size())==wanted) break;
+                if (std::ranges::any_of(inner,[&](int j){return Dist2(growth[i],growth[j])<9;})) continue;
+                if (permit(growth[i])) inner.insert(i);
+            }
         }
         const auto reservePillar=[&](int i) {
             if (count[i]!=9 || int(pillars.size())>=wanted) return;
@@ -1560,7 +1656,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
     };
     std::vector<int> district(cells.size(),-1);
     std::vector<bool> used(cells.size()),exterior(cells.size());
-    for (auto p : potentialMines) {
+    for (const auto& [p,recipient] : potentialMines) {
         exterior[domain.Index(p)]=true;
         for (int d=0;d<8;++d) if (domain.Contains(p+GridStep(d))) exterior[domain.Index(p+GridStep(d))]=true;
     }
@@ -1588,19 +1684,63 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         if (!players) { district[i]=0; return; }
         district[i]=Nearest(distance,i);
     });
+    for (const auto& [p,a] : potentialMines) {
+        const auto i=domain.Index(p);
+        if (district[i]>=0 && district[i]<players && owner[i]<0 && distance[a][i]!=NoRoute)
+            district[i]=a;
+    }
     if (players>1) BalanceDistricts(distance,district,owner,composition,exterior);
     // Hold the contact row out of the independent price books. It is
     // available to the joint boundary pricing pass before publication.
     const auto assigned=district;
     const auto heldLots=used;
     if (players>1) {
+        // Field books must be separated by one unpriced contact row.
+        // Give the common edge to the smaller reachable grant, using
+        // one order for the whole boundary, including triple points.
+        std::vector<int> room(players);
+        for (std::size_t i=0;i<assigned.size();++i)
+            if (assigned[i]>=0 && assigned[i]<players && owner[i]<0 && !used[i]) ++room[assigned[i]];
+        // A large exterior district does not give a base another home
+        // anchor. Price the uncontested plot separately, taking the
+        // smallest copy of a shared award before giving away its rim.
+        const auto foreign=[&](Point p,int a) {
+            if (!domain.Contains(p)) return false;
+            const auto peer=assigned[domain.Index(p)];
+            return peer>=0 && peer!=a;
+        };
+        std::vector<int> inside(players);
+        for (int a=0;a<players;++a) for (auto p : objects.starts[a].ground) {
+            const auto i=domain.Index(p);
+            if (assigned[i]!=a || used[i] || exterior[i]) continue;
+            bool shared=false;
+            for (int d=0;d<8 && !shared;++d) shared=foreign(p+GridStep(d),a);
+            if (!shared) ++inside[a];
+        }
+        for (int a=formation.members;a<players;++a) {
+            auto& least=inside[a%formation.members];
+            least=std::min(least,inside[a]);
+        }
+        // Compare the fraction of each grant that would fit without
+        // the disputed rim. The home anchor can be scarce on a broad
+        // continent, while a compact island may need the exterior more.
+        const int homeNeed=std::max(1,HomeMineralRoom(budget).cells);
+        const int awayNeed=std::max(1,DepositsFor(MineralBudget::OutsideFloor(composition.home),false));
+        const auto priority=[&](std::size_t i) {
+            const int id=assigned[i];
+            // A fully funded plot has no competing claim. Its boundary
+            // follows the same district order as the surrounding fields.
+            const bool plot=owner[i]>=0 && id<players && inside[id%formation.members]<homeNeed;
+            const std::int64_t supply=plot ? inside[id%formation.members] : id<players ? room[id] : INT_MAX;
+            return std::tuple{supply*(plot ? awayNeed : homeNeed),!plot,id};
+        };
         Each([&](Point p,std::size_t i) {
             if (assigned[i]<0) return;
             for (int d=0;d<8;++d) {
                 const auto q=p+GridStep(d);
                 if (!domain.Contains(q)) continue;
                 const auto other=assigned[domain.Index(q)];
-                if (other>=0 && other<assigned[i]) { district[i]=-1; return; }
+                if (other>=0 && other!=assigned[i] && priority(domain.Index(q))<priority(i)) { district[i]=-1; return; }
             }
         });
     }
@@ -1860,6 +2000,48 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         };
         const bool comparePlots=privateFields && formation.order>1;
         const bool routeFirst=comparePlots && !home;
+        // A common anchor may sit in the west pocket of one plot and
+        // the east pocket of its mate. Taking both can strand every
+        // subsequent grant. Count common anchors in independent parcels,
+        // using the same four-way growth and the original disk clearance.
+        using Parcel=std::array<int,MapGenControls::MaximumPlayers>;
+        std::vector<int> parcel;
+        std::vector<std::map<Parcel,int>> stock(members);
+        const auto parcelOf=[&](Point p) {
+            Parcel key{};
+            for (int k=0;k<formation.order;++k) {
+                const auto q=k ? domain.symmetry.Map(p,k) : p;
+                if (!domain.Contains(q)) return Parcel{};
+                const auto i=domain.Index(q);
+                if (!parcel[i] || owner[i]!=formation.Slot(district[domain.Index(p)],k))
+                    return Parcel{};
+                key[k]=parcel[i];
+            }
+            return key;
+        };
+        if (home && comparePlots && fields.empty()) {
+            parcel.resize(cells.size());
+            int next=0;
+            std::vector<Point> part;
+            for (auto p : queue) {
+                const auto i=domain.Index(p);
+                if (parcel[i]) continue;
+                part.assign(1,p);
+                parcel[i]=++next;
+                for (std::size_t j=0;j<part.size();++j) for (auto step : Direction) {
+                    const auto q=part[j]+step;
+                    if (!open(q,district[i],cells[i].elevation)) continue;
+                    auto& label=parcel[domain.Index(q)];
+                    if (!label) { label=next; part.push_back(q); }
+                }
+            }
+            for (auto p : queue) {
+                const int a=district[domain.Index(p)];
+                if (a>=members) continue;
+                const auto key=parcelOf(p);
+                if (key[0]) ++stock[a][key];
+            }
+        }
         // Compare like-for-like approaches on the walk graph. Prefer
         // separate distance bands until the two radii no longer overlap.
         std::vector<std::vector<std::pair<int,int>>> previous(participants);
@@ -1876,7 +2058,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         const int demand=privateFields && !home && !contest && deposits>=4 ? deposits : 0;
         struct Rank {
             bool ring;
-            int capacity,range,added,level,idle,primary;
+            int provision,capacity,range,added,level,idle,primary;
             bool sameLevel;
             int secondary,tertiary;
             std::uint32_t tie;
@@ -1935,7 +2117,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
                         range=std::min(range,std::abs(steps-radius-prior)-radius-r);
                 }
             }
-            Rank rank{!comparePlots || !pillars || home || gap>1,footprint,range,added,level,idle,
+            Rank rank{!comparePlots || !pillars || home || gap>1,footprint,footprint,range,added,level,idle,
                 routeFirst ? -score : roomScore,sameLevel,
                 routeFirst ? -spread : -score,routeFirst ? roomScore : -spread,key};
             if (centers[a] && rank<=best[a]) continue;
@@ -1951,7 +2133,19 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
                         return catchment(frame(d),frame.p,b,z);
                     }));
                 }
-                rank.capacity=space;
+                rank.provision=rank.capacity=space;
+                if (!stock[a].empty() && space<footprint) {
+                    const auto group=parcelOf(p);
+                    int left=0;
+                    for (const auto& [other,n] : stock[a]) {
+                        bool free=true;
+                        for (int k=0;k<formation.order;++k) if (group[k]==other[k]) { free=false; break; }
+                        if (free) left+=n;
+                    }
+                    // A full first lot always wins. On divided plots
+                    // prefer a useful remainder before a larger fragment.
+                    rank.provision=std::min(footprint,space+std::min(space,left));
+                }
             }
             if (!centers[a] || rank>best[a]) {
                 for (int k=0;k<formation.order;++k) centers[a+k*members]=sites[k];
@@ -2118,7 +2312,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
         // share of the floor. Do not consume the few remaining common
         // home anchors with a second gold field when gems can finish it.
         std::vector<int> reserve(players);
-        for (auto p:potentialMines) {
+        for (const auto& [p,recipient]:potentialMines) {
             const auto i=domain.Index(p);
             if (district[i]>=0 && district[i]<players && owner[i]<0 && !used[i]) ++reserve[district[i]];
         }
@@ -2145,7 +2339,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
             // in used. Keep the unsold parcel for the balance, without
             // charging the potential outline a second ring of its own.
             std::fill(exterior.begin(),exterior.end(),false);
-            for (auto p:potentialMines) exterior[domain.Index(p)]=true;
+            for (const auto& [p,recipient] : potentialMines) exterior[domain.Index(p)]=true;
             for (std::size_t i=0;i<district.size();++i) {
                 const int a=district[i];
                 if (owner[i]<0 && a>=0 && a<players && scarce[a]) exterior[i]=true;
@@ -2293,7 +2487,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
             if (cap<rockMinimum) break;
             // Keep the dense option on a tight shelf if a gold field
             // would consume the only parcel without paying the floor.
-            const int backedFloor=formation.order>1 && gemRoom()/players>=floor-wild ? std::max(0,floor-wild) : 0;
+            const int backedFloor=gemRoom()/players>=floor-wild ? std::max(0,floor-wild) : 0;
             const int value=book(false,false,cap,std::min(2,wildPillars-2*k),rockMinimum,backedFloor);
             if (!value) break;
             wild+=value;

@@ -35,6 +35,19 @@ static void TestBankIncidence()
         link.banks.back().contour!=18 || link.banks.back().edge!=204 ||
         link.waters!=std::vector<int>{1})
         throw std::runtime_error("lost outer bridge bank while clearing a short coastal notch");
+
+    // The two shores are re-ordered and a new relief contour precedes
+    // both. The two directions of travel still name the original cut.
+    PathBridges network;
+    network.spans.push_back(link);
+    const std::array relief{Contour{0,false,{{{32,40},1}}}};
+    const auto a=link.banks.front().from,b=link.banks.back().to;
+    const std::array shores{Contour{0,false,{{b,3}},1},Contour{0,false,{{a,1}},1}};
+    network.BindHeadStations(relief,shores);
+    const auto& banks=network.spans.front().banks;
+    if (banks.front().contour!=2 || banks.back().contour!=1 || banks.front().edge || banks.back().edge ||
+        banks.front().station!=contacts.front().station || banks.back().station!=contacts.back().station)
+        throw std::runtime_error("lost low deck after reordering shore contours");
 }
 
 static void TestSurface()

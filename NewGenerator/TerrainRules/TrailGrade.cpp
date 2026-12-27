@@ -441,7 +441,7 @@ std::optional<RampShape> SolveTrailGrade(const CliffRules& rules,const RampShape
             const auto f=std::ranges::find(fitted.frames,p,&RampFrame::offset);
             if (f!=fitted.frames.end()) return int(f->elevation);
             for (const auto& [at,level] : fitted.treadClearance) if (at==p) return level;
-            return MapDomain::Outside;
+            return space.bankHeight ? space.bankHeight(p) : MapDomain::Outside;
         });
     };
     if (space.preserveRampAccess) for (auto at : patch.preferredLandings) {

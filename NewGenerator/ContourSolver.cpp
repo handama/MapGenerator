@@ -23,6 +23,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory_resource>
 #include <numeric>
 #include <optional>
 #include <ranges>
@@ -286,12 +287,41 @@ CliffPort ExitAt(const RimEdge& edge)
 
 std::vector<Gate> FindGates(const MapDomain& ground, const Contour& contour,
     std::span<CurveConnection* const> connections,const std::function<bool(CliffPort)>& seatsMeet,
-    std::span<const CurveCrossing> crossings)
+    const TerrainDraft& draft)
 {
+    const auto& crossings=draft.crossings;
     const auto& rim=contour.Edges();
     const int count=static_cast<int>(rim.size());
     std::vector<Gate> gates;
     std::vector<bool> covered(count);
+    // A fixed body on the short crossbar of a return can force
+    // both tangents to slide. A provisional joint on either approach
+    // would pin the sweep to that body. Keep the crossbar and the two
+    // incident approaches together. Real sockets are never removed.
+    const auto station=[&](int i) {
+        return contour.closed ? (i%count+count)%count : std::clamp(i,0,count-1);
+    };
+    constexpr int reach=2*CliffPortApproach;
+    const auto blocked=[&](Point p) {
+        if (!ground.Contains(p)) return false;
+        const auto k=ground.Index(p);
+        return draft.keyFrames[k] && !draft.boundaryFrames[k];
+    };
+    // A free ring can move its start. Preserve its short, independent
+    // windows instead of forcing a long return between two loose joints.
+    const bool pinned=!contour.closed || !connections.empty();
+    for (int i=0;pinned && i<count;++i) {
+        if (!blocked(rim[i].high) && !blocked(rim[i].Low())) continue;
+        const auto turn=[&](int step) {
+            for (int n=1;n<=reach;++n)
+                if (rim[station(i+step*n)].outward!=rim[i].outward) return n;
+            return 0;
+        };
+        const int before=turn(-1),after=turn(1);
+        if (!before || !after || before+after-1>reach) continue;
+        if (rim[station(i-before)].outward!=(rim[station(i+after)].outward^2)) continue;
+        for (int j=i-before-reach+1;j<i+after+reach-1;++j) covered[station(j)]=true;
+    }
     constexpr int jointSpacing=8;
     const bool windingInsertion=std::ranges::any_of(connections,[](const CurveConnection* connection) {
         return connection->approach>CliffPortApproach;
@@ -399,7 +429,7 @@ std::vector<Gate> FindGates(const MapDomain& ground, const Contour& contour,
         for (int i=0; i<count; ++i) {
             const auto& edge=rim[i];
             const auto& neighbor=rim[(i+1)%count];
-            if (edge.outward==(neighbor.outward^2)) continue;
+            if (covered[i] || edge.outward==(neighbor.outward^2)) continue;
             if (std::ranges::any_of(gates,[&](const Gate& gate) {
                 const int gap=std::abs(i-gate.station);
                 return std::min(gap,count-gap)<jointSpacing;
@@ -638,6 +668,8 @@ struct EditableArc {
     std::optional<Enclosure> enclosure{};
     std::vector<Point>* passageCut=nullptr;
     std::vector<Point>* outlineCut=nullptr;
+    const RetainedArc* retained=nullptr;
+    std::span<const RimEdge> projectionGuide{};
     // Last rejection witness produced by this commit, for diagnostics.
     const PassageWitness* const* failureWitness=nullptr;
 };
@@ -728,7 +760,8 @@ struct ReconnectedArc {
 struct FixedPortSeats {
     CliffPort port;
     std::size_t contour;
-    std::vector<std::vector<Point>> footprints;
+    using Footprints=std::vector<std::vector<Point>>;
+    Footprints footprints;
     int sharedReach=0;
     std::optional<Point> flatSide;
 };
@@ -847,11 +880,14 @@ bool StraightNativeMate(const CliffShape& shape)
 constexpr auto NoBoundaryPiece=static_cast<std::size_t>(-1);
 
 BendRate ThroughRate(const PathCurve&,const PathIncidence&,const std::map<std::size_t,int>&,const MapDomain&);
+// Valid for one immutable paving window. A cut records only positions
+// whose loss was actually tested in a failed port search.
+using PathCuts=std::map<std::size_t,std::vector<std::vector<Point>>>;
 struct PathSupport {
     const PathGraph* paths=nullptr;
     struct Connection {
         const PathCurve* path;
-        bool direct;
+        int turnLimit;
         std::vector<Point> footprint;
     };
     std::vector<Connection> open;
@@ -871,10 +907,35 @@ struct CurvePavingWork {
     std::array<int,3> cornerBalance{};
     std::span<const CurveConnection> connections{};
     std::span<const FixedPortSeats> fixedPortSeats{};
+    // The physical map bounds and catalogue are constant for this pass.
+    mutable std::map<std::tuple<BoundaryFamily,int,bool,bool>,std::vector<CliffPort>> perimeterPorts;
     ApproachSupports approaches;
+    // A bridge mouth requires a walkable frame at the actual socket
+    // elevation. A different piece cannot repair a non-walkable native
+    // frame once it owns this cell. Keep uncovered ground and walkable
+    // shore frames eligible; test complete routes after joining the arc.
+    // Index only declared endpoints. Their required planes are independent
+    // of the editable contour, the owner array and any filled surface.
+    std::unordered_map<std::size_t,int> landingRequirements=[&] {
+        std::unordered_map<std::size_t,int> requirements;
+        requirements.reserve(fixed.walkLandings.size());
+        for (const auto& end : fixed.walkLandings)
+            if (domain.Contains(end.at)) requirements.insert_or_assign(domain.Index(end.at),end.level);
+        return requirements;
+    }();
+    // A negative index only. RequiresFrame and Blocks still resolve
+    // every declared contact against the current port and live owners.
+    // ReserveNativeContacts can add declarations, so build this only
+    // once the fixture registrations for this pass are complete.
+    std::vector<bool> declaredContacts;
     void SetApproaches(std::span<const FixedPortSeats> seats) {
+        declaredContacts.assign(std::size_t(domain.Extent())*domain.Extent(),false);
+        fixtures.VisitBlocked([&](Point p) {
+            if (domain.Contains(p)) declaredContacts[domain.Index(p)]=true;
+        });
+        for (const auto& end : landingRequirements) declaredContacts[end.first]=true;
         fixedPortSeats=seats;
-        approaches=ApproachSupports(seats);
+        approaches=ApproachSupports(seats,&FixedPortSeats::contour);
         approaches.IndexCells(seats,[&](Point p){return domain.Index(p);});
     }
     WalkConnectivity* walking=nullptr;
@@ -886,14 +947,21 @@ struct CurvePavingWork {
     std::vector<PendingWithdrawal*> pending;
     // Not a footprint. A yet unlaid curve contributes only a preference
     // for leaving its incident edges open until it gets its own turn.
-    std::vector<unsigned> upcoming;
-    void Announce(std::span<const GuideStation> guide,bool closed,bool add) {
+    std::vector<unsigned> upcoming,apronCompetition;
+    std::optional<std::size_t> constrainedArm{};
+    void Announce(std::span<const GuideStation> guide,bool closed,bool add,bool competes=false) {
         if (upcoming.empty()) upcoming.resize(owners.size());
+        if (competes && apronCompetition.empty()) apronCompetition.resize(owners.size());
         VisitGuideContacts(guide,closed,[&](Point p) {
             if (!domain.Contains(p)) return;
             auto& count=upcoming[domain.Index(p)];
             if (add) ++count;
             else --count;
+            if (competes) {
+                auto& other=apronCompetition[domain.Index(p)];
+                if (add) ++other;
+                else --other;
+            }
         });
     }
     std::span<const MapCell> committed{};
@@ -1421,10 +1489,10 @@ private:
         const ArcAccess& access,const BoundaryFrameLookup& remaining={},bool* reserved=nullptr) const;
     std::vector<NativeSeat> NativeSeatFootprints(const CurvePavingWork& work,CliffPort port,bool entering,
         const ArcAccess& access={},bool paired=false) const;
-    bool PreservesPaths(CurvePavingWork& work,std::span<const BoundaryPlacement> pieces) const;
+    bool PreservesPaths(CurvePavingWork& work,std::span<const BoundaryPlacement> pieces,PathCuts& cuts) const;
     bool NativePortReachable(const CurvePavingWork& work,CliffPort start,CliffPort goal,
         const std::function<bool(Point)>& blocked,std::vector<Point>& certificate,
-        bool straightEntry=false,bool straightExit=false,int localMargin=0,bool direct=false) const;
+        bool straightEntry=false,bool straightExit=false,int localMargin=0,int turnLimit=-1) const;
     FixedPortSeats ApproachAt(const CurvePavingWork& work,CliffPort port,bool entering,bool paired,
         std::optional<CliffPort> opposite={}) const;
 
@@ -1447,6 +1515,11 @@ bool TerrainCurve::FitsNativeFootprint(const CurvePavingWork& work,const CliffSh
 {
     const auto i=work.domain.Index(at);
     if (work.fixed.clearLandings[i] && !CliffRules::Material(shape.family)) return false;
+    const bool declared=work.declaredContacts.empty() || work.declaredContacts[i];
+    if (declared && !work.landingRequirements.empty()) {
+        const auto end=work.landingRequirements.find(i);
+        if (end!=work.landingRequirements.end() && LocalWalkGraph::FrameLevel(frame,datum_)!=end->second) return false;
+    }
     if (work.fixed.OverlapsNative(i,datum_,shape,frame) || (remaining && remaining(at).frame)) return false;
     // The fixture also requires a flat passage below its occupied
     // plane. The upper lip of a lower step is not a flat passage.
@@ -1456,8 +1529,8 @@ bool TerrainCurve::FitsNativeFootprint(const CurvePavingWork& work,const CliffSh
     // Borrowed guide preferences have been released by the owner.
     if (!work.committed.empty() && (work.committed[i].tile || work.committed[i].slope
         || work.fixed.clearLandings[i])) return false;
-    if (work.fixtures.RequiresFrame(at,access)) return false;
-    if (reserved) *reserved=work.fixed.clearLandings[i] || work.Blocked(at,access,remaining);
+    if (declared && work.fixtures.RequiresFrame(at,access)) return false;
+    if (reserved) *reserved=work.fixed.clearLandings[i] || (declared && work.Blocked(at,access,remaining));
     return true;
 }
 
@@ -1502,11 +1575,11 @@ std::vector<NativeSeat> TerrainCurve::NativeSeatFootprints(const CurvePavingWork
 // replaceable witness. It never reserves a route or commits any tile.
 bool TerrainCurve::NativePortReachable(const CurvePavingWork& work,CliffPort start,CliffPort goal,
     const std::function<bool(Point)>& blocked,std::vector<Point>& certificate,
-    bool straightEntry,bool straightExit,int localMargin,bool direct) const
+    bool straightEntry,bool straightExit,int localMargin,int turnLimit) const
 {
     if (start==goal) { certificate.clear(); return true; }
     const auto access=work.fixtures.Between({profile_ ? CurveId::Boundary : CurveId::Path,id_},start,Across(goal));
-    struct Node { CliffPort port; int parent; std::vector<Point> cells; };
+    struct Node { CliffPort port; int parent; std::vector<Point> cells; int turns=0; };
     struct PortHash {
         std::size_t operator()(CliffPort port) const {
             return CoordinateHash(port.cell.x,port.cell.y,static_cast<std::uint32_t>(port.facing+8*port.side));
@@ -1541,16 +1614,21 @@ bool TerrainCurve::NativePortReachable(const CurvePavingWork& work,CliffPort sta
         const int head=a.open.top().second;
         a.open.pop();
         const auto cursor=a.nodes[head].port;
+        if (turnLimit>=0 && a.seen.at(cursor)!=head) continue;
         const bool paired=!head && (forward ? straightEntry : straightExit);
         for (auto& step:NativeSeatFootprints(work,forward ? cursor : Across(cursor),forward,access,paired)) {
             const auto next=forward ? step.next : Across(step.next);
-            if (a.seen.contains(next)) continue;
-            if (direct && next.facing!=cursor.facing &&
-                (cursor.facing!=a.nodes.front().port.facing || next.facing!=b.nodes.front().port.facing)) continue;
+            // A cheaper arrival at the same directed port can still
+            // complete a paid turn on the other side of the join.
+            const int turns=a.nodes[head].turns+(next.facing!=cursor.facing);
+            if (turnLimit>=0 && turns+(next.facing!=b.nodes[0].port.facing)>turnLimit) continue;
+            if (const auto prior=a.seen.find(next); prior!=a.seen.end() &&
+                (turnLimit<0 || a.nodes[prior->second].turns<=turns)) continue;
             if (next==b.nodes[0].port && (forward ? straightExit : straightEntry) &&
                 !StraightNativeMate(work.catalog.Shape(step.shape))) continue;
             if (blocked && std::ranges::any_of(step.cells,blocked)) continue;
-            if (const auto match=b.seen.find(next);match!=b.seen.end()) {
+            if (const auto match=b.seen.find(next);match!=b.seen.end() &&
+                (turnLimit<0 || turns+b.nodes[match->second].turns<=turnLimit)) {
                 certificate=std::move(step.cells);
                 a.Trace(head,certificate);
                 b.Trace(match->second,certificate);
@@ -1558,8 +1636,8 @@ bool TerrainCurve::NativePortReachable(const CurvePavingWork& work,CliffPort sta
             }
             const auto delta=next.cell-b.nodes[0].port.cell;
             const int index=int(a.nodes.size());
-            a.seen.emplace(next,index);
-            a.nodes.push_back({next,head,std::move(step.cells)});
+            a.seen.insert_or_assign(next,index);
+            a.nodes.push_back({next,head,std::move(step.cells),turns});
             // Collapse the exterior of a local exchange to one open
             // component. A route that leaves the box can never be ruled
             // out by the local test, even if it returns on another side.
@@ -1582,7 +1660,7 @@ bool TerrainCurve::NativePortReachable(const CurvePavingWork& work,CliffPort sta
 // Keep a replaceable native-port witness for each pending section. A
 // borrowed guide is not occupied terrain. Only a candidate disturbing
 // an actual witness has to show that the two ports can still be joined.
-bool TerrainCurve::PreservesPaths(CurvePavingWork& work,std::span<const BoundaryPlacement> pieces) const
+bool TerrainCurve::PreservesPaths(CurvePavingWork& work,std::span<const BoundaryPlacement> pieces,PathCuts& cuts) const
 {
     auto& support=work.pathSupport;
     if (!support.paths || support.paths->Sections().empty()) return true;
@@ -1593,24 +1671,53 @@ bool TerrainCurve::PreservesPaths(CurvePavingWork& work,std::span<const Boundary
         const auto it=added.find(p);
         return it==added.end() ? work.FrameAt(p) : it->second;
     };
-    const auto find=[&](const PathCurve& path,bool direct,std::vector<Point>& proof) {
+    const auto find=[&](const PathCurve& path,int turnLimit,std::vector<Point>& proof,bool learn=false) {
         const auto& profile=path.Profile();
         const TerrainCurve curve(path.Id(),path.Level(),profile.family,profile.allowsRepeatedArt,steady);
         // A witness belongs to this section. Before filling the banks, a
         // search over the entire map can escape around the far shore and
         // certify a route that cannot be paved in this section's vicinity.
-        auto lo=path.Entry().cell,hi=lo;
-        for (auto q:path.Guide()) {
-            lo.x=std::min(lo.x,q.x); lo.y=std::min(lo.y,q.y);
-            hi.x=std::max(hi.x,q.x); hi.y=std::max(hi.y,q.y);
-        }
-        const int room=std::max(CliffPortApproach,path.Range())+profile.lanes;
-        const auto blocked=[&](Point p) {
-            if (p.x<lo.x-room || p.x>hi.x+room || p.y<lo.y-room || p.y>hi.y+room) return true;
-            return added.contains(p) || std::ranges::find(path.Excluded(),p)!=path.Excluded().end() ||
-                BlocksPathContact(domain,work.fixed,p,path.Level(),lookup);
+        const auto taken=[&](Point p) {
+            return added.contains(p) || BlocksPathContact(domain,work.fixed,p,path.Level(),lookup);
         };
-        return curve.NativePortReachable(work,path.Entry(),Across(path.Exit()),blocked,proof,false,false,0,direct);
+        // The allowed graph cannot have gained a route if every removed
+        // edge of a failed search is still blocked. Check the actual
+        // apron predicate again, since a new face can hide an old beach.
+        auto& prior=cuts[path.Id()];
+        if (learn) for (const auto& cut : prior)
+            if (std::ranges::all_of(cut,taken)) return false;
+        // Bound the support query along the guide. A global bounding
+        // box lets diagonal roads certify both ends via a remote loop.
+        // Both axes use the same margin, including their vertex contacts.
+        const int room=std::max(CliffPortApproach,path.Range())+profile.lanes;
+        std::vector<std::pair<int,int>> rows(domain.Extent(),{domain.Extent(),-1}),cols=rows;
+        const auto include=[&](auto& ranges,int row,int at) {
+            for (int i=std::max(0,row-room);i<=std::min(domain.Extent()-1,row+room);++i) {
+                auto& [lo,hi]=ranges[i];
+                lo=std::min(lo,at-room); hi=std::max(hi,at+room);
+            }
+        };
+        for (auto q:path.Guide()) {
+            include(rows,q.y,q.x);
+            include(cols,q.x,q.y);
+        }
+        std::vector<Point> lost;
+        const auto blocked=[&](Point p) {
+            if (p.x<rows[p.y].first || p.x>rows[p.y].second ||
+                p.y<cols[p.x].first || p.y>cols[p.x].second ||
+                std::ranges::find(path.Excluded(),p)!=path.Excluded().end()) return true;
+            if (!taken(p)) return false;
+            if (learn) lost.push_back(p);
+            return true;
+        };
+        if (curve.NativePortReachable(work,path.Entry(),Across(path.Exit()),blocked,proof,false,false,0,turnLimit))
+            return true;
+        if (learn && !lost.empty()) {
+            std::ranges::sort(lost);
+            lost.erase(std::unique(lost.begin(),lost.end()),lost.end());
+            prior.push_back(std::move(lost));
+        }
+        return false;
     };
     const auto replace=[&](std::size_t i,std::vector<Point> proof) {
         auto& current=support.open[i].footprint;
@@ -1631,13 +1738,14 @@ bool TerrainCurve::PreservesPaths(CurvePavingWork& work,std::span<const Boundary
             const auto rate=ThroughRate(path,incidence,{},domain);
             const int turns=path.Entry().facing!=(path.Exit().facing^2);
             const int cells=int(path.Guide().size())+rate.ends[0]+rate.ends[1];
-            // A straight or one-corner reach cannot pay for a pair of
-            // additional turns at its planned length. Retain that class
-            // of join when it exists, not an individual sequence of tiles.
-            const bool direct=rate.minimum && rate.Fits(cells,turns) && !rate.Fits(cells,turns+2);
+            // Preserve a replaceable join within the approved through
+            // length, including runs that can afford more than one bend.
+            // A connected detour that already owes more turns cannot
+            // certify that an approaching bank leaves room for the road.
+            const int limit=rate.minimum && rate.Fits(cells,turns) ? cells/rate.minimum : -1;
             std::vector<Point> proof;
-            if (!find(path,direct,proof)) continue;
-            support.open.push_back({&path,direct,{}});
+            if (!find(path,limit,proof)) continue;
+            support.open.push_back({&path,limit,{}});
             replace(support.open.size()-1,std::move(proof));
         }
         support.ready=true;
@@ -1666,7 +1774,7 @@ bool TerrainCurve::PreservesPaths(CurvePavingWork& work,std::span<const Boundary
     std::map<std::size_t,std::vector<Point>> replacements;
     for (auto id:affected) {
         const auto& current=support.open[id];
-        if (!find(*current.path,current.direct,replacements[id])) return false;
+        if (!find(*current.path,current.turnLimit,replacements[id],true)) return false;
     }
     for (auto& [id,proof]:replacements) replace(id,std::move(proof));
     return true;
@@ -1795,10 +1903,12 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
 
     // A movable terminal has alternatives on the physical perimeter.
     // Their displacement affects ranking, never the set of interior cells.
-    const auto boundaryPorts=[&](CliffPort port,bool flexible,bool entering) {
-        std::vector<CliffPort> ports{port};
-        if (!flexible) return ports;
+    const auto boundaryPorts=[&](CliffPort port,bool entering) -> std::span<const CliffPort> {
         const auto socket=entering ? port : Across(port);
+        const auto key=std::tuple{family_,edit.open.directions,socket.side==CliffPort::Center,entering};
+        auto [it,fresh]=work.perimeterPorts.try_emplace(key);
+        auto& ports=it->second;
+        if (!fresh) return ports;
         // Register the possible sockets relative to a frame on the rim.
         // Verify the actual end piece when taking the terminal edge.
         std::set<CliffPort> offsets;
@@ -1826,15 +1936,36 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 }
             }
         }
-        std::ranges::sort(ports,{},[&](CliffPort p) {
-            return std::tuple{p!=port,distance(p.cell,port.cell),p};
-        });
+        std::ranges::sort(ports);
         ports.erase(std::unique(ports.begin(),ports.end()),ports.end());
         return ports;
     };
-    const auto entries=boundaryPorts(start,edit.open.entry,true);
-    const auto exits=boundaryPorts(goal,edit.open.exit,false);
-    const std::set<CliffPort> targets(exits.begin(),exits.end());
+    // The rim sockets are common to all movable ends of this kind.
+    // Within an equal displacement keep the canonical port order.
+    const auto ranked=[&](CliffPort home,std::span<const CliffPort> available) {
+        std::vector<CliffPort> ports{home};
+        if (available.empty()) return ports;
+        std::vector<std::size_t> counts;
+        for (auto p : available) if (p!=home) {
+            const std::size_t d=distance(p.cell,home.cell);
+            if (d>=counts.size()) counts.resize(d+1);
+            ++counts[d];
+        }
+        std::size_t size=1;
+        for (auto& count : counts) {
+            const auto width=count;
+            count=size;
+            size+=width;
+        }
+        ports.resize(size);
+        for (auto p : available) if (p!=home) ports[counts[distance(p.cell,home.cell)]++]=p;
+        return ports;
+    };
+    using Ports=std::span<const CliffPort>;
+    const auto targets=edit.open.exit ? boundaryPorts(goal,false) : Ports{};
+    const auto entries=ranked(start,edit.open.entry ? boundaryPorts(start,true) : Ports{});
+    const auto exits=ranked(goal,targets);
+    const auto endOf=[&](CliffPort p) { return p==goal || std::ranges::binary_search(targets,p); };
 
     // A lazy distance transform over the entire map. The guide contributes
     // a finite preference at each physical contact, including either end of a
@@ -1864,6 +1995,24 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         }
         return std::max(0,d);
     };
+    // Overlapping guide rows compete even if neither curve has met
+    // an obstacle yet. When a real wall removes one direction, also
+    // include the next occupied row and any required dry setback.
+    const int nearbyRows=work.constrainedArm==id_ ? 1+FlatApronReach : 0;
+    const bool tight=std::ranges::any_of(guide,[&](const GuideStation& edge) {
+        if (!edge.normal) return false;
+        const auto n=Direction[*edge.normal];
+        for (int offset=0;offset<=nearbyRows;++offset) {
+            const Point shift{n.x*offset,n.y*offset};
+            for (auto p:{edge.at-shift,edge.Peer()+shift}) {
+                if (!ground.Contains(p)) continue;
+                const auto i=ground.Index(p);
+                if (!work.upcoming.empty() && work.upcoming[i]) return true;
+                if (!owners.empty() && owners[i]<work.pieces.size() && work.pieces[owners[i]].contour!=id_) return true;
+            }
+        }
+        return false;
+    });
     // Prefer leaving real unjoined ports and the corresponding first
     // mates open. Once a port has been joined its actual frames take over.
     std::vector<unsigned char> claims(area);
@@ -1967,7 +2116,12 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     struct {
         std::uint64_t adjustments=0, stalePops=0, pendingPops=0;
     } pricing;
-    std::unordered_map<std::uint64_t,Placement> costs;
+    // Entries in these tables live until this selection ends. Return
+    // labels hold pointers into costs, so keep stable node addresses
+    // even across rehashes. The cleared or erased sets stay separate.
+    std::pmr::monotonic_buffer_resource memory(8192);
+    std::pmr::unordered_map<std::uint64_t,Placement> costs(&memory);
+    costs.reserve(512);
     // The retained anchor is part of every completion. Both frontiers
     // must see it, independent of the current forward prefix.
     enum { Vacant, Current, Retained };
@@ -2085,7 +2239,22 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             if (anchor && displacement>CliffPortApproach) return reject("outside exchange window",p);
             value.distance+=displacement;
             value.room+=claims[i]+reserved;
-            if (!work.upcoming.empty() && work.upcoming[i] && !claims[i]) ++value.room;
+            // A sideways step up against the next guide consumes its
+            // turning room even if no subcell overlaps yet. Count this
+            // once, independently of pressure on the real socket.
+            if (tight && displacement>1) value.room+=displacement-1;
+            if (tight && displacement && !work.upcoming.empty()) {
+                for (auto d:Direction) if (ground.Contains(p+d) && work.upcoming[ground.Index(p+d)]) {
+                    ++value.room;
+                    break;
+                }
+            }
+            if (!work.upcoming.empty() && work.upcoming[i] && (!claims[i] || tight)) ++value.room;
+            if (tight && !work.apronCompetition.empty() && profile_ && profile_->NeedsFreeApron(shape,frame))
+                for (auto d:Direction) {
+                    const auto near=p+d;
+                    if (ground.Contains(near) && work.apronCompetition[ground.Index(near)]) ++value.room;
+                }
             // A flexible guide may yield once alternatives are exhausted.
             // First compare complete chains that keep it in place.
             if (claims[i]==2 || work.fixed.clearLandings[i])
@@ -2124,7 +2293,10 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         });
         if (throughTarget && !edit.enclosure->preference) return reject("trace crosses enclosed target",origin);
         value.fits=true;
-        if (!edit.commit) attach(value,shape,origin);
+        // When a neighbouring arm has taken a row, a footprint-only
+        // reverse path can repeatedly choose a missing dry contact.
+        // Use the same cached physical check in both directions here.
+        if (!edit.commit || tight) attach(value,shape,origin);
         return value;
     };
     // Only actual endpoint options and the advancing search can request
@@ -2186,7 +2358,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         const Placement* via=nullptr;
     };
     std::priority_queue<Item,std::vector<Item>,std::greater<>> queue;
-    std::unordered_map<Vertex,Return,decltype(vertexHash)> returns(0,vertexHash);
+    std::pmr::unordered_map<Vertex,Return,decltype(vertexHash)> returns(256,vertexHash,&memory);
     const auto offer=[&](Vertex port,Cost cost,const Placement* via=nullptr) {
         auto& state=returns[port];
         if (cost>=state.cost) return;
@@ -2197,7 +2369,12 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     const bool oddGoal=edit.enclosure && edit.enclosure->winding%2!=0;
     const bool preferWinding=edit.enclosure && edit.enclosure->preference;
     const auto terminalCost=[&](Vertex v) -> Cost {
-        return 12*distance(goal.cell,v.port.cell)+(v.odd==oddGoal ? 0 : 12*Cost(guide.size()));
+        // A station in a shared strip can pay for a frame and its
+        // four incident contacts. Use the same units for a face
+        // preference, or a trip through the wrong side of a fixture
+        // can become cheaper than preserving the original side.
+        const Cost width=tight ? 1+static_cast<Cost>(Direction.size()) : 1;
+        return 12*distance(goal.cell,v.port.cell)+(v.odd==oddGoal ? 0 : 12*width*Cost(guide.size()));
     };
     for (auto exit : exits) {
         offer({exit,oddGoal},terminalCost({exit,oddGoal}));
@@ -2382,8 +2559,8 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         }
         return false;
     };
-    // Attachment costs are learned only after the native frame is on
-    // the active prefix. Distances grow monotonically. Invalidate just
+    // Remaining lazy attachments are learned on the active prefix.
+    // Distances grow monotonically. Invalidate just
     // the labels whose shortest suffix depended on that placement, then
     // continue the same search from the unchanged fringe.
     const auto changed=[&](const Step& step,const Placement& placement) {
@@ -2406,7 +2583,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 invalidate(previous,edge);
             });
         for (auto port : stale) {
-            if ((port.odd==oddGoal || preferWinding) && targets.contains(port.port)) offer(port,terminalCost(port));
+            if ((port.odd==oddGoal || preferWinding) && endOf(port.port)) offer(port,terminalCost(port));
             adjacent(port,false,nullptr,[&](const Placement& edge,Vertex next) {
                 const auto it=returns.find(next);
                 if (it!=returns.end() && it->second.settled) offer(port,it->second.cost+rank(edge),&edge);
@@ -2430,7 +2607,6 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         });
         return it->second;
     };
-    const auto endOf=[&](CliffPort p) { return targets.contains(p); };
     const auto hasNext=[&](CliffPort p) {
         return endOf(p) || std::ranges::any_of(stepsAt(p),[&](const auto& part) {
             return part.placement->fits && !overlaps(catalog.Shape(part.shape),part.origin);
@@ -2473,6 +2649,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         int contacts=0;
         bool terminal=false;
         int cells=0,bends=0;
+        bool fromEntry=true;
         std::pair<int,int> bendDemand{};
         std::vector<int> match;
         int drift=0;
@@ -2593,7 +2770,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     // Different occupied prefixes can reach the same socket. Keep them
     // all, but let a fresh contact compete with repeated approaches to
     // the same dead end. This ordering term never enters path length.
-    std::unordered_map<Vertex,int,decltype(vertexHash)> expanded(0,vertexHash);
+    std::pmr::unordered_map<Vertex,int,decltype(vertexHash)> expanded(0,vertexHash,&memory);
     // Get a connected fallback before promoting style. Once a complete
     // chain is in the frontier, compare the number of avoidable breaks
     // on the entire prefix, including the closing seam. All branches
@@ -2626,6 +2803,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     const double bendWeight=profile_ && wave.strength && span && !edit.open.entry && !edit.open.exit
         ? wave.At(guide[span/2].at)/100. : 0.;
     bool preferStyle=false,enforceRate=false,preferRemaining=false;
+    bool favorExit=false;
     // The connector travels in half-cell units. Only price its present
     // offset: a detour that returns to the guide has paid for its length.
     // These distances affect only passage recovery. A free rim can have
@@ -2686,7 +2864,10 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     const auto worse=[&](const Priority& a,const Priority& b) {
         if (edit.finalOpening && a.total/unit!=b.total/unit)
             return a.total/unit>b.total/unit;
-        if (!passageCuts.empty()) {
+        // An outline mismatch at a protected turn says nothing about
+        // walkability. A chord-based passage key can otherwise rank all
+        // shortcuts ahead of the very first route around the witness.
+        if (!passageCuts.empty() && (!track || !preferWinding || !walkCuts.empty())) {
             // Once passage cuts are known, follow the guide except where it
             // forces a crossing. Price physical detour travel, diminishing contact
             // pressure and current (not historical) guide deviation so a bypass
@@ -2698,7 +2879,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             };
             if (cost(a)!=cost(b)) return cost(a)>cost(b);
         }
-        if (!openArcs.empty() && edit.enclosure && passageCuts.empty()) {
+        if (passageCuts.empty() && (favorExit || (!openArcs.empty() && edit.enclosure))) {
             const auto cost=[](const Priority& key) { return key.total+key.suffix; };
             if (cost(a)!=cost(b)) return cost(a)>cost(b);
         }
@@ -2714,7 +2895,10 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         } else if (preferStyle) {
             const auto quality=[&](const Priority& key) {
                 const auto& p=labels[key.index];
-                return std::tuple{p.contacts,p.faults,preferRemaining ? key.suffix : Cost{}};
+                // In a shared strip a soft style fault must not push a
+                // whole course through the next arm's approach.
+                const Cost style=tight ? key.total+p.faults : p.faults;
+                return std::tuple{p.contacts,style,preferRemaining ? key.suffix : Cost{}};
             };
             if (quality(a)!=quality(b)) return quality(a)>quality(b);
         }
@@ -2779,35 +2963,59 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
         }
         return h;
     };
+    // Only an actual failed chain can open this check. Keep its owner
+    // and passage evidence for local withdrawal. A port barrier must
+    // still separate the banks with every mutable site and every ramp
+    // available, for *all* mates at the fixed sockets.
+    enum class Barrier { None, Entry, Pair, Retained };
+    Barrier barrier=Barrier::None;
+    bool testedBarrier=false;
+    const auto* uncheckedRim=edit.retained;
+    const bool fixedPair=work.walking && !anchor && !wholeRing && !edit.open.entry && !edit.open.exit &&
+        entries.size()==1 && exits.size()==1 && start!=goal && !departures.empty() && !arrivals.empty();
+    struct PortBlocks {
+        std::vector<Point> first,last,retained;
+        std::array<std::optional<std::size_t>,4> failures;
+    };
+    std::optional<PortBlocks> portBlocks;
+    const auto barriers=[&]() -> PortBlocks& {
+        if (portBlocks) return *portBlocks;
+        auto& b=portBlocks.emplace();
+        b.first=mandatoryBlocks(departures,firstCells);
+        b.last=mandatoryBlocks(arrivals,lastCells);
+        for (const auto& piece:work.pieces)
+            for (const auto& f:catalog.Shape(piece.shape).frames) {
+                const auto p=piece.origin+f.offset;
+                if (ground.Contains(p) && !owners.empty() && owners[ground.Index(p)]==std::size_t(&piece-work.pieces.data())
+                    && LocalWalkGraph::FrameLevel(f,piece.datum)==MapDomain::Outside) b.retained.push_back(p);
+            }
+        return b;
+    };
+    const auto failures=[&](int mode) {
+        auto& b=barriers();
+        if (!b.failures[mode]) {
+            std::vector<Point> blocked;
+            if (mode&1) blocked.insert(blocked.end(),b.first.begin(),b.first.end());
+            if (mode&2) blocked.insert(blocked.end(),b.last.begin(),b.last.end());
+            b.failures[mode]=work.walking->OptimisticFailures(blocked,b.retained);
+        }
+        return *b.failures[mode];
+    };
     int budget=allowance;
     const auto flushDiag=[&](std::string_view outcome) {
         if (!selectDiag || work.stagesDir.empty()) return;
-        if (diag.budgetExhausted && work.walking && !edit.open.entry && !edit.open.exit &&
-            entries.size()==1 && exits.size()==1 && start!=goal && !departures.empty() && !arrivals.empty()) {
-            const auto first=mandatoryBlocks(departures,firstCells),last=mandatoryBlocks(arrivals,lastCells);
-            std::vector<Point> blocked;
-            for (const auto& piece:work.pieces)
-                for (const auto& f:catalog.Shape(piece.shape).frames) {
-                    const auto p=piece.origin+f.offset;
-                    if (ground.Contains(p) && !owners.empty() && owners[ground.Index(p)]==std::size_t(&piece-work.pieces.data())
-                        && LocalWalkGraph::FrameLevel(f,piece.datum)==MapDomain::Outside) blocked.push_back(p);
-                }
+        if (fixedPair && (diag.budgetExhausted || barrier==Barrier::Entry || barrier==Barrier::Pair)) {
+            const auto& b=barriers();
             const auto file=work.stagesDir/"optimistic-passages.tsv";
             const bool header=!std::filesystem::exists(file);
             std::ofstream log(file,std::ios::app);
             if (header) log<<"window\tcontour\tentry\texit\tentry_blocks\texit_blocks\tO0\tO1\tO2\tO3\n";
             log<<work.windowSerial<<'\t'<<id_<<'\t'<<Coordinate(start.cell)<<'\t'<<Coordinate(goal.cell);
-            for (const auto* cells:{&first,&last}) {
+            for (const auto* cells:{&b.first,&b.last}) {
                 log<<'\t';
                 for (auto p:*cells) log<<Coordinate(p);
             }
-            const auto base=blocked.size();
-            for (int mode=0;mode<4;++mode) {
-                blocked.resize(base);
-                if (mode&1) blocked.insert(blocked.end(),first.begin(),first.end());
-                if (mode&2) blocked.insert(blocked.end(),last.begin(),last.end());
-                log<<'\t'<<work.walking->OptimisticFailures(blocked);
-            }
+            for (int mode=0;mode<4;++mode) log<<'\t'<<failures(mode);
             log<<'\n';
         }
         const auto path=work.stagesDir/"native-selection-diagnostics.tsv";
@@ -2822,7 +3030,8 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                  "\tskipped_complete_budget\tbest_remaining_cost\tremaining_near_goal\tremaining_without_known_cut"
                  "\tpops_after_learn\tlearn_events\tcomplete_after_learn\tcomplete_hit_known_cut"
                  "\tpassage_effect_chains\twindow_serial\tplacements\treturn_labels\treverse_settled"
-                 "\tinvalidated_returns\tattachment_changes\tstale_estimates\tdeferred_estimates\testimates_frozen\n";
+                 "\tinvalidated_returns\tattachment_changes\tstale_estimates\tdeferred_estimates\testimates_frozen"
+                 "\tjoint_mate_checks\tjoint_mate_rejections\tport_barrier\n";
         out<<id_<<'\t'<<start.cell.x<<'\t'<<start.cell.y<<'\t'<<goal.cell.x<<'\t'<<goal.cell.y<<'\t'<<outcome<<'\t'
             <<diag.generated<<'\t'<<diag.footprint<<'\t'<<diag.port<<'\t'<<diag.estimate<<'\t'<<diag.winding<<'\t'
             <<diag.run<<'\t'<<diag.runSeam<<'\t'<<diag.bend<<'\t'<<diag.bendPlanned<<'\t'<<diag.lastMate<<'\t'
@@ -2834,7 +3043,10 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             <<diag.popsAfterLearn<<'\t'<<diag.learnEvents<<'\t'<<diag.completeAfterLearn<<'\t'
             <<diag.completeHitKnownCut<<'\t'<<diag.passageEffects<<'\t'<<work.windowSerial<<'\t'<<costs.size()<<'\t'
             <<returns.size()<<'\t'<<settledReturns<<'\t'<<invalidatedReturns<<'\t'<<pricing.adjustments<<'\t'
-            <<pricing.stalePops<<'\t'<<pricing.pendingPops<<'\t'<<int(estimatesFrozen)<<'\n';
+            <<pricing.stalePops<<'\t'<<pricing.pendingPops<<'\t'<<int(estimatesFrozen)<<'\t'
+            <<guards.front().JointChecks()<<'\t'<<guards.front().JointBlocks()<<'\t'
+            <<(barrier==Barrier::Entry ? "entry" : barrier==Barrier::Pair ? "pair" :
+                barrier==Barrier::Retained ? "retained" : "-")<<'\n';
     };
     const auto extend=[&](const Prefix* prefix,CliffPort entry,RunState run,const ContourHistory& prior) {
         const auto previous=std::ranges::find_if(path | std::views::reverse,[&](const Step& step) {
@@ -2892,7 +3104,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             // reciprocal centre ports join the same measured run.
             const bool split=edit.rate.minimum && prefix->parent &&
                 (!ground.Contains(entry.cell) || !ground.Contains(Across(entry).cell));
-            if (split && !edit.rate.Fits(prefix->cells,prefix->bends)) {
+            if (split && !edit.rate.FitsVisible(prefix->cells,prefix->bends,prefix->fromEntry,false)) {
                 if (selectDiag) ++diag.bend;
                 trace("reject",entry,step.origin,step.shape,"bend rate");
                 preferFeasibleBends();
@@ -2931,6 +3143,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 if (edit.rate.minimum) {
                     auto& child=labels.back();
                     const auto& [a,b]=shape.ports;
+                    child.fromEntry=prefix->fromEntry && !split;
                     child.cells=(split ? 0 : prefix->cells)+1+distance(a.cell,b.cell);
                     child.bends=(split ? 0 : prefix->bends)+(a.facing!=(b.facing^2));
                     if (!prefix->parent) child.cells+=edit.rate.ends[0];
@@ -3126,7 +3339,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             continue;
         }
         if (done) {
-            if (edit.rate.minimum && !edit.rate.Fits(prefix.cells,prefix.bends)) {
+            if (edit.rate.minimum && !edit.rate.FitsVisible(prefix.cells,prefix.bends,prefix.fromEntry,true)) {
                 trace("reject",next,prefix.step.origin,prefix.step.shape,"bend rate");
                 preferFeasibleBends();
                 continue;
@@ -3146,6 +3359,16 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 if (edit.passageCut && !edit.passageCut->empty()) ++diag.passage;
                 else if (edit.outlineCut && !edit.outlineCut->empty()) ++diag.outline;
                 else ++diag.commitOther;
+            }
+            // Preserve a complete chain and its actual rejection for
+            // withdrawal. A proof about the fixed joints applies to
+            // every other chain in this window, never to its successor.
+            if (uncheckedRim) {
+                if (uncheckedRim->Separates(ground,edit.projectionGuide)) {
+                    barrier=Barrier::Retained;
+                    break;
+                }
+                uncheckedRim=nullptr;
             }
             const auto cleanCut=[](std::vector<Point>& cut) {
                 std::ranges::sort(cut);
@@ -3274,6 +3497,13 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 if (afterLearn) ++diag.completeAfterLearn;
                 if (afterLearn && diagMatchedPrior) ++diag.completeHitKnownCut;
             }
+            if (fixedPair && !testedBarrier && edit.passageCut && !edit.passageCut->empty()) {
+                testedBarrier=true;
+                if (failures(3) && !failures(0)) {
+                    barrier=failures(1) ? Barrier::Entry : Barrier::Pair;
+                    break;
+                }
+            }
             if (learned && !passageCuts.empty()) {
                 demand.clear();
                 for (const auto& cut:passageCuts) for (auto at:cut) ++demand[at];
@@ -3321,7 +3551,17 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             preferRemaining=true;
             std::make_heap(choices.begin(),choices.end(),worse);
         }
-        ++expanded[vertex];
+        // On a return, several different histories can all follow the
+        // nearby arm perfectly and postpone the same necessary detour.
+        // Once more histories have reached a socket than it has exits,
+        // use the reverse graph to lead toward the exit. Keep the guide
+        // penalty to break ties and keep all competing footprints.
+        const int visits=++expanded[vertex];
+        if (track && !favorExit && !preferStyle && passageCuts.empty() && !wholeRing &&
+            exits.size()==1 && visits>int(stepsAt(next).size())) {
+            favorExit=true;
+            std::make_heap(choices.begin(),choices.end(),worse);
+        }
         // Only an expansion needs motif state. A re-queue, completed
         // chain or rejected prefix still checks its full footprint.
         while (histories.size()<=current.size()) {
@@ -3334,10 +3574,13 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     }
     // The last inspected chain is part of the frozen failure record.
     if (deferredVisit) visit(deferredVisit);
-    selection.cutAtEntry=entryCutsOnly && !walkCuts.empty();
+    selection.cutAtEntry=barrier==Barrier::Entry ||
+        (barrier==Barrier::None && entryCutsOnly && !walkCuts.empty());
     if (selectDiag && budget<0) ++diag.budgetExhausted;
     reportCuts(selection.cutAtEntry ? "entry-cut" : "unresolved");
-    selection.failure=budget<0 ? "native search budget exhausted" : "no non-overlapping native connection";
+    selection.failure=barrier==Barrier::Retained ? "retained vertices separate the fixed joints" :
+        barrier!=Barrier::None ? "mandatory socket frames separate playable banks" :
+        budget<0 ? "native search budget exhausted" : "no non-overlapping native connection";
     flushDiag(selection.cutAtEntry ? "entry-cut" : "unresolved");
     if (firstExclusion) selection.failure+=", excluded cell at "+Coordinate(*firstExclusion);
     if (firstFixed) selection.failure+=", encountered fixed terrain footprint or clearance at "+Coordinate(*firstFixed);
@@ -4394,6 +4637,15 @@ std::string TerrainCurve::PavingStateDigest(const CurvePavingWork& work)
     }
     mix("upcoming"); number(static_cast<long long>(work.upcoming.size()));
     for (const auto value : work.upcoming) number(value);
+    if (work.constrainedArm) {
+        mix("flanked");
+        number(static_cast<long long>(*work.constrainedArm));
+    }
+    if (!work.apronCompetition.empty()) {
+        mix("apron competition");
+        number(static_cast<long long>(work.apronCompetition.size()));
+        for (const auto value : work.apronCompetition) number(value);
+    }
     mix("seats"); number(static_cast<long long>(work.fixedPortSeats.size()));
     for (const auto& seat : work.fixedPortSeats) {
         point(seat.port.cell); number(seat.port.facing); number(seat.port.side);
@@ -4867,6 +5119,7 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
         }
     }
     PavingWindowOutcome outcome;
+    PathCuts pathCuts;
     const auto& ground=work.domain;
     const auto& rules=work.catalog;
     auto& contour=*course_;
@@ -4882,8 +5135,10 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
     if (request.closureSeat) closure.emplace(ground,*request.closureSeat);
     const auto keepFixtureSide=[&](EditableArc& edit,std::span<const RimEdge> original) {
         if (original.empty() || edit.open.entry || edit.open.exit) return;
+        edit.retained=&request.retained;
+        edit.projectionGuide=guide;
         const auto& w=request.window;
-        const auto lift=[&](Point p,bool preference) {
+        const auto lift=[&](Point p,bool preference,bool contact=false) {
             const Point center=p+p;
             Point previous=InterfacePoint(w.entry);
             int winding=0;
@@ -4898,7 +5153,7 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
             append(end+end-Point{1,1});
             append(InterfacePoint(w.exit));
             if (through) return false;
-            if (preference && winding==WindingStep(InterfacePoint(w.entry),InterfacePoint(w.exit),center)) return false;
+            if (preference && !contact && winding==WindingStep(InterfacePoint(w.entry),InterfacePoint(w.exit),center)) return false;
             edit.enclosure=EditableArc::Enclosure{center,winding,preference};
             return true;
         };
@@ -4906,7 +5161,17 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
         // sheets of the socket graph. Only the actual seam can decide
         // face incidence. Keep the other sheet available in the same search.
         if (work.pending.empty()) {
-            for (auto p : work.fixed.faceWitnesses) if (lift(p,true)) break;
+            // Even a straight chord has two ways around an intervening
+            // body. The actual seam cannot sweep one of its fixed cells.
+            // Prefer its original side early, without forbidding either
+            // sheet on the approximate centreline of a native piece.
+            for (auto p : work.fixed.faceWitnesses) if (lift(p,true)) return;
+            if (work.constrainedArm==id_) for (auto e : original) for (auto p : {e.high,e.Low()}) {
+                if (!ground.Contains(p)) continue;
+                const auto i=ground.Index(p);
+                if (((work.fixed.keyFrames[i] && !work.fixed.boundaryFrames[i])
+                    || work.fixed.OpenGround(i)) && lift(p,true,true)) return;
+            }
             return;
         }
         // The other ports of a fixed junction must stay on the same side
@@ -4972,7 +5237,7 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
             }
             return false;
         }
-        if (!PreservesPaths(work,chain.Pieces())) {
+        if (!PreservesPaths(work,chain.Pieces(),pathCuts)) {
             attachment="separated pending path ports";
             return false;
         }
@@ -5015,7 +5280,7 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
             if (!projection) return reject("no continuous projected arc");
             std::vector<BoundaryPlacement> pieces(chain.Pieces().begin(),chain.Pieces().end());
             SelectBoundaryArt(work.catalog,pieces,0,solveSeed);
-            if (!PreservesPaths(work,pieces)) return reject("separated pending path ports");
+            if (!PreservesPaths(work,pieces,pathCuts)) return reject("separated pending path ports");
             WalkConnectivity::Changes previous;
             WalkPassageEvidence evidence;
             if (const auto blocked=CheckPassages(work,*projection,pieces,previous,cut,&evidence)) {
@@ -5131,9 +5396,13 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
     const auto seatsMeet=[&](CliffPort port) {
         // A provisional split must not freeze one of the two sides
         // against an occupied frame. Leave that bend to the whole arc.
+        // A temporary joint binds both native lips. If either one
+        // faces the outside of the diamond, a compulsory straight
+        // step can create another boundary contact on the next arm.
+        // Leave this bend in the same window as its real neighbours.
         for (const auto p : {port.cell,Across(port).cell}) for (auto d : Direction) {
             const auto near=p+d;
-            if (!ground.Contains(near)) continue;
+            if (!ground.Contains(near)) return false;
             const auto i=ground.Index(near);
             // Do not pin a provisional seam beside an occupied plane.
             // It remains available to a real chain with a lower profile.
@@ -5147,7 +5416,32 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
             // turn before a neighboring contour clears its native seat.
             return std::abs(delta.x)+std::abs(delta.y)<=seat.sharedReach+2;
         })) return false;
+        // A provisional joint must not settle the side of a squeeze
+        // on behalf of the other arm. Keep both flanks mobile when
+        // the guide already shares this station with an unlaid curve.
+        if (work.constrainedArm==id_ && !work.upcoming.empty()) {
+            const auto n=Direction[CliffOutward(port)];
+            for (auto p:{port.cell,Across(port).cell})
+                for (auto q:{p,p+n}) if (ground.Contains(q) && work.upcoming[ground.Index(q)]) return false;
+        }
         const auto leaving=NativeSeatFootprints(work,port,false),entering=NativeSeatFootprints(work,Across(port),true);
+        // A provisional socket is on the high row, but a real mate
+        // can occupy the other lip as well. Avoid pinning the seam in
+        // the last row before a fixed body. Both turns remain available
+        // when the ordinary arc is solved without this provisional split.
+        if (work.walking) {
+            const auto atWall=[&](Point high,const std::vector<NativeSeat>& mates) {
+                const auto normal=Direction[CliffOutward(port)];
+                const auto foot=high+normal,wall=foot+normal;
+                if (!ground.Contains(wall) || !work.fixed.keyFrames[ground.Index(wall)]) return false;
+                return std::ranges::any_of(mates,[&](const NativeSeat& mate) {
+                    const auto& frames=rules.Shape(mate.shape).frames;
+                    const auto f=std::ranges::find(frames,foot-mate.origin,&CliffFrame::offset);
+                    return f!=frames.end() && LocalWalkGraph::FrameLevel(*f,datum_)==MapDomain::Outside;
+                });
+            };
+            if (atWall(port.cell,leaving) || atWall(Across(port).cell,entering)) return false;
+        }
         // A provisional seam must not dictate which side of an empty
         // landing its two adjoining pieces take. Let the full arc decide.
         // A mate can occupy an adjoining passage through its clearance
@@ -5176,7 +5470,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
             });
         });
     };
-    auto gates=FindGates(ground,contour,ports_,seatsMeet,work.fixed.crossings);
+    auto gates=FindGates(ground,contour,ports_,seatsMeet,work.fixed);
     if (gates.empty()) {
         // A free ring has no prescribed start. A tight curve can have
         // no straight at all; use a real two-sided contact on any bend.
@@ -5807,7 +6101,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
             return true;
         };
         const auto open=[&](PendingWithdrawal& part,const TerrainCurve& requester,const PavedArcWindow& desired,
-            NativeCollisions& frontier) {
+            const WithdrawalCorridor& area,NativeCollisions& frontier) {
             const auto owner=part.hit.run->contour;
             auto& other=work.contours[owner];
             if (!part.hit.Active()) chain.previous.try_emplace(owner,other.Edges());
@@ -5825,6 +6119,13 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
                     {},desired.open};
                 auto access=requester.SelectTiles(work,desired.entry,desired.exit,BoundaryStations(desired.guide),
                     desired.incoming,desired.closing,desired.history,{},desired.wholeRing,openArc,requester.wave_,seed);
+                // Flooding a sealed component can find the entire rim of
+                // a distant island. Only a collision inside this arc's
+                // edit corridor can widen the current withdrawal. Actual
+                // hits on the selected chain remain separate evidence.
+                std::erase_if(access.blockers,[&](const auto& contact) {
+                    return !area.editable.contains(contact.cell);
+                });
                 auto next=part.hit;
                 const bool left=chain.Reaches(part,true,access.blockers);
                 const bool right=chain.Reaches(part,false,access.blockers);
@@ -5855,7 +6156,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
                     return false;
                 }
                 NativeCollisions frontier;
-                if (!open(*part,requester,desired,frontier)) {
+                if (!open(*part,requester,desired,area,frontier)) {
                     cancel(*part,"no usable ports on withdrawn run");
                     return false;
                 }
@@ -6277,6 +6578,34 @@ static void OrderNarrowApproaches(std::span<const Contour> lines,std::span<const
     std::span<const std::size_t> order,ApproachOrder& priority)
 {
     if (seats.empty()) return;
+    // Staggered ports can have disjoint mates while their spans
+    // compete. Index the two incident rows of facing arms. Where
+    // one high lip needs a dry shoulder, include that row as well.
+    std::vector<bool> bound(lines.size());
+    for (const auto& seat:seats) bound[seat.contour]=true;
+    const auto hash=[](RimEdge e) { return CoordinateHash(e.high.x,e.high.y,e.outward); };
+    std::unordered_multimap<RimEdge,std::size_t,decltype(hash)> strips(0,hash);
+    for (auto id:order) if (bound[id]) {
+        const auto& line=lines[id];
+        for (const auto e:line.Edges()) {
+            const auto n=Direction[e.outward];
+            for (int side:{-1,1}) {
+                const int reach=2+(side<0 ? FlatApronReach : 0);
+                for (int step=1;step<=reach;++step) {
+                    const int gap=side*step;
+                    const RimEdge opposite{e.Low()+Point{gap*n.x,gap*n.y},e.outward^2};
+                    auto [it,end]=strips.equal_range(opposite);
+                    for (;it!=end;++it) {
+                        const auto peer=it->second;
+                        if (peer==id) continue;
+                        if (step>2 && !ProfileFor(line).CheckDryGapWith(ProfileFor(lines[peer]))) continue;
+                        priority.Compete(id,peer);
+                    }
+                }
+            }
+            strips.emplace(e,id);
+        }
+    }
     // Index the support of actual mates, not an arbitrary radius.
     // A transverse station is boxed in if alternatives on opposite
     // sides of its seam reach two distinct neighbouring curves.
@@ -6295,8 +6624,9 @@ static void OrderNarrowApproaches(std::span<const Contour> lines,std::span<const
             const auto delta=p-seat.port.cell;
             const auto station=delta.x*n.y-delta.y*n.x;
             const auto side=delta.x*n.x+delta.y*n.y>0;
-            for (auto other : walls.at(p)) if (other!=id && lines[other].low==lines[id].low)
-                across[station][side].insert(other);
+            for (auto other : walls.at(p)) if (other!=id && lines[other].low==lines[id].low) {
+                if (across[station][side].insert(other).second) priority.Compete(id,other);
+            }
         }
         for (const auto& [station,sides] : across)
             for (auto a : sides[0]) for (auto b : sides[1]) priority.Between(id,a,b);
@@ -6369,9 +6699,15 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
         const TerrainCurve curve(id,contours[id],ProfileFor(contours[id]),styles[id],rules.WaterTile(),keys[id]);
         curve.CollectFixedPortSeats(work,connections,fixedPortSeats);
     }
+    work.SetApproaches(fixedPortSeats);
+    work.approaches.VisitCompetitors([&](std::size_t i,std::size_t j) {
+        const auto a=fixedPortSeats[i].contour,b=fixedPortSeats[j].contour;
+        // Native subcells are exclusive even when two differently
+        // elevated arms meet the same terrace from opposite sides.
+        approaches.Compete(a,b);
+    });
     OrderNarrowApproaches(contours,fixedPortSeats,order,approaches);
     approaches.Apply(order);
-    work.SetApproaches(fixedPortSeats);
     work.pathSupport.paths=paths;
     work.contours=contours;
     work.styles=styles;
@@ -6383,11 +6719,75 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
     if (walking.Active()) work.walking=&walking;
     const auto announce=[&](std::size_t id,bool add) {
         const auto& curve=contours[id];
-        work.Announce(BoundaryStations(curve.Edges()),curve.closed,add);
+        work.Announce(BoundaryStations(curve.Edges()),curve.closed,add,!ProfileFor(curve).needsFlatApron);
+    };
+    // A skin or a different order of visiting the same cells does not
+    // provide another way out. Count distinct two-piece footprints at
+    // the tightest port, against the live owners after each exchange.
+    using PortOptions=std::vector<FixedPortSeats::Footprints>;
+    std::vector<PortOptions> supports(contours.size());
+    for (const auto& seat : fixedPortSeats) {
+        auto& choices=supports[seat.contour].emplace_back(seat.footprints);
+        for (auto& cells : choices) std::ranges::sort(cells);
+        std::ranges::sort(choices);
+        choices.erase(std::unique(choices.begin(),choices.end()),choices.end());
+    }
+    const auto freedom=[&](std::size_t id) {
+        std::size_t bound=std::numeric_limits<std::size_t>::max();
+        for (const auto& choices : supports[id]) {
+            std::size_t count=0;
+            for (const auto& cells : choices) {
+                if (std::ranges::none_of(cells,[&](Point p){return owners[ground.Index(p)]!=NoBoundaryPiece;})) ++count;
+                if (count>=bound) break;
+            }
+            bound=std::min(bound,count);
+        }
+        return bound;
+    };
+    // A direct obstruction moves an arm ahead of one with room to
+    // slide. A fixture or an already settled wall removes one degree of
+    // freedom even when the incident rows still fit side by side.
+    using Pressure=ApproachOrder::Pressure;
+    const auto pressure=[&](std::size_t id) {
+        const auto& curve=contours[id];
+        const auto free=[&](Point p) {
+            if (!ground.Contains(p)) return true;
+            const auto i=ground.Index(p);
+            return owners[i]==NoBoundaryPiece && !draft.clearLandings[i] && !draft.OpenGround(i)
+                && (!draft.keyFrames[i] || draft.boundaryFrames[i]);
+        };
+        auto urgency=Pressure::Free;
+        for (auto e:curve.Edges()) {
+            if (!free(e.high) || !free(e.Low())) return Pressure::Displaced;
+            const auto n=Direction[e.outward];
+            // A one-row side step needs both space to turn and the
+            // neighbouring contact. One empty row between the current
+            // guide and a settled wall can already be fully committed.
+            if (!free(e.high-n) || !free(e.Low()+n)) urgency=Pressure::Flanked;
+            if (urgency==Pressure::Free) {
+                const auto settled=[&](Point p) {
+                    return ground.Contains(p) && owners[ground.Index(p)]!=NoBoundaryPiece;
+                };
+                if (settled(e.high-n-n) || settled(e.Low()+n+n)) urgency=Pressure::Nearby;
+            }
+        }
+        return urgency;
     };
     for (const auto id : order) announce(id,true);
-    for (const auto id : order) {
+    std::ofstream scheduling;
+    if (timings && !stages.empty()) {
+        scheduling.open(stages/"approach-order.tsv");
+        scheduling<<"rank\tprevious\tselected\tprevious_options\tselected_options\tprevious_pressure\tselected_pressure\n";
+    }
+    for (std::size_t next=0; next<order.size(); ++next) {
+        const auto previous=order[next];
+        const auto urgency=approaches.Advance(std::span(order).subspan(next),freedom,pressure);
+        const auto id=order[next];
+        if (id!=previous && scheduling.is_open())
+            scheduling<<next<<'\t'<<previous<<'\t'<<id<<'\t'<<freedom(previous)<<'\t'<<freedom(id)
+                <<'\t'<<int(pressure(previous))<<'\t'<<int(urgency)<<'\n';
         announce(id,false);
+        work.constrainedArm=urgency==Pressure::Free ? std::nullopt : std::optional{id};
         const auto started=std::chrono::steady_clock::now();
         const auto record=[&](std::string_view status) {
             if (timings) *timings << attempt << '\t' << id << '\t' << status << '\t'
@@ -6665,6 +7065,12 @@ std::vector<PathSection> TerrainGeneration::PavePaths(MapDomain& domain,const Cl
         }
         edit.open={path.Movable(0),path.Movable(1),path.Profile().lanes,path.Profile().directions};
         edit.rate=ThroughRate(path,incidence,balances,domain);
+        if (!edit.rate.minimum && (edit.open.entry || edit.open.exit)) {
+            // An unpriced continuation through a fixture does not
+            // contribute any cells beyond a clipped centre seam.
+            edit.rate.minimum=path.Profile().cellsPerBend;
+            edit.rate.deferred={!edit.open.entry,!edit.open.exit};
+        }
         // Continue the measured line through a fixed mouth, including the
         // half-cell between the terminal image and the ordinary section.
         // A long deck or a grade has its own prescribed axis.
@@ -6993,7 +7399,16 @@ BoundaryPavingDraft DraftPavingBoundaries(const HeightField& ground,const std::v
     const auto keepTerminals=[&](std::vector<bool>& mask) {
         for (auto p : terminalFaces) mask[ground.Index(p)]=true;
     };
+    // A free return can approach the far side of the very same
+    // socket. Keep the part of its upper shoulder already present
+    // during discretionary shaping. A lower shoulder can still grow.
+    // These masks are released before native selection.
+    const auto keepLips=[&](std::vector<bool>& mask) {
+        for (const auto& [p,z] : ground.fixtures.All().room.upper.Cells())
+            if (ground.Contains(p) && ground.Level(p)==z) mask[ground.Index(p)]=true;
+    };
     keepTerminals(locked);
+    keepLips(locked);
     std::vector<CurveWaveReport> appliedWave;
     // Keep neighboring native approaches available while proposing wave
     // geometry. The reservation follows every adopted working curve.
@@ -7098,6 +7513,7 @@ BoundaryPavingDraft DraftPavingBoundaries(const HeightField& ground,const std::v
     std::vector<FixedBoundaryPiece> through(fixed.through.begin(),fixed.through.end());
     auto shoreStyleLocks=shoreLocks;
     keepTerminals(shoreStyleLocks);
+    keepLips(shoreStyleLocks);
     for (const auto& piece : through) {
         const auto& c=piece.arc.connection;
         if (c.contour>=guides.size()) ProtectCurveCut(ground,water.shores[c.contour-guides.size()],c.cut,shoreStyleLocks);
@@ -7132,6 +7548,7 @@ BoundaryPavingDraft DraftPavingBoundaries(const HeightField& ground,const std::v
     }
     auto clearanceLocks=shoreLocks;
     keepTerminals(clearanceLocks);
+    keepLips(clearanceLocks);
     limitShoulders(clearanceLocks);
     const auto protectCut=[&](const CurveConnection& connection) {
         ProtectCurveCut(surface,actual[connection.contour],connection.cut,clearanceLocks);
@@ -7367,7 +7784,7 @@ TerrainGeneration::NativePaving TerrainGeneration::SolveContours(HeightField& in
         nextPhase("done");
         if (!stages.empty() && (!bridges.empty() || walking.Active())) {
             std::ofstream evidence(stages/"bridge-walk-checks.tsv");
-            walking.Report(evidence);
+            walking.Report(evidence,true);
         }
         return {std::move(actual),std::move(placements),std::move(fills),std::move(ramps),std::move(workingBridges),
             std::move(appliedWave),walking.Transfers(),std::move(backAccess)};

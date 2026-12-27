@@ -1,10 +1,12 @@
 // Directed planning fixtures. Link against Release objects except the CLI entry.
 #include "JunctionPlan.h"
+#include "RiverCourse.h"
 #include "CurveArrangement.h"
 #include "FixedSpaceProjection.h"
 #include "TerrainRules/ShoreBeach.h"
 #include "TerrainRules/BoundaryWindows.h"
 #include "GroundBridge.h"
+#include "BankLinks.h"
 #include "ElevatedBridge.h"
 #include <algorithm>
 #include <cmath>
@@ -704,6 +706,43 @@ void CheckSocketPlanes(int side)
     verify(4,back+inward,4,false);
     verify(0,back,4,false);
 
+    // A later deck must not take the only exposed seam of a ramp.
+    // Include both orders, a merged claim and the exact height threshold.
+    {
+        FixedSpace seat,merged,view,visible;
+        seat.ReservePort(port,4,0);
+        merged.Add(seat);
+        const auto lip=Across(port).cell;
+        const auto contact=lip-Point{2,2};
+        view.exposed.push_back({0,{contact}});
+        visible.Add(view);
+        Require(!merged.AllowsApproaches(visible) && !visible.AllowsApproaches(merged) &&
+            merged.OccludedSocket(visible),"deck erased a compulsory receiving socket");
+        visible.exposed.front().datum=1;
+        Require(merged.AllowsApproaches(visible) && visible.AllowsApproaches(merged),
+            "deck rejected a lower receiving socket");
+        FixedSpace flexible;
+        flexible.room.upper.Add(4,{lip});
+        Require(flexible.AllowsApproaches(view) && view.AllowsApproaches(flexible),
+            "a possible turn was treated as a compulsory socket");
+        for (auto offset : BackProbes) {
+            FixedSpace ramp,locked;
+            ramp.treads.emplace_back(lip-offset,0);
+            locked.Add(ramp);
+            Require(!merged.AllowsApproaches(locked) && !locked.AllowsApproaches(merged)
+                && merged.OccludedSocket(locked),"mandatory lip shadows a lower tread");
+            Require(flexible.AllowsApproaches(locked) && locked.AllowsApproaches(flexible),
+                "optional turn suppressed an open tread");
+            locked.treads.front().second=1;
+            Require(merged.AllowsApproaches(locked) && locked.AllowsApproaches(merged),
+                "three levels of rise shadowed a tread");
+        }
+        FixedSpace outerLane;
+        outerLane.OccupyOverlay(arm.high);
+        Require(!outerLane.AllowsApproaches(merged) && !merged.AllowsApproaches(outerLane),
+            "an approach took the outer lane of a reserved crossing");
+    }
+
     // The floor under a high deck must remain flat. Cover both orderings
     // and the shifted offsets used for survey, including a level wing.
     for (int kind : {0,1,2}) {
@@ -734,6 +773,25 @@ void CheckSocketPlanes(int side)
     merged.Add(armSpace);
     const auto lip=ApproachEdge(port,CliffPortApproach+2+1);
     const auto corner=lip.high+inward;
+    // A two-wide native return turns beside the port. Its outside
+    // corner needs one more flat cell, even beside a solid road end
+    // with no landing. This is a seating preference in both directions.
+    for (int side : {-1,1}) {
+        const auto step=side>0 ? inward : Point{}-inward;
+        const auto near=(side>0 ? arm.high : arm.Low())+step+step+step;
+        FixedSpace stop,remote,elevated,ordinary;
+        stop.Occupy(near);
+        remote.Occupy(near+step);
+        elevated.OccupyOverlay(near);
+        ordinary.ReservePort(port,0,0,{},false,2);
+        const MapDomain domain(64,64);
+        const auto turns=[&](const FixedSpace& held,const FixedSpace& site) {
+            return Covers(FixedSpaceProjection(held).TurnOffsets(domain,site),{});
+        };
+        Require(stop.Fits(merged) && turns(stop,merged) && !stop.CrowdsApron(merged)
+            && !turns(remote,merged) && !turns(elevated,merged) && !turns(stop,ordinary),
+            "wrong outside turn clearance beside a road end");
+    }
     for (const Point shift : {Point{},Point{3,-7}}) {
         FixedSpace solid,overlay;
         solid.Occupy(corner+shift);
@@ -747,6 +805,79 @@ void CheckSocketPlanes(int side)
         FixedSpace ordinary;
         ordinary.ReservePort(port,0,0,{},false,2);
         Require(!Covers(frames.ClearOffsets(ordinary,false),shift),"flat room leaked into another socket profile");
+    }
+}
+
+void CheckMovableCoast()
+{
+    const MapDomain map(64,64);
+    Require(map.MainlandArea()==400,"unexpected mainland fixture size");
+    WaterPlan water;
+    water.settlement.connectivity=Connectivity::MainLand;
+    water.regions.emplace_back();
+    using Coast=BankNetwork::Coast;
+    const auto banks=[&](int side,Coast coast) {
+        return BankNetwork::Survey(map,water,[&](Point p) {
+            return BoundarySurfaceCell{0,54<=p.x && p.x<54+side && 54<=p.y && p.y<54+side ? 0 : 1};
+        },coast);
+    };
+    const auto candidate=banks(19,Coast::Movable);
+    Require(candidate.land.size()==1 && RegionArea(map,candidate.land.front())==361 &&
+        banks(19,Coast::Actual).land.empty() && banks(17,Coast::Movable).land.empty() &&
+        banks(20,Coast::Actual).land.size()==1,"coastal fringe confused with actual mainland");
+    water.settlement.connectivity=Connectivity::MainLand-1;
+    Require(banks(20,Coast::Movable).land.empty(),"fringe forced a disconnected coastline to join");
+}
+
+void CheckMainlandSpans()
+{
+    HeightField map(128,128);
+    BankNetwork banks;
+    Spans water;
+    for (int first:{53,98,165}) {
+        auto& dry=banks.land.emplace_back();
+        for (int y=111;y<145;++y) dry.push_back({y,first,first+34});
+        banks.group.push_back(1);
+    }
+    for (int y=111;y<145;++y) {
+        water.push_back({y,87,98});
+        water.push_back({y,132,165});
+    }
+    WaterPlan plan;
+    plan.regions.emplace_back().rims=OutlineRegionSpans(water,false);
+    banks.CombineShortCrossings(map,plan,DescribeWaterOwners(map,plan));
+    Require(banks.land.size()==2 && banks.group.size()==2 &&
+        std::ranges::any_of(banks.land,[](const auto& dry) {
+            return Covers(dry,{75,123}) && Covers(dry,{100,123}) &&
+                !Covers(dry,{150,123}) && !Covers(dry,{180,123});
+        }),"wood span omitted or assigned across an unbridgeable gap");
+}
+
+void CheckContactAtBoundary()
+{
+    const MapBounds bounds{60,44};
+    const std::vector<RegionSpan> empty;
+    for (auto step : Direction) {
+        // Put the end cell just beyond a side of the physical diamond.
+        // Compare the projected displacement to a direct visibility test.
+        const auto [lo,hi]=bounds.AxisRange(40);
+        const int edge=step.x+step.y>0 ? lo : hi;
+        const auto body=step.x ? Point{edge,40} : Point{40,edge};
+        FixedSpace site;
+        site.Occupy(body);
+        site.sockets.insert(body-step);
+        site.socketPeers.insert(body-step-step);
+        const auto visible=[&](Point d){return site.VisibleAt(bounds,d);};
+        Require(!visible({}) && !visible(step) && visible(step+step),"bad contact boundary fixture");
+        FixedOffsets free{empty,site};
+        Require(free.Project(step,1,false,visible,bounds)==step+step,
+            "contact projection discarded the first visible socket pair");
+        Require(!free.Project(step,-1,false,visible,bounds),"contact projected through the opposite side");
+        const auto q=step+step;
+        const std::vector<RegionSpan> occupied{{q.y,q.x,q.x+1}};
+        FixedOffsets busy{occupied,site};
+        Require(busy.Project(step,1,false,visible,bounds)==q+step,
+            "contact projection ignored the obstacle at the first visible station");
     }
 }
 
@@ -1307,6 +1438,40 @@ void CheckTerraceBank()
     Require(expected.empty(),"missing visible water cliff");
 }
 
+// The longest row in this face crosses a one-cell return. Its
+// midpoint is unsuitable as an interior witness for either arm.
+void CheckReturnWitness()
+{
+    const HeightField map(64,64);
+    Spans spans;
+    for (int y=55;y<74;++y) spans.push_back({y,y==64 ? 45 : 65,74});
+    const auto loop=OutlineRegionSpans(spans,true);
+    auto ring=loop.front().Edges();
+    const Point a{65,55},b{65,74};
+    std::rotate(ring.begin(),std::ranges::find(ring,a,&RimEdge::Start),ring.end());
+    const auto split=std::ranges::find(ring,b,&RimEdge::Start);
+    Require(ring.front().Start()==a && split!=ring.end(),"missing return terminals");
+    std::vector<Contour> arms;
+    arms.emplace_back(0,false,std::vector<RimEdge>(ring.begin(),split));
+    arms.emplace_back(0,false,std::vector<RimEdge>(split,ring.end()));
+    // The third arm establishes two real junctions.
+    Point p=a;
+    std::vector<RimEdge> outside;
+    for (auto q : {Point{65,52},Point{77,52},Point{77,77},Point{65,77},b}) {
+        const int d=q.y<p.y ? 3 : q.y>p.y ? 1 : q.x>p.x ? 0 : 2;
+        while (p!=q) {
+            outside.push_back({p-RimEdge{{},d}.Start(),d});
+            p=outside.back().End();
+        }
+    }
+    arms.emplace_back(0,false,std::move(outside));
+    const CurveArrangement graph(map,arms);
+    for (int id : {0,1})
+        Require(std::ranges::any_of(graph.Witnesses(id),[](Point q) {
+            return q.x==69 && q.y>=59 && q.y<70;
+        }),"a return had no witness in its nine-cell interior");
+}
+
 void CheckInteriorTouch(bool shore)
 {
     HeightField map(64,64);
@@ -1318,6 +1483,25 @@ void CheckInteriorTouch(bool shore)
     const std::array pair{box(54),box(64)};
     const CurveArrangement graph(map,pair);
     Require(graph.Ends({64,64}).empty(),"unexpected terminal at touching corners");
+    // A turn around a fixed support may change which face contains it
+    // without any new edge touching it. Keep the support away from
+    // the centroid, which can already serve as a hole witness.
+    const std::array mountFrames{RampFrame{{},1,0,0,0},RampFrame{{1,0},1,1,0,0}};
+    FixedSpace support;
+    const Point inside{56,58};
+    support.mounted.push_back({inside,mountFrames,0,shore});
+    for (const auto& frame:mountFrames) support.Occupy(inside+frame.offset);
+    map.fixtures.Set({FixtureId::Bridge,0},std::move(support));
+    const CurveArrangement held(map,pair);
+    for (const auto& frame:mountFrames) {
+        const auto at=inside+frame.offset;
+        const auto has=[&](int id) {
+            const auto marks=held.Witnesses(id);
+            return std::ranges::find(marks,at)!=marks.end();
+        };
+        Require(held.Landmarks().contains(at) && has(0) && !has(1),
+            "interior support lost its face or constrained an unrelated loop");
+    }
     const auto bends=graph.SeparateTouches([](const auto&){return true;});
     Require(bends.size()==1,"point contact between intact bends remained");
     const auto [a,b]=bends.front().before;
@@ -2524,6 +2708,25 @@ void CheckGuideSamples()
         }
         Require(moved>=12,"unbroken diagonal sampling staircase");
     }
+    // A parallel ribbon one cell inside or outside any diagonal must
+    // not acquire a mouth. A genuine opening must survive the styling.
+    const HeightField diamond(96,96);
+    for (int start : {24,112}) for (int inward : {-1,1}) for (int gap : {-6,-2,1}) {
+        std::vector<GuideSection> strip;
+        const auto edge=[&](int y) {
+            const auto [lo,hi]=diamond.AxisRange(y);
+            return inward>0 ? lo : hi;
+        };
+        for (int y=start;y<=start+48;++y) {
+            const double left=edge(y)+inward*gap-(inward<0 ? 5 : 0);
+            strip.push_back({{left,y+.5},{left+6,y+.5},6});
+        }
+        const auto rows=MapInterior(diamond,SectionRims(diamond,strip,3103,false));
+        for (int y=start;y<start+48;++y) {
+            Require(Covers(rows,{edge(y),y})==(gap==-2),"changed river mouth on a diagonal");
+            if (gap==1) Require(Covers(rows,{edge(y)+inward,y}),"lost interior bank");
+        }
+    }
     // Two individually long clipped arcs can still share a single
     // cell of perimeter. Keep the wide return and exclude the pinch.
     const MapDomain map(64,64);
@@ -3638,6 +3841,7 @@ try {
     const auto rules=CliffRules::Load(argv[1],argv[2],false,true);
     CheckRiverBasinDrop(rules);
     CheckTerraceBank();
+    CheckReturnWitness();
     for (bool shore : {false,true}) CheckInteriorTouch(shore);
     std::cout<<"PASS waterfall terrace shared bank and independent touching bends"<<std::endl;
     for (int i=0; i<4; ++i) {
@@ -3672,6 +3876,10 @@ try {
         for (bool locked : {false,true}) CheckContactRings(rules,turn,true,locked);
     }
     std::cout<<"PASS dry holes and shared cut tips, both axes, open and locked"<<std::endl;
+    CheckMainlandSpans();
+    CheckMovableCoast();
+    std::cout<<"PASS movable bank fringe, physical mainland and disconnected controls"<<std::endl;
+    CheckContactAtBoundary();
     for (int side=0; side<4; ++side) CheckStraightArm(side);
     std::cout<<"PASS declared straight joins and direct landings, three lengths in four directions"<<std::endl;
     for (int side=0; side<4; ++side) CheckSocketPlanes(side);
@@ -3815,7 +4023,7 @@ try {
 // The production planning operations, port confirmation and all later stages
 // run unchanged. No testing switch is compiled into the distributed CLI.
 namespace NewGenerator {
-WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t,StartPlan&,int,RegionalPlan&,int)
+WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t,std::span<const StartPlan::Slot>,int)
 {
 #if defined(FROZEN_UPPER_LAKE)
     return UpperLake(map);
@@ -3869,9 +4077,16 @@ WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t,StartPlan&,in
 #endif
 }
 
+// Both planning entry points must see the same frozen polygons.
+WaterPlan FrozenWater(const HeightField& map,int density,int cliffs,std::uint32_t seed,
+    StartPlan& settlement,int area,RegionalPlan&,int)
+{
+    return FrozenWater(map,density,cliffs,seed,settlement.slots,area);
+}
+
 #if defined(FROZEN_VALLEY) || defined(FROZEN_LAKE) || defined(FROZEN_UPPER_LAKE)
 std::vector<RegionGuide> FrozenRelief(HeightField&,int,std::uint32_t,int,
-    std::vector<RegionGuide> initial,const ContactPlanner& contacts)
+    std::vector<RegionGuide> initial,const ContactPlanner& contacts,FreeComposition*)
 {
 #if defined(FROZEN_UPPER_LAKE)
     std::vector<RegionGuide> fragments{UpperSupport()};
