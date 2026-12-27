@@ -1241,8 +1241,10 @@ struct Drawing {
         const auto profile=interleaved ? ValleyProfile::CentralPool :
             form==Course::Meander && action.Enabled() ? ValleyProfile::Reversible :
             plan.composition.estuary ? ValleyProfile::Estuary : ValleyProfile::Outlet;
+        RiverMargins margins;
         auto course=PlanRiverReach(map,width,salt,source,mouth,bends,streamBudget-share,profile,
-            form==Course::Fork ? RiverDestination::ThroughJunction : RiverDestination::Boundary);
+            form==Course::Fork ? RiverDestination::ThroughJunction : RiverDestination::Boundary,
+            form==Course::Fork ? &margins.trunk : nullptr);
         if (course.course.empty()) return Reject("empty river from perimeter",source);
         if (form==Course::Fork) {
             const auto point=join.Cell();
@@ -1264,11 +1266,12 @@ struct Drawing {
                 std::ranges::find(course.course,point)-course.course.begin())/2]);
             const std::array via{action.Enabled() ? opposite : (Position(opposite)+(inlet-across)*.5).Cell()};
             auto branch=PlanRiverReach(map,width,CoordinateHash(from.x,from.y,salt),from,point,
-                via,share,interleaved ? ValleyProfile::UpperPool : ValleyProfile::Headwater,RiverDestination::Basin);
+                via,share,interleaved ? ValleyProfile::UpperPool : ValleyProfile::Headwater,RiverDestination::Basin,
+                &margins.arm);
             if (branch.course.empty()) return Reject("empty tributary from perimeter",from);
             std::string issue;
             auto joined=JoinTributary(map,course,std::move(branch),width,
-                water.target+width*int(reach*.5),TributarySource::MapEdge,&issue);
+                water.target+width*int(reach*.5),TributarySource::MapEdge,&issue,&margins);
             if (!joined) return Reject("invalid tributary junction, "+issue,point);
             course=std::move(*joined);
             const int id=Place("tributary",All(),Position(from),Position(point),river);

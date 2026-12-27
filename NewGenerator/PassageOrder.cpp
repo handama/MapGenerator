@@ -2,6 +2,7 @@
 #include "GroundBridge.h"
 
 #include <algorithm>
+#include <map>
 #include <numeric>
 #include <stdexcept>
 
@@ -177,6 +178,45 @@ PassageOrder::PassageOrder(const MapSymmetry& action,std::span<const Contour> ri
         (domain==Domain::WithRelief && !AppendApproaches(action,rims,ports_)) ||
         !Ordered(action,rims,ports_))
         throw std::logic_error("unbound approach order before bridge planning");
+}
+
+// A ground deck and a shallow passage split the same directed bank.
+// At different planning stages the shore list can be standalone or
+// appended to the relief contours. Recover each actual dry-to-wet edge
+// after any edits, independently of the old contour and station numbers.
+void PassageOrder::BindGroundCrossings(const PathBridges& prior)
+{
+    if (!action_.Enabled()) return;
+    std::map<std::size_t,std::vector<Deck>> groups;
+    for (const auto& bridge:prior.spans) {
+        if (!bridge.symmetryGroup || bridge.span.exitSide>=0 || bridge.span.elevated || bridge.banks.size()<2) continue;
+        const auto& a=bridge.banks.front();
+        const auto& b=bridge.banks.back();
+        if (a.fromOwner || !a.toOwner || !b.fromOwner || b.toOwner) continue;
+        Deck mouths{};
+        for (int side:{0,1}) {
+            const auto& hit=side ? b : a;
+            const auto wet=side ? hit.from : hit.to;
+            const auto dry=side ? hit.to : hit.from;
+            const auto owner=std::size_t(side ? hit.fromOwner : hit.toOwner);
+            bool found=false;
+            for (std::size_t i=0;i<rims_.size();++i) {
+                if (rims_[i].waterRegion!=owner) continue;
+                const auto& edges=rims_[i].Edges();
+                const auto e=std::ranges::find_if(edges,[&](RimEdge x) {
+                    return x.high==dry && x.Low()==wet;
+                });
+                if (e==edges.end()) continue;
+                mouths[side]={i,int(e-edges.begin()),0};
+                found=true;
+                break;
+            }
+            if (!found) throw std::logic_error("unbound ground bridge on edited bank");
+        }
+        groups[bridge.symmetryGroup].push_back(mouths);
+    }
+    for (const auto& [key,decks]:groups)
+        if (!Insert(decks)) throw std::logic_error("inconsistent ground bridge order on shores");
 }
 
 bool PassageOrder::Matches(const PassagePort& from,const PassagePort& to,int turns) const

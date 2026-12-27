@@ -280,10 +280,12 @@ int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region,
 std::vector<WaterBody> MergeRiverPaths(const MapDomain& map,std::vector<WaterBody> paths);
 void CloseNarrowGaps(const MapDomain& map,std::vector<Contour>& rims);
 enum class TributarySource { MapEdge, Spring };
+// Temporary scan intervals added outside the two surveyed ribbons.
+struct RiverMargins { std::vector<RegionSpan> trunk,arm; };
 std::vector<RegionSpan> ConnectMouthEdges(const MapDomain& map,std::vector<Contour>& joined);
 std::optional<WaterBody> JoinTributary(const HeightField& map,const WaterBody& river,
     WaterBody branch,int branchWidth,int areaLimit,TributarySource source=TributarySource::MapEdge,
-    std::string* issue=nullptr);
+    std::string* issue=nullptr,const RiverMargins* margins=nullptr);
 struct RegionalPlan;
 std::vector<PrimaryIsland> AllocateIslandSpace(const HeightField& map,const StartPlan& schedule,
     int target,int allowance,int growthRadius,std::uint32_t seed,int water,int cliffs,RegionalPlan& drawing,

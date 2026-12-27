@@ -628,6 +628,8 @@ WaterPlan PlanBroadLake(const HeightField& map,int target,int openSide,std::uint
 
 }
 
+constexpr int MinimumDryGap=6;
+
 void CloseNarrowGaps(const MapDomain& map,std::vector<Contour>& rims)
 {
     // The same interval operation on both axes. Transposition
@@ -645,7 +647,7 @@ void CloseNarrowGaps(const MapDomain& map,std::vector<Contour>& rims)
     for (int axis=0; axis<2; ++axis) {
         std::vector<RegionSpan> joined;
         for (auto r : RegionInterior(rims,map.Extent())) {
-            if (!joined.empty() && r.y==joined.back().y && r.first-joined.back().past<6)
+            if (!joined.empty() && r.y==joined.back().y && r.first-joined.back().past<MinimumDryGap)
                 joined.back().past=r.past;
             else joined.push_back(r);
         }
@@ -810,8 +812,56 @@ std::vector<WaterBody> MergeRiverPaths(const MapDomain& map,std::vector<WaterBod
     return systems;
 }
 
+// Both reaches already have their surveyed widths and shared mouth.
+// Only the outward additions made to vary diagonal runs may give way.
+// A tip can be peeled if its remaining neighbours still meet along
+// the inside row and the edit cannot reopen a short dry cleft.
+static int FitRiverMargins(const MapDomain& map,const RiverMargins& margins,
+    std::span<const RegionSpan> trunk,std::span<const RegionSpan> arm,
+    std::vector<RegionSpan>& rows,const std::set<Point>& stations,int excess)
+{
+    struct Tip { std::size_t row; int side,depth; Point at; };
+    std::vector<Tip> options;
+    const auto adjustable=[&](Point p) {
+        return (Covers(margins.trunk,p) && !Covers(arm,p)) ||
+               (Covers(margins.arm,p) && !Covers(trunk,p));
+    };
+    for (std::size_t i=0;i<rows.size();++i) for (int side:{-1,1}) {
+        const auto& r=rows[i];
+        const int x=side<0 ? r.first : r.past-1;
+        const auto begin=options.size();
+        for (int t=0;t<r.past-r.first-1;++t) {
+            const Point p{x-side*t,r.y};
+            if (!adjustable(p) || !map.InsideLocalSize(p,0) || stations.contains(p)) break;
+            options.push_back({i,side,0,p});
+        }
+        for (auto j=begin;j<options.size();++j) options[j].depth=int(options.size()-j);
+    }
+    // Reduce the most pronounced protrusions before touching small ones.
+    std::ranges::stable_sort(options,std::greater{},&Tip::depth);
+    int removed=0;
+    for (const auto& tip:options) {
+        if (removed>=excess) break;
+        auto& row=rows[tip.row];
+        const auto p=tip.at;
+        if ((tip.side<0 ? row.first : row.past-1)!=p.x || row.past-row.first<=1) continue;
+        const auto clear=[&](int dy) {
+            if (Covers(rows,p+Point{0,dy})) return Covers(rows,p+Point{-tip.side,dy});
+            for (int j=2;j<MinimumDryGap;++j)
+                if (Covers(rows,p+Point{0,j*dy})) return false;
+            return true;
+        };
+        if ((Covers(rows,p+Point{0,-1}) && Covers(rows,p+Point{0,1})) || !clear(-1) || !clear(1)) continue;
+        if (tip.side<0) ++row.first;
+        else --row.past;
+        ++removed;
+    }
+    return removed;
+}
+
 std::optional<WaterBody> JoinTributary(const HeightField& map,const WaterBody& river,
-    WaterBody branch,int branchWidth,int areaLimit,TributarySource source,std::string* issue)
+    WaterBody branch,int branchWidth,int areaLimit,TributarySource source,std::string* issue,
+    const RiverMargins* margins)
 {
     const auto reject=[&](std::string what)->std::optional<WaterBody> {
         if (issue) *issue=std::move(what);
@@ -849,7 +899,16 @@ std::optional<WaterBody> JoinTributary(const HeightField& map,const WaterBody& r
     }
     auto rows=ConnectMouthEdges(map,joined);
     if (!std::ranges::all_of(branch.course,[&](Point at){ return Covers(rows,at); })) return reject("exposed course");
-    const int size=RegionArea(map,rows);
+    int size=RegionArea(map,rows);
+    if (size>areaLimit && margins) {
+        const int excess=size-areaLimit;
+        std::set<Point> stations(river.course.begin(),river.course.end());
+        stations.insert(branch.course.begin(),branch.course.end());
+        if (FitRiverMargins(map,*margins,trunk,arm,rows,stations,excess)==excess) {
+            joined=OutlineRegionSpans(rows,false);
+            size=RegionArea(map,rows);
+        }
+    }
     if (size>areaLimit) return reject("area "+std::to_string(size)+" exceeds "+std::to_string(areaLimit));
     if (RegionComponents(rows).size()!=1) return reject("separated reaches");
     auto network=river;

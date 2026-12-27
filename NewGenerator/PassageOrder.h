@@ -51,6 +51,7 @@ public:
     // The caller has already established the owner of each family member.
     bool MatchesInterval(const PassagePort& from,const PassagePort& to,int turns) const;
     bool Insert(std::span<const Deck> group);
+    void BindGroundCrossings(const struct PathBridges& prior);
     static void BindApproaches(MapSymmetry& action,std::span<const Contour> rims,
         const struct PathBridges& bridges);
     const std::vector<std::size_t>& Peers() const { return peers_; }

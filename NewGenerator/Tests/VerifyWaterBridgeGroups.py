@@ -32,6 +32,9 @@ if __name__ == '__main__':
     source = Path(__file__).with_name('WaterBridgeGroups.cpp').read_text(encoding='utf-8')
     test = instrumented_cli(args.out, args.cli, 'Main.cpp', source)
     subprocess.run([test, args.ini, args.tiles], check=True)
+    fixed = Path(__file__).with_name('FixedBankOrderCases.cpp').read_text(encoding='utf-8-sig')
+    test = instrumented_cli(args.out / 'ordered', args.cli, 'Main.cpp', fixed)
+    subprocess.run([test], check=True)
     if args.cases:
         catalog = native_water_frames(args.ini, args.tiles)
         for folder in args.cases:

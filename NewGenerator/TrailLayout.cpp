@@ -1216,7 +1216,8 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
             return true;
         };
         for (const auto& prior : bridges.spans) if (prior.span.exitSide<0) join(component,prior.span);
-        const PassageOrder order(map.symmetry,projected.rims,{});
+        PassageOrder order(map.symmetry,projected.rims,{});
+        order.BindGroundCrossings(bridges);
         const auto groups=projected.Groups(terrain,bridges,rules,order);
         reserve.resize(std::size_t(map.Extent())*map.Extent());
         std::vector<const BridgeSpan*> kept;
@@ -1435,6 +1436,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
     };
     std::vector<bool> placed(candidates.size());
     PassageOrder order(map.symmetry,rims,ramps.ramps);
+    order.BindGroundCrossings(bridges);
     // The shallow decks were attached before the wood survey. They
     // divide the very same bank intervals, including the unbounded end
     // intervals of a mirrored pair of open rivers. Use the actual bound
