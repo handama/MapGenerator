@@ -512,6 +512,11 @@ test('v2 saves seed, independent fill choices, attributed ore and both technolog
       {id:'tech1',type:'tech',building:'CAOILD',count:2,rings:[ring]},
       {id:'generator',type:'tech',building:'CAPOWR',exact:true,rings:[[[144,133.5]]]}
     ]};
+  const priced=structuredClone(doc);
+  priced.shapes[2].value=10000;
+  assert.match(serialize(priced),/id="ore1" data-type="ore" data-resource="ore" data-value="10000"/);
+  priced.shapes[2].cells=24;
+  assert.throws(()=>serialize(priced),/不能同时/);
   assert.equal(nextId(doc,'tech'),'tech2');
   const xml=serialize(doc);
   assert.match(xml,/data-terrain-version="2"/);

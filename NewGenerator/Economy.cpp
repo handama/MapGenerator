@@ -1369,7 +1369,7 @@ struct MineralOffers {
         return false;
     }
 
-    MineralOffers(std::span<const Point> growth,int deposits,int wanted,int ceiling,const auto& permit) {
+    MineralOffers(std::span<const Point> growth,int deposits,int wanted,int ceiling,const auto& permit,int target=-1) {
         const int n=int(growth.size()),maximum=std::min({ceiling,MaxFrame*n,MaxFrame*deposits});
         offers.assign(wanted+1,std::vector<Offer>(maximum+1));
         std::map<Point,int> index;
@@ -1452,6 +1452,12 @@ struct MineralOffers {
             total+=frame(count[h]);
             reservePillar(h);
             if (total-(int(pillars.size())+2)*MaxLoss>maximum && int(pillars.size())==wanted) break;
+            // For one specified amount, only prefixes around the target
+            // can win. Keep the full parcel if it runs out before then.
+            if (target>=0 && total+MaxLoss<target) {
+                if (h+1==n) offers[0][total]={n};
+                continue;
+            }
             std::array<Offer,2*MaxLoss+1> cuts{};
             cuts[0]={h+1};
             auto& rim=rims.emplace_back();
@@ -1463,6 +1469,23 @@ struct MineralOffers {
                     auto& pair=cuts[discount+other];
                     if (pair.prefix) continue;
                     if (Independent(growth[i],growth[j])) pair={h+1,j,i};
+                }
+                if (target>=0) {
+                    // Nearby cuts share smoothing cells. Price the second on
+                    // the reduced rim and check it still preserves connectivity.
+                    const int saved=count[i];
+                    count[i]=0;
+                    for (int j:neighbours[i]) if (contains(j)) --count[j];
+                    for (int dx=-2;dx<=2;++dx) for (int dy=-2;dy<=2;++dy) {
+                        const auto at=index.find(growth[i]+Point{dx,dy});
+                        if (at==index.end()) continue;
+                        const int j=at->second;
+                        if (!j || !contains(j) || !simple(j)) continue;
+                        auto& pair=cuts[discount+loss(j)];
+                        if (!pair.prefix) pair={h+1,std::min(i,j),std::max(i,j)};
+                    }
+                    for (int j:neighbours[i]) if (contains(j)) ++count[j];
+                    count[i]=saved;
                 }
                 boundary.emplace_back(i,discount);
             }
@@ -1667,14 +1690,24 @@ std::vector<int> PlayableMap::UnownedIslands() const
 std::vector<PlayableMap::Field> PlayableMap::RequestedFields(const AccessCosts& distance)
 {
     std::vector<Field> result;
-    std::set<Point> deposits,anchors;
-    for (const auto& r:layout->ore) if (r.exact) anchors.insert(r.sites.front());
+    std::set<Point> deposits,anchors,priced;
+    for (const auto& r:layout->ore) if (r.exact) {
+        anchors.insert(r.sites.front());
+        if (r.value) priced.insert(r.sites.front());
+    }
     for (bool exact:{true,false}) for (const auto& r:layout->ore) {
         if (r.exact!=exact) continue;
         const auto origin=r.sites.front();
         const auto salt=StudioRandom(seed,r.id).state;
         const auto eligible=[&](Point p,bool checkAccess=true) {
             if (!domain.Contains(p) || deposits.contains(p) || (anchors.contains(p) && p!=origin)) return false;
+            // Keep separately priced deposits outside each other's smoothing
+            // neighbourhood. Reserve future fixed centres before growth.
+            if (r.value || !priced.empty()) for (int d=0;d<8;++d) {
+                const auto q=p+GridStep(d);
+                if (exact && q==origin) continue;
+                if (priced.contains(q) || (r.value && (deposits.contains(q) || anchors.contains(q)))) return false;
+            }
             const auto i=domain.Index(p);
             const auto& c=cells[i];
             if (c.tile || c.overlay!=255 || !MineralGround(p,i)) return false;
@@ -1689,7 +1722,12 @@ std::vector<PlayableMap::Field> PlayableMap::RequestedFields(const AccessCosts& 
             if (r.player) return distance.at(r.player-1)[i]!=NoRoute;
             return distance.empty() || Nearest(distance,i)>=0;
         };
-        const int wanted=r.cells ? r.cells : 12+int(salt%13);
+        const int unit=MineralPrice(r.gems);
+        const int target=r.value/unit;
+        // Each connected cell contributes at least one unit. Grow once,
+        // leaving enough rim for the same cuts used by automatic grants.
+        const int wanted=r.value ? std::min(65535,target+MineralOffers::MaxLoss) :
+            r.cells ? r.cells : 12+int(salt%13);
         // Choose a connected shelf before growing the ordinary seeded front.
         Point center=origin;
         std::set<Point> parcel;
@@ -1714,7 +1752,8 @@ std::vector<PlayableMap::Field> PlayableMap::RequestedFields(const AccessCosts& 
         Field field{r.player ? 1u<<(r.player-1) : 0u,r.player!=0,r.gems,{},{},0};
         field.request=&r;
         field.center=center;
-        GrowMinerals(field.ore,{center,{1,0},{0,1}},FieldRadius(wanted),0,wanted,NoRoute,salt,[&](Point p) {
+        const int scale=r.value ? std::max(2,target/MineralOffers::MaxFrame) : wanted;
+        GrowMinerals(field.ore,{center,{1,0},{0,1}},FieldRadius(scale),0,wanted,NoRoute,salt,[&](Point p) {
             return (exact ? eligible(p) : parcel.contains(p)) &&
                 cells[domain.Index(p)].elevation==cells[domain.Index(center)].elevation;
         });
@@ -1728,15 +1767,34 @@ std::vector<PlayableMap::Field> PlayableMap::RequestedFields(const AccessCosts& 
             throw std::runtime_error(r.id+": ore at "+Where(center)+" needs "+
                 std::to_string(r.cells ? wanted : 2)+" connected, reachable free land cells; available "+
                 std::to_string(field.ore.size()));
+        if (r.value) {
+            const MineralOffers book(field.ore,wanted,0,target+MineralOffers::MaxLoss,
+                [](Point){return false;},target);
+            const auto& offers=book.offers.front();
+            int best=0;
+            for (int i=1;i<int(offers.size());++i) if (offers[i].prefix &&
+                (!best || std::abs(unit*i-r.value)<std::abs(unit*best-r.value))) best=i;
+            if (!best) throw std::logic_error("no priced mineral outline for "+r.id);
+            const auto choice=offers[best];
+            field.ore.resize(choice.prefix);
+            if (choice.second>=0) field.ore.erase(field.ore.begin()+choice.second);
+            if (choice.first>=0) field.ore.erase(field.ore.begin()+choice.first);
+            priced.insert(field.ore.begin(),field.ore.end());
+        }
         deposits.insert(field.ore.begin(),field.ore.end());
         result.push_back(std::move(field));
     }
     // Neighbouring parcels share smoothing. Leave a one-cell gap to
     // automatic offers so that their separate price books stay valid.
-    for (auto& f:result) for (Point p:f.ore) {
-        f.value+=MineralPrice(f.gems)*MineralFrame(p,[&](Point q){return deposits.contains(q);});
-        potentialLots.push_back(p);
-        for (int d=0;d<8;++d) if (domain.Contains(p+GridStep(d))) potentialLots.push_back(p+GridStep(d));
+    for (auto& f:result) {
+        for (Point p:f.ore) {
+            f.value+=MineralPrice(f.gems)*MineralFrame(p,[&](Point q){return deposits.contains(q);});
+            potentialLots.push_back(p);
+            for (int d=0;d<8;++d) if (domain.Contains(p+GridStep(d))) potentialLots.push_back(p+GridStep(d));
+        }
+        if (f.request->value)
+            mineralReceipts.push_back(f.request->id+" target="+std::to_string(f.request->value)+" actual="+
+                std::to_string(f.value)+" cells="+std::to_string(f.ore.size()));
     }
     return result;
 }

@@ -248,7 +248,7 @@ Document Load(const std::filesystem::path& file) {
                     if (role=="start" && field=="data-player") continue;
                     if (role!="start" && field=="data-for") continue;
                     if (role=="tech" && (field=="data-building" || field=="data-count")) continue;
-                    if (role=="ore" && (field=="data-resource" || field=="data-cells")) continue;
+                    if (role=="ore" && (field=="data-resource" || field=="data-cells" || field=="data-value")) continue;
                     Fail(id+" unsupported attribute "+field);
                 }
                 xml->MoveToElement();
@@ -282,6 +282,13 @@ Document Load(const std::filesystem::path& file) {
                     if (const auto cells=attr(L"data-cells"); !cells.empty()) {
                         obj.cells=Integer(cells);
                         if (obj.cells<2 || obj.cells>65535) Fail(id+" invalid mineral cell count");
+                    }
+                    if (const auto amount=attr(L"data-value"); !amount.empty()) {
+                        if (obj.cells) Fail(id+" specify mineral value or cells, not both");
+                        const auto [end,ec]=std::from_chars(amount.data(),amount.data()+amount.size(),obj.value);
+                        if (ec!=std::errc{} || end!=amount.data()+amount.size() || obj.value<1 ||
+                            obj.value>65535*MineralPrice(obj.gems)*MapGenOre::SmoothData(9))
+                            Fail(id+" invalid mineral value");
                     }
                     layout.ore.push_back(std::move(obj));
                 }
@@ -1005,6 +1012,7 @@ void WriteTerrainSvg(const std::filesystem::path& file,const HeightField& map,
             if (group==&layout->tech) out<<"tech\" data-building=\""<<item.building<<"\" data-count=\""<<item.count<<"\" fill=\"#a74825\"";
             if (group==&layout->ore) {
                 out<<"ore\" data-resource=\""<<(item.gems?"gems":"ore")<<"\" fill=\""<<(item.gems?"#923490":"#bd8418")<<'"';
+                if (item.value) out<<" data-value=\""<<item.value<<'"';
                 if (item.cells) out<<" data-cells=\""<<item.cells<<'"';
             }
             if (!item.owner.empty()) out<<" data-for=\""<<item.owner<<'"';

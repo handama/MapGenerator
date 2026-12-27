@@ -19,6 +19,7 @@ public:
 
     const GameplayLayout* layout=nullptr;
     int excessMineralValue=0;
+    std::vector<std::string> mineralReceipts;
     std::size_t excessFacilities=0;
     void FinishSurface();
     std::string_view SetLighting(const PlayOptions& options);

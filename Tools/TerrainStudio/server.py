@@ -102,7 +102,8 @@ def generate(args, action, body, folder):
     (folder / "options.json").write_text(json.dumps(options, indent=2), encoding="utf-8")
     log = execute(cmd, folder, "generator.log")
     url = "/maps/" + folder.name + "/"
-    reply = {"plan": url + "map.plan.svg", "id": folder.name, "log": log[-800:]}
+    reply = {"plan": url + "map.plan.svg", "id": folder.name, "log": log[-800:],
+             "minerals": re.findall(r"^MINERAL (\S+) target=(\d+) actual=(\d+) cells=(\d+)", log, re.M)}
     if action == "generate":
         reply["map"] = url + "map.yrm"
         if args.renderer and args.fa2:

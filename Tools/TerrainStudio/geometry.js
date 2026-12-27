@@ -659,8 +659,9 @@ function parseOptions(el,doc) {
     doc.options[key]=+value;
   }
 }
+export const maxOreValue=resource=>65535*11*(resource==='gems'?50:25);
 function readGameplay(el,doc) {
-  const {type,player,building,resource,placement,count,cells}=el.dataset,id=el.id;
+  const {type,player,building,resource,placement,count,cells,value}=el.dataset,id=el.id;
   if(!/^[\w.-]{1,80}$/.test(id)||doc.shapes.some(s=>s.id===id))
     throw Error('玩法对象编号缺失、无效或重复。'+id);
   const exact=el.localName==='circle',s={type,id,exact};
@@ -684,8 +685,10 @@ function readGameplay(el,doc) {
   } else {
     if(!['ore','gems'].includes(resource)) throw Error(id+' 的矿种无效。');
     if(cells!=null&&(!/^\d+$/.test(cells)||+cells<2||+cells>65535)) throw Error(id+' 的矿格数无效。');
-    s.resource=resource;s.cells=cells==null?null:+cells;
-    fields.push('resource','cells');
+    if(value!=null&&cells!=null) throw Error(id+' 的矿量只能指定价值或格数其中一项。');
+    if(value!=null&&(!/^\d+$/.test(value)||+value<1||+value>maxOreValue(resource))) throw Error(id+' 的矿值无效。');
+    s.resource=resource;s.cells=cells==null?null:+cells;s.value=value==null?null:+value;
+    fields.push('resource','cells','value');
   }
   if(type!=='start') {
     s.owner=el.dataset.for??'';fields.push('for');
@@ -697,7 +700,10 @@ function gameElement(s) {
   let attrs='id="'+s.id+'" data-type="'+s.type+'"';
   if(s.type==='start') attrs+=' data-player="'+s.player+'"';
   if(s.type==='tech') attrs+=' data-building="'+s.building+'"'+(s.exact?'':' data-count="'+s.count+'"');
-  if(s.type==='ore') attrs+=' data-resource="'+s.resource+'"'+(s.cells?' data-cells="'+s.cells+'"':'');
+  if(s.type==='ore') {
+    if(s.value!=null&&s.cells!=null) throw Error(s.id+' 的矿量不能同时指定价值和格数。');
+    attrs+=' data-resource="'+s.resource+'"'+(s.value?' data-value="'+s.value+'"':s.cells?' data-cells="'+s.cells+'"':'');
+  }
   if(s.owner) attrs+=' data-for="'+s.owner+'"';
   if(s.exact) {
     const [x,y]=s.rings[0][0];

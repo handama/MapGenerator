@@ -1,5 +1,5 @@
 import {
-  baseOptions, buildings, gameplay, gameColor, snapSite, freePlayers, nextId,
+  baseOptions, buildings, gameplay, maxOreValue, gameColor, snapSite, freePlayers, nextId,
   colors, fillOf, materials, maxLevel, clamp, linkedImageSize, cellCenter, mapCell, snapEdge,
   waterFlows, roadType, roadPoints, spacedHighway, highwayStroke, trailStroke, trailContact, trailPenPoint, roadLinks,
   followRoad, moveHighwayNode, moveHighway, cliffAt, centeredRamp, rampLoop, rampSize, rampStroke, rampDrag, applyRamp, pathData, layer, kindOf,
@@ -90,6 +90,7 @@ const featureLabels={ramp:'坡口',highway:'公路',trail:'小路'};
 const drawing=()=>tool==='brush'||tool==='pen';
 function editHint() {
   if(!drawing()) return hints[tool];
+  if(kind==='start') return gameDefaults.start.player?'单击放置 '+gameDefaults.start.player+' 号，自动切换到下一个空闲编号。按 V 移动。':'出生点已放齐。按 V 移动或交换编号。';
   if(gameplay(kind)) return gameDefaults[kind].exact?'单击放置，自动吸附地图格。按 V 拖动位置。':
     tool==='brush'?'拖动圈选范围，松开自动闭合。':'逐点圈选范围，回车或点击首点闭合。';
   if(kind==='ramp') return '沿陆崖拖动，松开定下另一端。绕回起点可铺满整圈。按 V 可调整两端。';
@@ -172,7 +173,7 @@ function travel(from,to) {
 }
 
 const gameDefaults={
-  start:{exact:true,player:null},ore:{exact:false,resource:'ore',cells:null,owner:''},
+  start:{exact:true,player:null},ore:{exact:false,resource:'ore',cells:null,value:null,owner:''},
   tech:{exact:true,building:'CAOILD',count:1,owner:''}
 };
 const gameNames={start:'出生点',ore:'矿区',tech:'科技建筑'};
@@ -201,9 +202,11 @@ function gameControls(shape) {
   $('objectName').hidden=!shape;
   if(shape) $('objectName').textContent=gameNames[type]+' · '+shape.id+
     (shape.exact?' · 格 ('+mapCell(shape.rings[0][0],doc.w).join(', ')+')':' · 圈选');
+  const byCells=value.quantity==='cells'||value.cells!=null;
+  if(type==='ore') $('value').max=maxOreValue(value.resource);
   const visible={player:type==='start',placement:type!=='start'&&!shape,
     building:type==='tech',count:type==='tech'&&!value.exact,
-    resource:type==='ore',cells:type==='ore',owner:type!=='start'};
+    resource:type==='ore',quantity:type==='ore',value:type==='ore'&&!byCells,cells:type==='ore'&&byCells,owner:type!=='start'};
   if(type==='start') {
     const ids=shape?Array.from({length:doc.players},(_,i)=>i+1):free;
     $('player').replaceChildren(...ids.map(n=>new Option(n+' 号'+
@@ -221,7 +224,7 @@ function gameControls(shape) {
   }
   for(const [id,show] of Object.entries(visible)) {
     $(id).parentElement.hidden=!show;
-    if(show) $(id).value=id==='placement'?(value.exact?'exact':'area'):value[id]??'';
+    if(show) $(id).value=id==='quantity'?(byCells?'cells':'value'):id==='placement'?(value.exact?'exact':'area'):value[id]??'';
   }
 }
 for(const input of all('#properties input,#properties select')) input.onchange=()=>{
@@ -230,7 +233,10 @@ for(const input of all('#properties input,#properties select')) input.onchange=(
   if(key==='placement') {
     target.exact=input.value==='exact';draft=[];hover=null;draw();return;
   }
-  const value=['player','cells','count'].includes(key)?(+input.value||null):input.value;
+  if(key==='resource'&&target.value>maxOreValue(input.value)) {
+    controls();return notify('目标价值超过该矿种的上限，请先降低矿值。');
+  }
+  const value=['player','cells','value','count'].includes(key)?(+input.value||null):input.value;
   if(shape) {
     remember();
     if(key==='player') {
@@ -238,6 +244,8 @@ for(const input of all('#properties input,#properties select')) input.onchange=(
       if(other) other.player=shape.player;
     }
   }
+  if(key==='quantity') target.cells=target.value=null;
+  if(key==='cells') target.quantity='cells';
   target[key]=value;draw();
 };
 function addGameObject(ring) {
@@ -245,7 +253,8 @@ function addGameObject(ring) {
   const shape={...gameDefaults[kind],id:nextId(doc,kind),type:kind,rings:[ring]};
   if(kind==='start'&&!shape.player) return notify('没有空闲编号，请增加玩家人数或移动已有出生点。');
   if(kind==='tech'&&shape.exact) shape.count=1;
-  remember();selected=doc.shapes.push(shape)-1;setTool('select');
+  remember();doc.shapes.push(shape);
+  draft=[];hover=null;selected=-1;vertex=null;draw();
 }
 function controls() {
   const shape=doc.shapes[selected],editing=view==='edit'&&!trace&&!working;
@@ -618,6 +627,13 @@ viewport.oncontextmenu=e=>e.preventDefault();
 viewport.onpointerdown=e=>{
   if(working||drag||e.target.closest('button,#zoom,#compare')) return;
   if(e.button===2) {cancel();return;}
+  // pointerdown runs before the browser commits a focused number input.
+  // Commit the brush amount before placing a stamp or redrawing controls.
+  const active=document.activeElement;
+  if(active?.matches('#properties input')) {
+    if(!active.reportValidity()) {e.preventDefault();return;}
+    active.blur();
+  }
   viewport.setPointerCapture(e.pointerId);
   if(view!=='edit'||tool==='pan'||space||e.button===1) {
     drag={type:'pan',x:e.clientX-pan[0],y:e.clientY-pan[1]};return;
@@ -1063,7 +1079,9 @@ function displayResult(result) {
   const area=result.log?.match(/ADVISORY layout-start-area=(\d+) requested=(\d+)/);
   const minerals=result.log?.match(/ADVISORY layout-mineral-excess=(\d+)/);
   const tech=result.log?.match(/ADVISORY layout-tech-excess=(\d+)/);
-  status(text+
+  const amounts=result.minerals??Array.from((result.log||'').matchAll(/^MINERAL (\S+) target=(\d+) actual=(\d+) cells=(\d+)/gm),m=>m.slice(1));
+  const receipts=amounts.map(([id,target,actual,cells])=>'\n'+id+' · '+cells+' 格，价值 '+actual+(target===actual?'':'（目标 '+target+'）'));
+  status(text+receipts.join('')+
     (area?'\n出生区目标 '+area[2]+' 格，按可用空间统一为每家 '+area[1]+' 格。':'')+
     (minerals?'\n指定矿区超出对应预算 '+minerals[1]+'，已保留。':'')+
     (tech?'\n指定科技建筑超过自动配额 '+tech[1]+' 座，已全部保留。':'')+
@@ -1176,7 +1194,7 @@ $('newForm').onsubmit=async e=>{
     const design=id==='west'?example():await openDesign(await (await fetch('examples/'+id+'.terrain.svg')).text());
     if(!design) throw Error('无法打开示例。');
     replace({...design,name:templates[id][0]},id==='river'?roadOptions:baseOptions);
-    status(id==='gameplay'?'已载入 1 对 7 守城。选择玩法对象可查看编号、矿格数或建筑数量。':
+    status(id==='gameplay'?'已载入 1 对 7 守城。选择玩法对象可查看编号、矿量或建筑数量。':
       id==='waterfall'?'一块一级台地和两片水域。上游水位为一级，下游为海平面。两片水域沿台地直边相接，可直接生成瀑布。':
       id==='valley'?'点选崖边坡口可拖动。按 N 调整弯道。生成时会在两片水之间规划分流，在道路交点安排路口。':
       id==='river'?'已载入双级瀑布。规划时会自动处理公路、小路和桥头。':'已载入示例，可编辑地形或更换种子。');

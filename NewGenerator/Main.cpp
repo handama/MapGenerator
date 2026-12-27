@@ -1785,6 +1785,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         if (actual<std::size_t(settings.play.area))
             std::cout<<"ADVISORY layout-start-area="<<actual<<" requested="<<settings.play.area<<'\n';
     }
+    for (const auto& receipt:world.mineralReceipts)
+        std::cout<<"MINERAL "<<receipt<<'\n';
     if (layout && layout->oreFill && world.excessMineralValue)
         std::cout<<"ADVISORY layout-mineral-excess="<<world.excessMineralValue<<'\n';
     if (layout && layout->techFill && settings.play.technology && world.excessFacilities)

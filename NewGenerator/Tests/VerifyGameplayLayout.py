@@ -108,6 +108,29 @@ def verify(args):
                    'data-cells="16" cx="160" cy="119.5" r="2"/>', source)
     _, _, deposits, _ = run('pointore', point)
     require(len(deposits) == 16 and (140, 140) in deposits, 'ore anchor or size changed')
+    for name, shape, amount in [('point-value', point, 10000), ('gem-value', source, 10000),
+                                ('rounded', source, 12345), ('bounded', source, 1000000)]:
+        priced = re.sub(r'data-cells="[0-9]+"', f'data-value="{amount}"', shape)
+        case, _, deposits, _ = run(name, priced)
+        ini = configparser.ConfigParser(interpolation=None, strict=False)
+        ini.read(case / 'map.yrm', encoding='utf-8-sig')
+        frames = overlays(ini, 'OverlayDataPack')
+        actual = sum(frames[y*512+x] * (50 if v <= 38 else 25) for (x, y), v in deposits.items())
+        receipt, = [r for r in read_rows(case, 'layout-economy') if r['kind'] in ('ore', 'gems')]
+        require(int(receipt['value']) == actual and
+                f'target={amount} actual={actual} cells={len(deposits)}' in (case / 'run.log').read_text(),
+                'reported value differs from YRM')
+        require(f'data-value="{amount}"' in (case / 'export.svg').read_text(), 'lost amount on export')
+        if shape == point:
+            require((140, 140) in deposits, 'priced anchor moved')
+        else:
+            require(all(inside(x, y, 133, 104, 187, 145) for x, y in deposits), 'priced ore escaped')
+        if name == 'bounded':
+            require(0 < actual < amount, 'oversized value did not respect boundary')
+        else:
+            require(abs(actual-amount) <= (25 if name == 'rounded' else 0), 'missed target')
+    run('conflicting', source.replace('data-cells=', 'data-value="2000" data-cells='), error='not both')
+    run('zero', source.replace('data-cells="24"', 'data-value="0"'), error='invalid mineral value')
     fixed = re.sub(r'<path id="wells"[^>]*/>', '<circle id="well" data-type="tech" data-building="CAOILD" '
                    'cx="125" cy="164.5" r="2"/>', source)
     _, buildings, _, _ = run('point', fixed)
