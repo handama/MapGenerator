@@ -42,8 +42,11 @@ def check_phases(d, empty):
     if (d.parent / 'map.yrm').exists():
         finish = ['stage-key-terrain', 'solve-contours', 'fill-structure-surface', 'commit-structure',
                   'plan-starts', 'export-yrm', 'readback-yrm', 'publish-yrm']
-        require([r['stage'] for r in phases if r['stage'] in finish and r['status'] == 'done'] == finish,
-                'paving, fill, commit or readback out of order')
+        domain = rows(d, 'plan-domain') or rows(d, 'symmetry')
+        no_players = domain and int(domain[0]['players']) == 0
+        expected = [(s, 'skipped' if s == 'plan-starts' and no_players else 'done') for s in finish]
+        actual = [(r['stage'], r['status']) for r in phases if r['stage'] in finish]
+        require(actual == expected, f'{d}: paving, fill, commit or readback differs: {actual} vs {expected}')
     blank = (d / ('plan-ramps-unfilled.state' if empty else 'road-plan-unfilled.state')).read_bytes()
     lines = blank.splitlines()[1:]
     require(lines and all(r.endswith(b' 0 0 0 0') and r.count(b' ') == 5 for r in lines),

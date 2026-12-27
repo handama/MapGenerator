@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>地形工作台 · NewGenerator</title>
+<link rel="stylesheet" href="studio.css">
+<script type="module" src="studio.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 36 36" width="34" height="34" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round">
+      <path d="M3 22 8 10 17 4 28 8 33 20 29 27 17 32 7 28Z"/>
+      <path d="m9 21 3-9 7-3 6 3 3 8-3 4-8 3-6-3Z"/><path d="m15 19 2-5 4 1 2 5-5 2Z"/>
+    </svg>
+    <div>地形工作台<small>NEWGENERATOR</small></div>
+  </div>
+  <div class="bar">
+    <button id="new" data-icon="new">新建</button>
+    <button id="open" data-icon="open">打开 SVG</button>
+    <button id="image" data-icon="image">导入图片</button>
+    <button id="save" data-icon="save">保存 SVG</button>
+    <input id="file" type="file" hidden>
+  </div>
+  <div class="actions">
+    <button id="plan" class="outline" data-icon="layers">规划预览</button>
+    <button id="generate" class="primary" data-icon="play">生成地图</button>
+  </div>
+</header>
+<main>
+  <nav aria-label="编辑工具">
+    <button data-tool="select" data-icon="select" title="选择和移动区域 (V)">选择</button>
+    <button data-tool="node" data-icon="node" title="拖动节点，双击线段插点 (N)">节点</button>
+    <button data-tool="pen" data-icon="pen" title="逐点绘制，单击首点或按回车闭合 (P)">多边形</button>
+    <button data-tool="brush" data-icon="brush" title="按住拖动，松开闭合 (B)">手绘</button>
+    <button data-tool="pan" data-icon="pan" title="平移画布 (H)，也可按住空格拖动">平移</button>
+    <hr>
+    <button id="undo" data-icon="undo" title="Ctrl + Z">撤销</button>
+    <button id="redo" data-icon="redo" title="Ctrl + Y">重做</button>
+    <button id="delete" data-icon="trash" title="删除选中区域或节点 (Delete)">删除</button>
+    <button id="help" data-icon="help">帮助</button>
+  </nav>
+  <section class="workspace">
+    <div class="caption">
+      <strong id="name"></strong><span id="size"></span>
+      <div class="tabs">
+        <button data-view="edit">设计稿</button>
+        <button data-view="plan" disabled>规划图</button>
+        <button data-view="image" disabled>成图</button>
+      </div>
+      <button id="grid" data-icon="grid" title="显示地图格网 (G)">格网</button>
+    </div>
+    <div id="viewport">
+      <svg id="canvas" xmlns="http://www.w3.org/2000/svg" tabindex="0" aria-label="地形编辑画布">
+        <defs>
+          <pattern id="mesh" width="8" height="8" patternUnits="userSpaceOnUse">
+            <path d="M0 0L8 8 M0 8L8 0" fill="none" stroke="#163c40" stroke-width=".26" opacity=".44"/>
+          </pattern>
+          <clipPath id="bounds"><rect id="clip"/></clipPath>
+        </defs>
+        <g id="scene">
+          <rect id="paper" fill="#a6c99a"/>
+          <g clip-path="url(#bounds)">
+            <g id="areas"></g><image id="reference" preserveAspectRatio="none"/>
+            <rect id="gridOverlay" fill="url(#mesh)" pointer-events="none"/>
+            <g id="marks"></g>
+          </g>
+          <g id="handles"></g><g id="problem" pointer-events="none"></g>
+        </g>
+      </svg>
+      <img id="result" alt="生成预览" draggable="false" hidden>
+      <div id="compare" role="group" aria-label="种子对照" hidden></div>
+      <div id="zoom">
+        <button id="minus" aria-label="缩小">−</button>
+        <button id="fit" title="适合窗口 (0)">100%</button>
+        <button id="plus" aria-label="放大">＋</button>
+      </div>
+      <div id="busy" hidden><b></b><span></span></div>
+    </div>
+    <footer><span id="hint" role="status"></span><span id="coords"></span></footer>
+  </section>
+  <aside>
+    <div id="editPanel">
+      <section>
+        <h2>绘制地形 <small id="nShapes"></small></h2>
+        <div id="swatches"></div>
+        <div id="selection" hidden>
+          <div class="row"><span id="selected"></span><button id="simplify">简化节点</button></div>
+          <label class="row" id="waterLevelRow" hidden>水面高度<select id="waterLevel"></select></label>
+          <div class="row"><button id="lower" data-icon="down">下移</button><button id="raise" data-icon="up">上移</button><button id="copy">复制</button></div>
+        </div>
+      </section>
+      <section id="referencePanel" hidden>
+        <h2>图片底稿<button id="retrace">重新提取</button></h2>
+        <label class="slider">不透明度<input type="range" min="0" max="100" value="0" id="opacity"><output></output></label>
+      </section>
+      <section>
+        <h2>地图参数 <small>温和</small></h2>
+        <label class="row">玩家人数<select id="players"></select></label>
+        <div class="row" id="startRow" hidden><span>可拖动出生提示</span><button id="clearStarts">自动选址</button></div>
+        <label class="row">随机种子<span class="inputGroup"><input type="number" id="seed" min="0" max="4294967295" value="101"><button id="roll" data-icon="roll" title="更换种子" aria-label="更换种子"></button></span></label>
+        <label class="row">出生面积<input type="number" min="36" max="5000" step="1" id="start-area" value="650"></label>
+        <div id="basicSliders"></div>
+        <details><summary>道路和地表</summary><div id="extraSliders"></div>
+          <label class="check"><input id="tech" type="checkbox">放置科技建筑</label>
+        </details>
+      </section>
+      <section class="outputPanel">
+        <h2>生成结果</h2>
+        <div class="row">
+          <label class="check"><input id="stages" type="checkbox">保存阶段快照</label>
+          <label class="check" title="仅影响下次生成时的预览图"><input id="highlightOre" type="checkbox">突出矿区</label>
+        </div>
+        <p id="output">规划预览可检查路网和出生位置。生成完成后可下载 YRM。</p>
+        <button id="locate" class="outline" hidden>定位问题</button>
+        <details id="diagnostics" hidden><summary>诊断详情</summary><p id="log"></p></details>
+        <a id="download" class="primary" hidden>下载 YRM</a>
+        <a id="downloadPlan" hidden>下载规划 SVG</a>
+      </section>
+    </div>
+    <div id="tracePanel" hidden>
+      <section>
+        <h2>图片转轮廓 <small id="resolution"></small></h2>
+        <label class="row">识别模式<select id="mode"><option value="color">分层设色与色块</option><option value="height">灰度高度图</option></select></label>
+        <div id="palette"></div>
+        <div id="thresholds" hidden></div>
+        <p id="traceTips"></p>
+      </section>
+      <section>
+        <h2>轮廓处理</h2>
+        <div id="filters"></div>
+        <p id="stats"></p>
+      </section>
+      <section id="traceActions" class="row"><button id="cancelTrace" class="outline">取消</button><button id="apply" class="primary">应用轮廓</button></section>
+    </div>
+  </aside>
+</main>
+<dialog id="newDialog">
+  <form id="newForm">
+    <h2 id="newTitle">新建地图</h2>
+    <label class="row" id="templateRow">起始地形<select id="template">
+      <option value="">空白地图</option>
+      <option value="west">西湾丘陵 · 4 人</option>
+      <option value="waterfall">三条轮廓画瀑布 · 4 人</option>
+      <option value="river">双级瀑布与路网 · 8 人</option>
+      <option value="islands">群岛水崖 · 6 人</option>
+    </select></label>
+    <div class="row"><label>宽度<input type="number" required min="12" max="499" id="width" value="160"></label>
+    <label>高度<input type="number" required min="12" max="499" id="height" value="124"></label></div>
+    <p id="dimHelp">宽高之和不能超过 511。新建后可用撤销返回。</p>
+    <div class="actions"><button type="button" id="cancelNew">取消</button><button class="primary" id="confirmNew">创建</button></div>
+  </form>
+</dialog>
+<dialog id="helpDialog">
+  <h2>画出你想要的地形</h2>
+  <p>选择水域、平原或高地，用多边形逐点绘制，按回车或点击首点闭合。手绘工具会在松手时闭合轮廓。后画的区域覆盖前面的区域，平原可以在水中画岛。</p>
+  <p>节点工具可拖动顶点，双击边线增加节点，选中后按 Delete 删除。长按空格移动画布，滚轮缩放，按 0 复位。按 Esc 取消当前绘制。</p>
+  <p>高地每级相差 4 层。请先画一级高地，再在内部画二级，给相邻崖线留出约 6 格。公路、小路、坡口和桥头都由生成器处理。</p>
+  <p>水域的蓝色越浅，水位越高。选中水域可调整水位。相差一级的水面需沿同一条格边方向相接。用多边形工具按住 Shift 点击下一点，沿格边画直线。生成器据此确认瀑布位置。编号圆点是出生提示，选择工具可拖动。</p>
+  <p>同一张设计稿只改种子，连续生成两张地图后，可在画布左上切换最近两次成图。切换时保留缩放和位置，种子、下载文件和结果目录同步更新。</p>
+  <p>支持 NewGenerator 的 plan.svg、guides.svg 和 terrain.svg。保存 SVG 保留地形和出生提示。种子和道路密度等参数独立保存在每次生成目录的 options.json。图片底稿只在当前页面使用。文件和输出留在本机。</p>
+  <div class="actions"><button id="closeHelp" class="primary">开始编辑</button></div>
+</dialog>
+<div id="notice" role="alert" hidden></div>
+</body>
+</html>

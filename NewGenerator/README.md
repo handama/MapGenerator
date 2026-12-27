@@ -4,6 +4,56 @@
 
 当前架构、实际阶段表、参数行为、美观规则和新旧河湖对照见 [独立地图生成器流程手册](../docs/独立地图生成器流程手册.md)。
 
+## 从图片或 SVG 生成地图
+
+在项目根目录双击 [Tools/StartTerrainStudio.cmd](../Tools/StartTerrainStudio.cmd)。需要 Python 3.9 及以上版本和现代浏览器。脚本优先使用已有的 Win32 Release 程序，缺少时会尝试通过 Visual Studio 的 MSBuild 编译。修改 C++ 后请重新构建。工作台只监听本机，关闭启动窗口即可结束服务。
+
+- **先画一个瀑布**　「新建」里的「三条轮廓画瀑布 · 4 人」是一份手绘稿。选中两片水域，分别查看一级水位和海平面。两片水面沿台地直边接触，点击「生成地图」可看到实际跌口。
+- **试用复杂地图**　点「新建」选择「双级瀑布与路网 · 8 人」，直接生成种子 101，然后仅把种子改为 202 再生成。点画布左上的种子可在相同缩放与位置切换成图或规划图。下载文件随所选结果更新。「群岛水崖 · 6 人」包含多处普通水岸与涉水悬崖的过渡。
+- **打开旧图**　拖入本生成器的 `*.plan.svg`、`*.guides.svg` 或 `*.terrain.svg`。旧图会转换成可编辑的地形与出生提示。公路和小路密度在「道路和地表」里设置，普通新稿默认均为 0。生成器根据地形重新规划桥、坡口和路口，用户无需画固定块。原图未保存的水面绝对标高和河道中心线无法完整恢复。
+- **从图片起稿**　「导入图片」支持 PNG、JPEG、WebP 和 BMP。分层设色图可逐色指定水域、平原或一至四级高地。灰度图可设置海平面及各级阈值。预览时调整平滑、最小面积和台地间距，叠加原图检查狭窄海峡与小岛。应用轮廓后仍可修改，底图仅留在当前页面。阴影、文字和地名可能被识别成地形。
+- **修改地形**　后画的区域覆盖先画的区域。在水面上画平原可生成岛屿。用多边形工具按住 Shift 点击下一点，边线沿地图格边延伸。相差一级的水面沿直边接触时会提出瀑布，实际放置还需两岸及上下游有足够空间。节点工具支持双击边线或 Shift 单击插点、拖动和 Delete 删点。选中水域可调水位。编号圆点是可拖动的出生提示，最终位置需要满足通行和面积条件。
+- **保存和生成**　「保存 SVG」保留可继续编辑的设计稿。「规划预览」只确认规划。「生成地图」会导出并回读 YRM。每次规划和生成分别在 `Release/TerrainStudio/` 下保存设计稿、`options.json`、日志和规划图，可勾选「保存阶段快照」。检测到本机渲染器和素材时同时生成实图。勾选「突出矿区」只影响下次渲染。错误带地图坐标时可点「定位问题」查看。
+
+默认从当前目录或关联主工作树寻找温和素材、`Release/MapGeneratorCli.exe` 和含 `fa2extra.mix` 的 FA2 目录。也可把 `--tiles`、`--ini`、`--renderer`、`--fa2`、`--game` 和 `--cli` 传给启动脚本。没有渲染器时仍可查看规划图和下载 YRM。不要直接用浏览器打开 `index.html`。
+
+### 命令行复现
+
+在 MapGenerator 根目录执行。先将 `$tiles` 指向现有温和 TMP 素材目录。第二条示例用工作台内置八人样本，换成历史规划图的路径也可直接生成。
+
+```powershell
+$cli = '.\Release\NewGenerator\Win32\Release\NewGeneratorCli.exe'
+$tiles = '..\Release\MapGenerator-master\Tile资源\温和'
+$assets = @('--ini', '.\相关INI\temperatmd.ini', '--tiles', $tiles)
+$design = '.\Tools\TerrainStudio\examples\river.terrain.svg'
+
+# 只转换历史规划图，不需要 TMP、INI 或 YRM 输出路径
+& $cli --design '.\Release\Maps\common-extra-full7\18\map.plan.svg' `
+  --regions-only --export-design '.\Release\SvgDemo\river.terrain.svg'
+
+# 同一设计稿、同一套参数，只改种子
+foreach ($seed in 101,202) {
+    $dir = ".\Release\SvgDemo\$seed"
+    & $cli @assets --design $design --seed $seed --start-area 650 `
+      --terrain-wave 23 --connectivity 80 --ore 50 --highways 100 --roads 58 `
+      --slopes 92 --hills 92 --wetness 89 --veg 100 --surface-density 62 --tech 1 `
+      --out "$dir\map.yrm" --stages "$dir\stages"
+}
+```
+
+`--design` 读取文件中的尺寸、水域和地势。`--players` 可覆盖人数，人数不符时重新分配出生提示。不可同时指定 `--width`、`--height`、`--random-size`、`--water`、`--heightfield`、`--symmetry`、`--basin-plan` 或其他版图类型。`--export-design` 也可在自动构图时配合 `--guides-only`、`--plan-only` 或完整生成使用。输入、导出、派生预览与 YRM 文件名须互不相同。支持的 SVG 子集和水位规则见[流程手册](../docs/独立地图生成器流程手册.md#地形-svg-与图片工作台)。
+
+### 定向回归
+
+```powershell
+node --test Tools/TerrainStudio/geometry.test.mjs
+python -B -X utf8 NewGenerator/Tests/VerifyTerrainSvg.py Release/SvgCheck --tiles $tiles
+```
+
+前一项用 Node.js 22.7 或更高版本。后一项要求新输出目录和独立地形检查器，缺少时先运行 `Tools/BuildConnectionCheck.ps1`。在独立工作树中可传 `--checker 主工作树/MapGenerator/Tools/CheckTerrain.py` 使用已有检查器。默认检查随附的三张样图、非法输入、独立高位湖、自动构图往返、种子差异、路口、阶段与存档。指定 `--maps 主工作树/MapGenerator/Release/Maps` 直接读取五张历史复杂规划图和一张零人引导图，额外核对带路网的双种子输出。
+
+## 规划与回归工具
+
 自动规划时，对称和非对称都可以用 `--plan-only --out 案例目录/map.yrm --stages 案例目录/stages` 保存确认后的 `map.plan.svg` 与阶段记录。用 `python NewGenerator/Tests/VerifyPlannedSeats.py --area 800 案例目录` 校验阶段顺序、预定出生点和连通面积，面积按实际 `--start-area` 填写。用 `python NewGenerator/Tests/MeasurePlanDensity.py 案例目录` 输出陆崖密度、短闭环、分层高地、12 格高差率、24 格纯陆地跨双崖率、重复折返覆盖率、远离悬崖的面积比例及边缘最长平行与垂直直段，支持多个目录，需要 NumPy 和 SciPy。两项检查都在铺装前进行。
 
 `python NewGenerator/Tests/MeasurePlanRoutes.py 案例目录` 按规划图上的同层连通区域和桥坡端点计算路线。每对出生点取一条最短路，`via` 统计经过起终点以外大平台的对数，`busiest` 统计同一大平台中转的最大对数。每对在同一平台只计一次。此处大平台至少 300 格，不计最终铺装阻挡。

@@ -66,6 +66,7 @@
     <ClCompile Include="Gameplay.cpp" />
     <ClCompile Include="JunctionPlan.cpp" />
     <ClCompile Include="Main.cpp" />
+    <ClCompile Include="TerrainSvg.cpp" />
     <ClCompile Include="DistrictLinks.cpp" />
     <ClCompile Include="RoadLayout.cpp" />
     <ClCompile Include="TrailLayout.cpp" />
@@ -149,6 +150,7 @@
     <ClInclude Include="MapFile.h" />
     <ClInclude Include="RiverCourse.h" />
     <ClInclude Include="WaterPlan.h" />
+    <ClInclude Include="TerrainSvg.h" />
     <ClInclude Include="WaterBridgePlan.h" />
     <ClInclude Include="TerrainRules\BoundaryRules.h" />
     <ClInclude Include="TerrainRules\CliffRules.h" />

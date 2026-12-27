@@ -6,6 +6,7 @@
 #include "FreeHighways.h"
 #include "FreeResources.h"
 #include "PlanPreview.h"
+#include "TerrainSvg.h"
 #include "PassageOrder.h"
 #include "ContourSolver.h"
 #include "BridgeService.h"
@@ -37,7 +38,8 @@ struct NewGenerator::GenerationOptions {
     bool symmetry=false;
     bool guidesOnly=false;
     bool progress=false, randomSize=false, geometryOnly=false, planOnly=false, networkOnly=false, regionsOnly=false;
-    fs::path ini, tiles, out, stages, heights, rampMoves, straightRamps, editor, game, basinPlan;
+    fs::path ini, tiles, out, stages, heights, rampMoves, straightRamps, editor, game, basinPlan, design, exportDesign;
+    bool playersSpecified=false;
     std::vector<PathDemand> demands;
     PathDensity traffic;
     WaterLayout land=WaterLayout::Inland;
@@ -70,7 +72,8 @@ void ReadOptions(int argc,wchar_t** argv,GenerationOptions& settings)
     // An explicit density drives both cliff openings and ordinary slopes.
     // A separate --hills value remains an order-independent override.
     std::optional<int> relief;
-    bool slopesSpecified=false;
+    bool slopesSpecified=false,oreSpecified=false,vegetationSpecified=false,surfaceSpecified=false,accessSpecified=false;
+    bool geographySpecified=false;
     // The GUI forwards all settings. Preview options are applied by its
     // renderer after export, and other terrain stages are still independent.
     constexpr std::array<std::wstring_view,3> ignoredFlags{
@@ -117,7 +120,15 @@ void ReadOptions(int argc,wchar_t** argv,GenerationOptions& settings)
         if (std::ranges::find(ignoredFlags,option)!=ignoredFlags.end()) continue;
         if (++i==argc) throw std::runtime_error("missing option value");
         const std::wstring value=argv[i];
-        if (option==L"--ini") settings.ini=value;
+        settings.playersSpecified|=option==L"--players";
+        geographySpecified|=option==L"--width" || option==L"--height" || option==L"--water";
+        vegetationSpecified|=option==L"--veg" || option==L"--vegetation";
+        surfaceSpecified|=option==L"--surface-density";
+        oreSpecified|=option==L"--ore";
+        accessSpecified|=option==L"--connectivity";
+        if (option==L"--design") settings.design=value;
+        else if (option==L"--export-design") settings.exportDesign=value;
+        else if (option==L"--ini") settings.ini=value;
         else if (option==L"--basin-plan") settings.basinPlan=value;
         else if (option==L"--tiles") settings.tiles=value;
         else if (option==L"--out") settings.out=value;
@@ -186,6 +197,17 @@ void ReadOptions(int argc,wchar_t** argv,GenerationOptions& settings)
             throw std::runtime_error(message);
         }
     }
+    if (settings.regionsOnly && settings.design.empty() && !settings.exportDesign.empty())
+        throw std::runtime_error("--regions-only stops before generated relief, use --guides-only to export it");
+    if (!settings.design.empty()) {
+        if (!settings.heights.empty() || !settings.basinPlan.empty() || settings.symmetry ||
+            settings.randomSize || geographySpecified || settings.land!=NewGenerator::WaterLayout::Inland)
+            throw std::runtime_error("--design supplies its own dimensions, water and relief");
+        if (!vegetationSpecified) settings.play.vegetation=50;
+        if (!surfaceSpecified) settings.play.surface=45;
+        if (!accessSpecified) settings.connectivity=35;
+        if (!oreSpecified) settings.orePercent=-1;
+    }
     // Do not reshape a supplied terrain fixture implicitly.
     settings.hills=relief.value_or(slopesSpecified && settings.heights.empty() ? settings.slopes : 0);
 }
@@ -245,6 +267,7 @@ void Help()
 {
     std::cout << "NewGeneratorCli --out <map.yrm> [--ini <temperatmd.ini> --tiles <directory>]\n"
               << "  [--width 200 --height 200 | --random-size] [--seed 1 --cliffs 100 --terrain-wave 50]\n"
+              << "  [--design <plan.svg|guides.svg|terrain.svg>] [--export-design <terrain.svg>]\n"
               << "  [--highways 0..100]  short interior road below 50, boundary-to-boundary highways from 50\n"
               << "  [--roads 0..100]  plan trails along existing banks, bridges and ramps\n"
               << "  [--regions-only]  stop after drawing water and allocating regions\n"
@@ -396,7 +419,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         if (settings.progress) std::cout << "PROGRESS " << percent << std::endl;
     };
     stage="find-native-assets";
-    FindAssets(settings,executable);
+    if (!settings.regionsOnly || settings.design.empty()) FindAssets(settings,executable);
     if (settings.progress || !settings.label.empty()) std::cout << "PARAM land="<<LayoutName(settings.land)<<" theater=temperate\n";
     if (settings.geometryOnly) std::cout<<"CHECKS geometry-only\n";
     progress(5);
@@ -428,11 +451,27 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     };
 
     record("parameters");
-    const bool generateGuides=settings.heights.empty();
+    std::optional<TerrainDesign> design;
+    if (!settings.design.empty()) {
+        stage="read-design";
+        design=ReadTerrainSvg(settings.design);
+        settings.width=design->domain.Width();
+        settings.height=design->domain.Height();
+        if (!settings.playersSpecified) settings.play.players=settings.traffic.players=design->players;
+        if (settings.orePercent<0) {
+            settings.orePercent=settings.play.players ? 40 : 0;
+            settings.play.ore=settings.orePercent*55/2;
+        }
+        if (settings.play.players) settings.play.area=std::max(settings.play.area,MapGenControls::MinimumStartingArea);
+        recordTime(stage);
+        std::cout<<"DESIGN source="<<(design->preview ? "preview" : "terrain-v1")
+                 <<" width="<<settings.width<<" height="<<settings.height<<" players="<<settings.play.players<<'\n';
+    }
+    const bool generateGuides=!design && settings.heights.empty();
     const bool localSections=generateGuides && settings.demands.empty() && settings.straightRamps.empty();
     const bool compose=settings.symmetry || localSections || settings.land!=WaterLayout::Inland;
     std::vector<RegionGuide> importedRegions;
-    MapCurves curves{{generateGuides ? HeightField(settings.width,settings.height)
+    MapCurves curves{{design ? std::move(design->domain) : generateGuides ? HeightField(settings.width,settings.height)
         : ReadHeightField(settings.heights,importedRegions)}};
     auto& landscape=curves.terrain;
     auto& [ground,regions,contours,water,wet,relayBanks,originalBanks]=landscape;
@@ -467,7 +506,16 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     }
     if (!generateGuides && settings.land!=WaterLayout::Inland)
         throw std::runtime_error("island layouts require generated region guides");
-    if (settings.land==WaterLayout::Inland) {
+    if (design) {
+        water=std::move(design->water);
+        importedRegions=std::move(design->regions);
+        water.startArea=settings.play.area;
+        water.settlement=PlanSettlements(ground,WaterLayout::Inland,settings.play.players,settings.play.area,
+            settings.connectivity,settings.seed);
+        drawing.arrangement="svg";
+        if (design->starts.size()==water.settlement.slots.size())
+            for (std::size_t i=0;i<design->starts.size();++i) water.settlement.slots[i].target=design->starts[i];
+    } else if (settings.land==WaterLayout::Inland) {
         auto settlement=PlanSettlements(ground,settings.land,settings.play.players,settings.play.area,
             settings.connectivity,settings.seed);
         water=compose ? PlanWaterGuides(ground,settings.water,settings.density,settings.seed,
@@ -522,6 +570,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
             <<" topology="<<WaterName(art.drainage)<<" water-order="<<art.waterOrder<<std::endl;
     }
     if (settings.regionsOnly) {
+        if (design && !settings.exportDesign.empty())
+            WriteTerrainSvg(settings.exportDesign,ground,importedRegions,water,water.settlement.slots);
         if (snapshots) {
             drawing.Save(settings.stages);
             drawing.composition.SaveSurveys(settings.stages);
@@ -541,7 +591,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         !water.regions.empty(),settings.density>0 || importedRegions.size()>1 || (materials.highway && !water.regions.empty()),materials);
     recordTime(stage);
     originalBanks=water.shores;
-    water.openContacts=generateGuides && (!water.regions.empty() || materials.highway || materials.trail);
+    water.openContacts=(generateGuides || design) && (!water.regions.empty() || materials.highway || materials.trail);
     stage="plan-waterfalls";
     auto terraces=generateGuides ? PlanWaterfalls(ground,water,rules,settings.density,settings.seed,
         FixedSpace{},drawing.section ? &*drawing.section : nullptr,
@@ -562,15 +612,24 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     if (generateGuides && settings.land==WaterLayout::Inland)
         drawing.PlanNeighbourhoods(ground,water,terraces,settings.density,settings.seed);
     drawing.Insert(terraces,ground.symmetry);
-    auto contacts=PlanContacts(ground,water,rules,terraces,settings.density);
-    if (generateGuides) drawing.BindSurveyedSeats(water);
+    auto contacts=PlanContacts(ground,water,rules,design ? importedRegions : terraces,settings.density);
+    if (design) {
+        for (auto& slot:water.settlement.slots) if (slot.preferredLevel>=0)
+            slot.preferredLevel+=ground.BaseLevel();
+        drawing.composition.resources=FreeResourceStyle(settings.seed,settings.play.ore);
+    }
+    if (generateGuides || design) drawing.BindSurveyedSeats(water);
+    // Imported markers are preferences. A survey on a high shelf does
+    // not promise a ramp. Keep the planning clearance and target, but
+    // let the final walk graph determine eligible starting components.
+    if (design) for (auto& slot:water.settlement.slots) slot.preferredLevel=-1;
     if (water.primary.empty()) {
         ground.trips=drawing.trips;
         for (const auto& seat : drawing.seats) ground.residences.push_back(seat.slot.target);
     }
     if (localSections && settings.land==WaterLayout::Inland)
         drawing.PlanJourneys(ground,water,terraces,settings.density,settings.seed);
-    if (snapshots && !settings.symmetry && generateGuides) {
+    if (snapshots && !settings.symmetry && (generateGuides || design)) {
         std::ofstream file(settings.stages/"plan-domain.tsv");
         file<<"width\theight\tplayers\tseed\n"<<ground.Width()<<'\t'<<ground.Height()<<'\t'
             <<settings.play.players<<'\t'<<settings.seed<<'\n';
@@ -666,6 +725,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         if (settings.play.ore || settings.play.technology)
             RegisterLakeObjectives(ground,water,regions,originalBanks);
     }
+    if (!settings.exportDesign.empty())
+        WriteTerrainSvg(settings.exportDesign,ground,regions,water,water.settlement.slots);
     // Trail-only layouts may bind natural bank contacts immediately.
     // Explicit demands and all highway densities defer that decision.
     // A local highway can create the same shared bank as a through
@@ -693,7 +754,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     }
     auto originalRelief=DescribeRegionLevels(regions,ground);
     // An imported file numbers open arcs before enclosed rings.
-    if (!generateGuides) std::ranges::stable_partition(originalRelief,[](const Contour& c){return !c.closed;});
+    if (!generateGuides && !design) std::ranges::stable_partition(originalRelief,[](const Contour& c){return !c.closed;});
     const auto sourceGuides=BindRegionGuides(ground,water,originalRelief,originalBanks);
     if (drawing.composition.streamStride>1 && !water.drops.empty()) {
         auto& action=ground.symmetry;
@@ -1222,7 +1283,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
 
     // Retain the confirmed geometry even as paving changes the live curves.
     std::function<void(const MapObjects&)> updatePreview;
-    if (compose || (settings.planOnly && generateGuides)) {
+    if (design || compose || (settings.planOnly && generateGuides)) {
         auto preview=settings.out;
         preview.replace_extension(L".plan.svg");
         updatePreview=MakePlanPreview(preview,curves,drawing,plan,pathBridges,bridges,settings.seed);
@@ -1671,13 +1732,26 @@ int wmain(int argc,wchar_t** argv)
     try {
         ReadOptions(argc,argv,settings);
         if (settings.play.players) settings.play.area=std::max(settings.play.area,MapGenControls::MinimumStartingArea);
-        if (settings.out.empty()) throw std::runtime_error("--out is required");
+        const bool conversion=settings.regionsOnly && !settings.design.empty() && !settings.exportDesign.empty();
+        if (settings.out.empty() && (!conversion || !settings.label.empty()))
+            throw std::runtime_error("--out is required");
         if (!settings.label.empty()) {
             if (settings.label==L"." || settings.label==L".." ||
                 settings.label.find_first_of(L"<>:\"/\\|?*")!=std::wstring::npos)
                 throw std::runtime_error("--label must be a filename stem");
             settings.out/=settings.label+L".yrm";
         }
+        auto preview=settings.regionsOnly ? fs::path{} : settings.out;
+        if (!preview.empty()) preview.replace_extension(settings.guidesOnly ? L".guides.svg" : L".plan.svg");
+        const auto collides=[](const fs::path& a,const fs::path& b) {
+            if (a.empty() || b.empty()) return false;
+            return (IsFile(a) && IsFile(b) && fs::equivalent(a,b)) ||
+                !_wcsicmp(fs::absolute(a).lexically_normal().c_str(),fs::absolute(b).lexically_normal().c_str());
+        };
+        if (collides(settings.design,settings.out) || collides(settings.design,preview) ||
+            collides(settings.design,settings.exportDesign) || collides(settings.exportDesign,settings.out) ||
+            collides(settings.exportDesign,preview))
+            throw std::runtime_error("choose distinct design, export, preview and map filenames");
         if (settings.randomSize && settings.play.players) {
             std::tie(settings.width,settings.height)=NewGenerator::SizeForStarts(
                 settings.land!=NewGenerator::WaterLayout::Inland,settings.play.players,settings.play.area,

@@ -467,7 +467,8 @@ std::vector<RegionSpan> RegionInterior(const std::vector<Contour>& rims,int exte
 // Intersect complete intervals with the map outline. The connected
 // components keep diagonal contacts separate, in original sweep order.
 std::vector<RegionSpan> MapInterior(const MapDomain& map,const std::vector<Contour>& rims);
-std::vector<std::vector<RegionSpan>> RegionComponents(std::span<const RegionSpan> rows);
+std::vector<std::vector<RegionSpan>> RegionComponents(std::span<const RegionSpan> rows,
+    std::span<const RimEdge> dividers={});
 bool ConnectedInLocalSize(const MapDomain& map,const std::vector<Contour>& rims,int datum);
 std::vector<Contour> MapRims(const MapDomain& map);
 std::vector<Contour> ExpandRegionRims(const MapDomain& map,const std::vector<Contour>& rims,

@@ -4203,8 +4203,27 @@ std::vector<Contour> MapRims(const MapDomain& map)
     return OutlineRegionSpans(spans,true);
 }
 
-std::vector<std::vector<RegionSpan>> RegionComponents(std::span<const RegionSpan> rows)
+std::vector<std::vector<RegionSpan>> RegionComponents(std::span<const RegionSpan> rows,
+    std::span<const RimEdge> dividers)
 {
+    // A hydraulic seam is a cut, not a missing row of water. Split
+    // vertical contacts within a span and horizontal ones between rows.
+    std::set<Point> vertical,horizontal;
+    std::vector<RegionSpan> split;
+    if (!dividers.empty()) {
+        for (auto e:dividers) {
+            auto p=std::min(e.Start(),e.End());
+            (e.outward%2 ? vertical : horizontal).insert(p);
+        }
+        for (auto r:rows) {
+            for (int x=r.first+1;x<r.past;++x) if (vertical.contains({x,r.y})) {
+                split.push_back({r.y,r.first,x});
+                r.first=x;
+            }
+            split.push_back(r);
+        }
+        rows=split;
+    }
     // Scan only overlapping intervals on successive rows. The smallest
     // incident index identifies a component even when two arms rejoin.
     std::vector<std::size_t> groups;
@@ -4219,6 +4238,11 @@ std::vector<std::vector<RegionSpan>> RegionComponents(std::span<const RegionSpan
         while (first<i && (rows[first].y<r.y-1 ||
             (rows[first].y==r.y-1 && rows[first].past<=r.first))) ++first;
         for (auto j=first; j<i && rows[j].y==r.y-1 && rows[j].first<r.past; ++j) {
+            if (!horizontal.empty()) {
+                int x=std::max(r.first,rows[j].first),past=std::min(r.past,rows[j].past);
+                while (x<past && horizontal.contains({x,r.y})) ++x;
+                if (x==past) continue;
+            }
             const auto a=root(j),b=root(i);
             groups[std::max(a,b)]=std::min(a,b);
         }

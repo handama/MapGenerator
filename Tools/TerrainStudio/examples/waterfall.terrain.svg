@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" data-terrain-version="1" data-width="160" data-height="124" data-players="4" viewBox="0 0 320 248">
+<rect data-type="background" width="100%" height="100%" fill="#a6c99a"/>
+<path data-type="land" data-level="1" fill="#ded6a7" fill-rule="evenodd" d="M54.189 82.3459L77.1705 40.6918L138.4548 24.8919L182.5028 38.2978L204.048 68.94L98.7157 174.2723L62.3283 167.0905L38.8679 137.4059L41.2618 107.2426Z"/>
+<path data-type="water" data-level="1" fill="#2887ae" fill-rule="evenodd" d="M84.3523 73.7278L101.1097 56.9704L119.3034 59.8431L130.3155 71.8127L127.9215 90.0064L135.5821 102.4548L155.6909 122.5636L147.0729 131.1817L125.0488 109.1577L104.94 106.285L88.1826 94.7942Z"/>
+<path data-type="water" data-level="0" fill="#25678e" fill-rule="evenodd" d="M144.2002 128.7878L153.2971 119.6909L170.5332 135.012L191.5997 137.8847L219.3691 131.6605L245.7021 151.7694L234.6901 184.3266L214.1025 199.6477L180.1089 189.5933L169.5757 160.3875L159.0424 145.0664Z"/>
+</svg>

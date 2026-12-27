@@ -3,6 +3,7 @@
 #include "MapCurves.h"
 #include "MapObjects.h"
 #include "RegionalPlan.h"
+#include "TerrainSvg.h"
 #include <fstream>
 #include <sstream>
 
@@ -31,14 +32,25 @@ inline auto MakePlanPreview(const std::filesystem::path& file,const MapCurves& c
         <<"<text x='1020' y='40' text-anchor='end' font-size='18'>"<<map.symmetry.Name()<<" · "
         <<w<<" × "<<h<<" · "<<seed<<"</text><g transform='translate(20 64) scale("<<scale
         <<") translate("<<w<<' '<<-w<<") matrix(1 1 -1 1 0 0)'>";
-    constexpr std::array colors{"#236a95","#abcfa0","#dfd7af","#dcb482","#c28566","#95583c"};
+    constexpr auto& colors=TerrainPreviewPalette;
     std::array<std::ostringstream,colors.size()> bands;
+    std::vector<bool> sampled(domain.water.regions.size()+1);
+    std::ostringstream waterLevels;
     for (int y=1;y<map.Extent();++y) {
         const auto [lo,hi]=map.AxisRange(y);
         int begin=lo,prior=-1;
         for (int x=lo;x<=hi+1;++x) {
             const Point p{x,y};
-            const int id=x>hi ? -1 : !domain.wet.empty() && domain.wet[map.Index(p)] ? 0 : std::clamp(1+map.Level(p)/4,1,5);
+            const int owner=x>hi || domain.wet.empty() ? 0 : domain.wet[map.Index(p)];
+            const int id=x>hi ? -1 : owner ? 0 : std::clamp(1+map.Level(p)/4,1,5);
+            // The six legacy bands do not distinguish a perched lake
+            // from sea level. A single witness per raised body fixes the
+            // absolute datum without duplicating a shoreline or a grid.
+            if (owner && !sampled.at(owner)) {
+                sampled[owner]=true;
+                const int z=domain.water.regions[owner-1].level;
+                if (z) waterLevels<<x<<' '<<y<<' '<<z/4<<' ';
+            }
             if (prior==id) continue;
             if (prior>=0) bands[prior]<<"M"<<begin<<' '<<y<<"H"<<x<<"v1H"<<begin<<"Z";
             prior=id;
@@ -47,6 +59,8 @@ inline auto MakePlanPreview(const std::filesystem::path& file,const MapCurves& c
     }
     for (int i=0;i<int(colors.size());++i)
         out<<"<path fill='"<<colors[i]<<"' stroke='"<<colors[i]<<"' stroke-width='.28' d='"<<bands[i].str()<<"'/>";
+    if (!waterLevels.view().empty())
+        out<<"<metadata data-water-levels='"<<waterLevels.str()<<"'/>";
     const auto line=[&](Point a,Point b,const char* color,double width) {
         out<<"<path stroke='"<<color<<"' stroke-width='"<<width<<"' d='M"<<a.x<<' '<<a.y<<"L"<<b.x<<' '<<b.y<<"'/>";
     };
@@ -56,17 +70,42 @@ inline auto MakePlanPreview(const std::filesystem::path& file,const MapCurves& c
         out<<"M"<<a.x<<' '<<a.y<<"L"<<b.x<<' '<<b.y;
     }
     out<<"'/><g transform='translate(.5 .5)'>";
-    static constexpr const char *ramp="#fff8e2", *falls="#73ffff", *highway="#ff632c",
+    static constexpr const char *ramp="#fff8e2", *falls=TerrainDropColor, *highway="#ff632c",
         *wood="#8b492c", *shallowBridge="#ffe476";
     for (const auto& r : ramps.ramps)
         line(r.origin+r.shape->upperLanding,r.origin+r.shape->lowerLanding,ramp,r.shape->lanes+1);
-    for (const auto& j : domain.water.junctions)
-        for (const auto& [edge,a,b,left,right] : j.seams)
-            if (left && right && a!=b) line(edge.Start(),edge.End(),falls,3.);
-    if (curves.paths) for (const auto& road : curves.paths->Sections()) {
-        if (road.Profile().family!=CliffRules::Highway().family || road.Guide().empty()) continue;
-        out<<"<polyline fill='none' stroke='#34495d' stroke-width='3' points='";
-        for (auto p : road.Guide()) out<<p.x<<','<<p.y<<' ';
+    // The guides preview may still have unbound drops. Both stages
+    // must expose the same directed water-to-water edges on reimport.
+    for (const auto& [edge,a,b,left,right] : domain.water.BoundarySeams())
+        if (left && right && a!=b) line(edge.Start(),edge.End(),falls,3.);
+    // A guide ends outside the fixed footprint. Continue through each
+    // actual mouth to the common node, including the short arm of a
+    // trail/highway junction. Never infer links from nearby endpoints.
+    if (curves.paths) for (bool major : {false,true}) for (const auto& road : curves.paths->Sections()) {
+        const auto& profile=road.Profile();
+        if ((profile.family==CliffRules::Highway().family)!=major) continue;
+        std::vector<Point> linePoints;
+        const auto append=[&](Point p) {
+            if (linePoints.empty() || linePoints.back()!=p) linePoints.push_back(p);
+        };
+        const auto arm=[&](const PathEnd& end,bool entering) {
+            const auto* node=end.fixed;
+            if (!node) return;
+            // Spans have their own visible deck, drawn over the approach.
+            const auto center=end.Origin()+node->Anchor();
+            if (entering && !node->IsSpan()) append(center);
+            append(end.terminal);
+            if (!entering && !node->IsSpan()) append(center);
+        };
+        arm(road.Ends()[0],true);
+        for (auto p : road.Guide()) append(p);
+        arm(road.Ends()[1],false);
+        if (road.Closed() && !linePoints.empty()) append(linePoints.front());
+        if (linePoints.size()<2) continue;
+        out<<"<polyline data-section='"<<road.Id()<<"' data-road='"<<profile.name
+           <<"' fill='none' stroke='"<<(major ? "#34495d" : "#936039")
+           <<"' stroke-width='"<<(major ? "3" : "1.15")<<"' stroke-linejoin='round' stroke-linecap='round' points='";
+        for (auto p : linePoints) out<<p.x<<','<<p.y<<' ';
         out<<"'/>";
     }
     for (const auto& b : spans.spans)
