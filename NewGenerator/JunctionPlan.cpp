@@ -947,7 +947,7 @@ std::vector<RegionGuide> PlanWaterfalls(const HeightField& map,WaterPlan& water,
             auto originalArms=ReliefArcs(DescribeRegionLevels(terraces,draft),water);
             originalArms.insert(originalArms.end(),water.shores.begin(),water.shores.end());
             JointSources sources;
-            const CurveArrangement faces(draft,originalArms,water.BoundarySeams(),{},water.RetainedEndpoints(draft));
+            const CurveArrangement faces(draft,originalArms,water.BoundarySeams(),{},water.BoundaryLandmarks(draft));
             BindDrops(draft,water,rules,projected,sources,faces,originalArms);
             water.DeclareContacts(draft,rules);
             ConnectBankArms(draft,water,terraces,originalArms,sources,faces,{});
@@ -1248,8 +1248,12 @@ static void GiveBankFrontage(const HeightField& map,Spans& high,const std::vecto
                 const auto edge=[&](int k) {return edges[(i+sign*k+n)%n];};
                 if (!dry(edge(1))) continue;
                 int end=1,room=0;
+                bool returns=false;
                 for (;end<n && edge(end).InMap(map) && !shore(edge(end));++end)
-                    room+=dry(edge(end));
+                    if (dry(edge(end))) {
+                        if (end==room+1) ++room;
+                        else returns=true;
+                    }
                 if (end==n || shore(edge(end)) || room>=frontage) continue;
                 const auto along=Direction[(edges[i].outward+(sign==1 ? 1 : 3))%4];
                 const auto in=Direction[edges[i].outward^2];
@@ -1272,7 +1276,30 @@ static void GiveBankFrontage(const HeightField& map,Spans& high,const std::vecto
                     for (p=start;map.Contains(p);p=p+in)
                         cut.push_back({p.y,p.x,p.x+1});
                 }
-                if (!ready) continue;
+                if (!ready) {
+                    if (!returns) continue;
+                    // When the arm folds out of LocalSize and back,
+                    // only the first stretch can serve this landing.
+                    // Extend its upper shoulder against the neighbouring
+                    // bank, within the same surveyed support.
+                    int begin=0,stop=frontage;
+                    for (int v=0;v<frontage;++v) {
+                        const auto here=edges[i].high-Point{in.x*v,in.y*v};
+                        const auto at=[&](int u){return here+Point{along.x*u,along.y*u};};
+                        int a=0;
+                        while (a<frontage && wet(at(a))) ++a;
+                        int b=a;
+                        while (b<frontage && map.InsideLocalSize(at(b),4) && !wet(at(b)) &&
+                            (Covers(high,at(b)) || open(at(b)))) ++b;
+                        if (std::min(b,stop)-std::max(a,begin)<CliffPortApproach) break;
+                        for (int u=a;u<b;++u) {
+                            const auto q=at(u);
+                            enlarged.push_back({q.y,q.x,q.x+1});
+                        }
+                        begin=a; stop=b;
+                    }
+                    continue;
+                }
                 // Include the old exposed tip up to the original exit.
                 for (int k=1;k<end;++k) {
                     for (auto p=edge(k).high;map.Contains(p) && Covers(high,p);p=p+in)
@@ -2287,7 +2314,7 @@ std::vector<Contour> ProjectBankContacts(HeightField& map,WaterPlan& water,std::
     // A previous junction has a different original vertex for each
     // arm. Keep those incidences even when all three tangents change.
     const FixedSpaceProjection claims(required);
-    const CurveArrangement faces(draft,original,water.BoundarySeams(),{},water.RetainedEndpoints(draft));
+    const CurveArrangement faces(draft,original,water.BoundarySeams(),{},water.BoundaryLandmarks(draft));
     // Reuse the same terminal measurement as first placement. A frame
     // can clear an obstacle yet close the only exit of an anchored arm.
     // Keep each unaffected socket in the graph, leaving moving ends free.
@@ -2470,7 +2497,7 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
         // ordinary stretch of border, but never a surviving outlet.
         auto pins=water.FixtureLocks(map);
         ProtectWaterEndpoints(map,water,pins);
-        CurveArrangement graph(map,guides,water.BoundarySeams(),pins,water.RetainedEndpoints(map));
+        CurveArrangement graph(map,guides,water.BoundarySeams(),pins,water.BoundaryLandmarks(map));
         return std::pair{std::move(guides),std::move(graph)};
     };
     auto [original,faces]=current();

@@ -303,7 +303,7 @@ bool PlotJunctions(const CliffRules& rules)
     return !bad && high;
 }
 
-bool Crossing(const CliffRules& rules,int facing,int length,int along,int distance,int half)
+bool Crossing(const CliffRules& rules,int facing,int length,int along,int distance,int half,int homeArea=0)
 {
     TerrainPlan land{HeightField(160,160)};
     auto& map=land.levels;
@@ -339,6 +339,50 @@ bool Crossing(const CliffRules& rules,int facing,int length,int along,int distan
     const PathSurface surface=[&](Point p){ return ReadBoundaryCell(map,land.wet,p); };
     PathIntervals plan(int(line.size()),{PathRun::HighBridge,4});
     FixedSpace occupied;
+    if (homeArea) {
+        // An isolated bridge pair has a small exact domain. Measure
+        // every legal split against the actual, independently declared
+        // heads, including the two unbuilt approaches.
+        const auto home=pos(along,distance);
+        land.water.startArea=homeArea;
+        land.water.settlement.slots={{home,1,0,0}};
+        const auto inside=[&](Point p){
+            const auto d=p-home;
+            return d.x*d.x+d.y*d.y<=StartPlot::DiskSquared(homeArea);
+        };
+        const auto free=[&](int a,int b) {
+            for (int i:{a,b}) {
+                const auto dir=pos(i+(i==a?-1:1),0)-pos(i,0);
+                const auto side=int(std::ranges::find(Direction,dir)-Direction.begin());
+                const auto head=BridgeSpan::HeadSpace(rules,{pos(i,0),side},0,true,surface);
+                if (std::ranges::any_of(head.sockets,inside) || std::ranges::any_of(head.uneven,inside)) return false;
+                for (const auto& part:head.approaches.Parts())
+                    if (std::ranges::any_of(part.footprint,inside)) return false;
+            }
+            return true;
+        };
+        constexpr int width=2*(BridgeSpan::HeadDepth+3),span=BridgeSpan::MaximumHighLength;
+        const int nominal=(length-width)/2;
+        const bool clear=free(nominal,nominal+width);
+        bool possible=false;
+        for (int start=BridgeSpan::MinimumHighLength;start<=span;++start)
+            if (length-start-width<=span && length-start-width>=BridgeSpan::MinimumHighLength)
+                possible|=free(start,start+width);
+        const bool seated=DivideHighReach(path,rules,{offset,offset+length},plan,land,surface,occupied,false,false);
+        Check(!possible || seated,"missed a free relay");
+        if (!seated) return false;
+        int platforms=0;
+        for (auto [i,run]:plan.Starts()) if (run.form==PathRun::Land) {
+            const auto cut=plan.Range(i);
+            const auto a=cut.first-1-offset,b=cut.last+1-offset;
+            Check(free(a,b),"relay return into home disk");
+            if (possible) Check(b-a==width,"changed supported relay width");
+            if (clear) Check(a==nominal,"changed a free landing");
+            ++platforms;
+        }
+        Check(platforms>0 && (!possible || platforms==1),"lost relay");
+        return !clear;
+    }
     Check(DivideHighReach(path,rules,{offset,offset+length},plan,land,surface,occupied,false,false),
           "no station plan");
     std::vector<std::pair<int,int>> platforms;
@@ -381,6 +425,19 @@ int wmain(int argc,wchar_t** argv)
     const bool plots=PlotGrades(rules);
     const bool bends=PlotBends(rules);
     const bool meetings=PlotJunctions(rules);
+    int homes=0,shifted=0;
+    for (int face=0;face<4;++face) for (int span:{42,50,56,62}) for (int home:{450,800})
+        for (int x:{-5,0,5}) for (int side:{-15,-13,-11,11,13,15}) {
+            try {
+                shifted+=Crossing(rules,face,span,span/2+x,side,-1,home);
+                ++homes;
+            } catch (const std::exception& e) {
+                std::cout<<"FAIL relay "<<face<<" "<<span<<" "<<home<<" "<<x<<" "<<side<<" "<<e.what()<<"\n";
+                return 1;
+            }
+        }
+    std::cout<<"relay homes "<<homes<<" tested, "<<shifted<<" moved\n";
+    Check(shifted,"no constrained relay");
     int ok=0,bad=0,possible=0;
     for (int face=0;face<4;++face) for (int span:{54,68,75,82,97})
         for (int side:{-5,3,6,9}) for (int width:{3,6})

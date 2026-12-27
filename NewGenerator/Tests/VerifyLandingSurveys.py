@@ -24,6 +24,7 @@ if __name__ == '__main__':
             ('IslandOrbit', 'RegionalPlan', False),
             ('FrameClearance', None, False),
             ('FrameBank', 'WaterPlan', False),
+            ('FoldedBank', 'JunctionPlan', False),
             ('SplitReturn', None, False),
             ('ShoreSetback', None, True),
             ('CorridorSurvey', 'RoadLayout', True),

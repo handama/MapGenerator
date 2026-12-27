@@ -162,6 +162,7 @@ struct WaterPlan {
     std::vector<bool> FixtureLocks(const MapDomain& map) const;
     // Sparse attachment points on the current directed faces.
     std::set<Point> RetainedEndpoints(const MapDomain& domain) const;
+    std::set<Point> BoundaryLandmarks(const MapDomain& domain) const;
     std::map<Point,std::size_t> junctionOwner;
     std::vector<bool> GuideLocks(const MapDomain& ground) const;
     WaterLayout layout=WaterLayout::Inland;

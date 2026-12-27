@@ -5,7 +5,7 @@
 using namespace NewGenerator;
 
 namespace {
-void Lip(int order,int side,int length,int offset,int depth,int limit)
+void Lip(int order,int side,int length,int offset,int depth,int limit,bool upper=false)
 {
     HeightField map(92,92);
     using T=MapSymmetry::Transform;
@@ -27,15 +27,23 @@ void Lip(int order,int side,int length,int offset,int depth,int limit)
     // determines the requested contour, support determines movement.
     FreeComposition::BandSurvey stats{false,0,184*184};
     const auto bands=NoiseRegion({0,0,184,184}).Bands(map,938,stats,support,desired,nullptr,true,
-        MinimumConnectedRegionArea,0.);
+        MinimumConnectedRegionArea,0.,upper);
     if (limit>=30 && bands.size()!=std::size_t(order)) throw std::runtime_error("lost exterior shelf");
     for (const auto& band:bands) {
         std::vector<RegionSpan> landing;
+        const auto footprint=RegionInterior(band.rims,map.Extent());
         for (auto row:MapInterior(map,band.rims)) for (int x=row.first;x<row.past;++x) {
             const Point p{x,row.y};
             if (!support(p)) throw std::runtime_error("outside authorised shape");
-            if (depth>=30 && !inside(p,depth,length+3)) throw std::runtime_error("moved a complete shelf");
-            if (map.InsideLocalSize(p,4) && map.InsideLocalSize(p,0)) landing.push_back({p.y,x,x+1});
+            if (!upper && depth>=30 && !inside(p,depth,length+3)) throw std::runtime_error("moved a complete shelf");
+            if (upper) {
+                if (!map.InsideLocalSize(p,4) || !map.InsideLocalSize(p,8)) continue;
+                bool supported=true;
+                for (int j=-MinimumPlateauSection;j<=MinimumPlateauSection && supported;++j)
+                    for (int i=-MinimumPlateauSection;i<=MinimumPlateauSection;++i)
+                        if (!Covers(footprint,p+Point{i,j})) {supported=false;break;}
+                if (supported) landing.push_back({p.y,x,x+1});
+            } else if (map.InsideLocalSize(p,4) && map.InsideLocalSize(p,0)) landing.push_back({p.y,x,x+1});
         }
         if (limit>=30 && !RoomCentre(UnionRegionSpans(std::move(landing)),action.center,MinimumPlateauSection))
             throw std::runtime_error("no playable landing section");
@@ -53,6 +61,15 @@ int main()
                 if (++fail<=6) std::cout<<"FAIL shelf "<<n<<" "<<side<<" "<<depth<<" "<<locked<<" "<<e.what()<<'\n';
             }
         }
+    int nested=0;
+    for (int n:{2,4}) for (int side=0;side<4;++side) for (int length:{31,36})
+        for (int offset:{-6,0,6}) for (int depth:{29,32,36}) {
+            try { Lip(n,side,length,offset,depth,54,true); ++nested; }
+            catch (const std::exception& e) {
+                if (++fail<=6) std::cout<<"FAIL nested "<<n<<" "<<side<<" "<<length<<" "<<offset<<" "<<depth<<" "<<e.what()<<'\n';
+            }
+        }
+    std::cout<<"nested frame landings "<<nested<<" passed\n";
     std::cout<<"playable frame landings "<<ok<<" passed, "<<fail<<" failed\n";
     return fail!=0;
 }

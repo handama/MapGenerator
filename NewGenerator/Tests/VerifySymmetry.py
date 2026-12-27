@@ -256,6 +256,20 @@ def regions(action, data, label, water=None, *, parts=None, attached=()):
                 matches = [i for i in matches if belongs(i)]
             # Resolve repeated signed levels from outside in. Test full
             # containment independently of the planner's point probes.
+            if len(matches) > 1 and not basin:
+                # A separate outcrop inside a hole also lies inside the
+                # exterior circuit of the surrounding shelf. Respect a
+                # sibling's sole possible owner, even when that sibling
+                # occurs later in the file. Explicit descendants share
+                # their parent's probe and have their own enclosing test.
+                for other, (_, q, z, hill, lake) in action.faces.items():
+                    if other == face or lake or (z, hill) != (level, side):
+                        continue
+                    if action.enclosing.get(other, action.terminals.get(other)) != outer:
+                        continue
+                    available = [i for i in candidates if q in areas[i]]
+                    if len(available) == 1 and available[0] in matches:
+                        matches.remove(available[0])
             if len(matches) > 1:
                 matches = [i for i in matches if all(i == j or areas[j] < areas[i] for j in matches)]
             if face in action.previous:

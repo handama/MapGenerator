@@ -1,5 +1,5 @@
 """Frame-only splits are harmless only as part of another paired face."""
-from VerifySymmetry import Action, exterior_fragments
+from VerifySymmetry import Action, DIRECTIONS, exterior_fragments, regions
 from VerifyDryCliffs import require
 
 
@@ -38,7 +38,50 @@ def check(width, height, depth, level, chain):
     rejected(lip(20))
 
 
+
+def nested_faces(offset, radius, reverse):
+    # Two matching islands stand inside a hole in a larger upland.
+    # The surrounding shelf has its own unique landmark. Reverse the
+    # declaration order to check both directions of ownership.
+    a = Action.__new__(Action)
+    a.n, a.size, a.kind = 2, 100, 'center'
+    a.frame_order, a.stream_parts = 0, set()
+    a.previous, a.enclosing, a.terminals = {}, {}, {}
+
+    def ring(x, y, r, high=True):
+        edges = [(i, y-r, 0) for i in range(x-r, x+r+1)]
+        edges += [(x+r, j, 1) for j in range(y-r, y+r+1)]
+        edges += [(i, y+r, 2) for i in range(x+r, x-r-1, -1)]
+        edges += [(x-r, j, 3) for j in range(y+r, y-r-1, -1)]
+        if not high:
+            edges = [(i+DIRECTIONS[d][0], j+DIRECTIONS[d][1], d ^ 2) for i,j,d in reversed(edges)]
+        return True, 0, edges
+
+    data = {0: ring(50,50,22), 1: ring(50,50,17,False),
+            2: ring(40,50+offset,radius), 3: ring(60,50-offset,radius)}
+    faces = {2:(3,(40,50+offset),0,True,0),3:(2,(60,50-offset),0,True,0),
+             0:(0,(50,70),0,True,0)}
+    a.faces = dict(reversed(faces.items())) if reverse else faces
+    expected = {0:0,1:1,2:3,3:2}
+    for stage in ('source_cliff','confirmed_cliff'):
+        mapping, coverage, _ = regions(a,data,stage)
+        require(mapping == expected and coverage == 1, 'nested island assigned to surrounding shelf')
+    for missing in (0,2,3):
+        a.previous = {}
+        reduced = {i:r for i,r in data.items() if i != missing}
+        try:
+            regions(a,reduced,'source_cliff')
+        except RuntimeError as error:
+            require('face' in str(error), 'failed an unrelated check')
+        else:
+            raise RuntimeError('lost a separate island or its surrounding shelf')
+
 if __name__ == '__main__':
+    for offset in (-6,0,4):
+        for radius in (2,3,5):
+            for reverse in (False,True):
+                nested_faces(offset,radius,reverse)
+    print('nested faces 18 cases, 54 missing owners rejected')
     passed = 0
     for w,h in ((92,92),(112,96),(200,200),(144,180)):
         for depth in (3,4,5):

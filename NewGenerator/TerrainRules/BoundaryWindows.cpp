@@ -967,6 +967,16 @@ static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const Rim
     if (guide.empty()) return {};
     const auto start=guide.front().Start(), finish=guide.back().End();
     const auto perimeter=[&](Point vertex) { return OnMapPerimeter(domain,vertex); };
+    // A guide passing around a corner owns one opening on each
+    // incident side. Sliding both ends onto just one of those sides
+    // would give the entire corner to the opposite face.
+    const auto sideOfFrame=[&](Point v) {
+        const int u=v.x-v.y,w=v.x+v.y-1-domain.Extent();
+        return std::abs(u)*domain.Height()>std::abs(w)*domain.Width() ?
+            (u>0 ? 1 : 3) : (w>0 ? 2 : 0);
+    };
+    const bool cornerArc=art && perimeter(start) && perimeter(finish) &&
+        sideOfFrame(start)!=sideOfFrame(finish);
     // A movable end follows the visible terminal image, in any
     // orientation. Retained and interior joints stay exact.
     const auto terminals=[&](Point source,bool first) {
@@ -988,7 +998,8 @@ static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const Rim
         for (const auto at : art->edgeFrames[side])
             for (const auto d : {Point{},Point{1,0},Point{0,1},Point{1,1}}) {
                 const auto v=at+d;
-                if (perimeter(v) && !retained.contains(v)) contacts.insert(v);
+                if (perimeter(v) && !retained.contains(v) &&
+                    (!cornerArc || sideOfFrame(v)==sideOfFrame(source))) contacts.insert(v);
             }
         // A clipped two-sided tile can touch the rim at an internal
         // bend. Trace its entire visible seam before taking an exit.
@@ -1349,6 +1360,18 @@ std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const Terra
         &searchCapped);
     if (edges.empty()) return reject(searchCapped ? "native edge trace search capped before a passage was found"
         : "no continuous native edge trace");
+    // A clipped mouth may be reduced to the two faces of a
+    // single cell. A frame on the opposite plane cannot be the sole
+    // remaining support of that side.
+    if (!incoming.edgeFrames[0].empty() && !incoming.edgeFrames[1].empty()) {
+        for (int side : {BoundaryProfile::LeftLayer,BoundaryProfile::RightLayer}) {
+            const auto cell=[&](RimEdge e) { return side==BoundaryProfile::LeftLayer ? e.Low() : e.high; };
+            const auto p=cell(edges.front());
+            const auto here=frameAt(p);
+            if (here.frame && here.side!=side && std::ranges::all_of(edges,[&](RimEdge e){return cell(e)==p;}))
+                return reject("clipped arc left no support on one side");
+        }
+    }
     if (SealsSeparateFace(domain,fixed,profile,id,edges,retained,contacts,frameAt))
         return reject("native contacts isolated a connected face");
     // Compare the reduced crossing word of the two directed arcs.

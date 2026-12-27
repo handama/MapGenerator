@@ -686,6 +686,107 @@ std::vector<RegionSpan> ConnectMouthEdges(const MapDomain& map,std::vector<Conto
     return rows;
 }
 
+// Two separate through channels share one dry shoulder. The survey of
+// the first bank uses a diamond and the incoming bank a square. Their
+// sum has axial radius 2r and diagonal (taxicab) radius 3r. Split that
+// envelope at the midpoints of opposing contacts, independent of which
+// channel is registered first. Integer rounding leaves a dry face on
+// either side. A confluence, river station or outlet must survive.
+static void ShareRiverShoulders(const MapDomain& map,std::vector<WaterBody>& systems)
+{
+    if (systems.size()<2) return;
+    constexpr int r=ShoreClearance;
+    std::vector<std::vector<Point>> banks;
+    for (const auto& body:systems) {
+        auto& bank=banks.emplace_back();
+        for (const auto& rim:body.rims) for (auto edge:rim.Edges())
+            if (edge.InMap(map)) bank.push_back(edge.high);
+        std::ranges::sort(bank);
+        bank.erase(std::unique(bank.begin(),bank.end()),bank.end());
+    }
+    std::vector<RegionSpan> strip;
+    for (std::size_t i=0;i<banks.size();++i) for (std::size_t j=0;j<i;++j) {
+        const auto& left=banks[i];
+        const auto& right=banks[j];
+        // A cap can see a whole flank of the other channel. Splitting
+        // every oblique chord would shave off both caps. Keep opposing
+        // contacts within one grid step of both nearest fronts, measured
+        // in thirds of the square-plus-diamond clearance.
+        std::vector<int> from(left.size(),6*r+1),to(right.size(),6*r+1);
+        struct Contact {std::size_t a,b; int distance;};
+        std::vector<Contact> conflicts;
+        for (std::size_t a=0;a<left.size();++a) {
+            const auto p=left[a];
+            for (auto it=std::ranges::lower_bound(right,p.x-2*r,{},&Point::x);
+                it!=right.end() && it->x<=p.x+2*r;++it) {
+                const int dx=std::abs(it->x-p.x),dy=std::abs(it->y-p.y);
+                const int distance=std::max({3*dx,3*dy,2*(dx+dy)});
+                if (distance>6*r) continue;
+                const auto b=std::size_t(it-right.begin());
+                from[a]=std::min(from[a],distance);
+                to[b]=std::min(to[b],distance);
+                conflicts.push_back({a,b,distance});
+            }
+        }
+        std::set<Point> centers;
+        for (auto [a,b,d]:conflicts) if (d<=std::min(from[a],to[b])+3)
+            centers.insert(left[a]+right[b]);
+        for (const auto mid:centers) {
+            for (int y=std::max(0,(mid.y-2*r-1)/2);y<=std::min(map.Extent()-1,(mid.y+2*r+2)/2);++y) {
+                const int span=std::min(2*r+2,3*r+2-std::abs(2*y-mid.y));
+                const auto [first,last]=map.AxisRange(y);
+                const int lo=std::max(first,(mid.x-span+1)/2),hi=std::min(last,(mid.x+span)/2);
+                if (lo<=hi) strip.push_back({y,lo,hi+1});
+            }
+        }
+    }
+    if (strip.empty()) return;
+    auto cut=OutlineRegionSpans(UnionRegionSpans(std::move(strip)),true);
+    std::vector<std::vector<Contour>> result;
+    for (const auto& body:systems) {
+        auto& rims=result.emplace_back(CombineRegionRims(body.rims,cut,RimOperation::Subtract,false));
+        const auto part=MapInterior(map,rims);
+        const auto kept=[&](const auto& path) {
+            return std::ranges::all_of(path,[&](Point p){return !map.Contains(p) || Covers(part,p);});
+        };
+        if (!kept(body.course) || !std::ranges::all_of(body.tributaries,kept)
+            || !std::ranges::all_of(body.joinedRivers,kept)
+            || !ConnectedInLocalSize(map,rims,body.level)) return;
+    }
+    for (std::size_t i=0;i<systems.size();++i) {
+        auto& body=systems[i];
+        auto& rims=result[i];
+        // The interior stations are still a draft. Re-centre a station
+        // whose section was narrowed by this split, leaving both lips
+        // and all joins in place. Measure both sides on the new ribbon.
+        const auto inside=MapInterior(map,rims);
+        const auto was=MapInterior(map,body.rims);
+        const auto adjust=[&](auto& course) {
+            const auto source=course;
+            for (std::size_t j=1;j+1<course.size();++j) {
+                auto& p=course[j];
+                if (body.openMouths.contains(p)) continue;
+                const auto t=source[j+1]-source[j-1];
+                const auto length=std::hypot(t.x,t.y);
+                if (!length) continue;
+                const auto step=[&](int n) {
+                    return p+Point{int(std::lround(-n*t.y/length)),int(std::lround(n*t.x/length))};
+                };
+                const auto side=[&](int sign) {
+                    int n=0;
+                    while (Covers(inside,step(sign*(n+1)))) ++n;
+                    return sign*n;
+                };
+                const int a=side(-1),b=side(1);
+                if (Covers(was,step(a-1)) || Covers(was,step(b+1))) p=step((a+b)/2);
+            }
+        };
+        adjust(body.course);
+        for (auto& path:body.joinedRivers) adjust(path);
+        body.rims=std::move(rims);
+    }
+}
+
 std::vector<WaterBody> MergeRiverPaths(const MapDomain& map,std::vector<WaterBody> paths)
 {
     // Connectivity is determined on the in-frame ribbons, not their
@@ -705,6 +806,7 @@ std::vector<WaterBody> MergeRiverPaths(const MapDomain& map,std::vector<WaterBod
         CloseNarrowGaps(map,body.rims);
         ConnectMouthEdges(map,body.rims);
     }
+    ShareRiverShoulders(map,systems);
     return systems;
 }
 
@@ -1676,6 +1778,17 @@ std::set<Point> WaterPlan::RetainedEndpoints(const MapDomain& domain) const
         if (Covers(region.rims,p)) result.insert(p);
     });
     return result;
+}
+
+// A shortcut from a moved junction to the rim can cross a settled
+// home without touching its plot boundary. Retain the incident face
+// of the home centre along with the actual channel endpoints.
+std::set<Point> WaterPlan::BoundaryLandmarks(const MapDomain& domain) const
+{
+    auto points=RetainedEndpoints(domain);
+    for (const auto& slot:settlement.slots)
+        if (domain.Contains(slot.target)) points.insert(slot.target);
+    return points;
 }
 
 bool FinalizeBankGuides(HeightField& ground,WaterPlan& plan,CurveRegionValues& wet,

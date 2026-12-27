@@ -1060,7 +1060,12 @@ struct Drawing {
         // Keep macro edits out of the other rivers' actual shoulders.
         // Recompute the clearance of each accepted body from its new rims.
         const auto shoulder=[&](const WaterBody& body) {
-            return MapInterior(map,ExpandRegionRims(map,body.rims,2*ShoreClearance+1));
+            // The established bank owns a diamond and the incoming
+            // survey checks a square. Each guide lies one axial step
+            // outside its wet cells. A square around both over-locks
+            // long diagonal banks, even on the river's own wet side.
+            const auto apron=ExpandRegionRims(map,body.rims,ShoreClearance+2,false);
+            return MapInterior(map,ExpandRegionRims(map,apron,ShoreClearance));
         };
         std::vector<Rows> margins;
         if (systems.size()>1)

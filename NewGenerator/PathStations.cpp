@@ -13,6 +13,7 @@ namespace NewGenerator
 namespace
 {
 constexpr int MinSpan=BridgeSpan::MinimumHighLength;
+bool InvadesPlot(const FixedSpace& seat,const WaterPlan& water,bool includeApproaches=false);
 
 // Between two straight spans the guide has to be on land, including
 // the outside lanes of its bends. A long straight run inside this interval
@@ -148,7 +149,9 @@ bool DivideHighReach(const PathCurve& path,const CliffRules& rules,CurveCut cut,
         if (next!=pins.end() && *next<=cut.first+p.b+BridgeSpan::HeadDepth-1) return false;
         if (splitCoasts && platforms.size()==1 && !canBreak(0,p.a) && !canBreak(p.b,last)) return false;
         const auto space=platformSpace(p);
-        return !occupied.PlacementConflict(domain,space);
+        // A relay adds two new heads after the outer stations have
+        // been assigned. Their sockets need the same dry plot clearance.
+        return !InvadesPlot(space,terrain.water,true) && !occupied.PlacementConflict(domain,space);
     };
     if (straightWater && !platforms.empty()) {
         // Two individually well-centred landings can leave a new cliff
@@ -343,9 +346,9 @@ bool ClipsShoulder(const FixedSpace& seat,const MapDomain& map)
 // Path pavement can cross a buildable plot. A rising wing and the
 // compulsory cells of its exposed sockets cannot. Use the same surveyed
 // disks as BindSurveyedSeats before handing the stations to clearance.
-bool InvadesPlot(const FixedSpace& seat,const WaterPlan& water)
+bool InvadesPlot(const FixedSpace& seat,const WaterPlan& water,bool includeApproaches)
 {
-    if (seat.sockets.empty() && seat.uneven.empty()) return false;
+    if (!includeApproaches && seat.sockets.empty() && seat.uneven.empty()) return false;
     const int radius=StartPlot::DiskSquared(water.startArea);
     for (const auto& home:water.settlement.slots) {
         const auto inside=[&](Point p) {
@@ -353,6 +356,8 @@ bool InvadesPlot(const FixedSpace& seat,const WaterPlan& water)
             return d.x*d.x+d.y*d.y<=radius;
         };
         if (std::ranges::any_of(seat.sockets,inside) || std::ranges::any_of(seat.uneven,inside)) return true;
+        if (includeApproaches) for (const auto& part:seat.approaches.Parts())
+            if (std::ranges::any_of(part.footprint,inside)) return true;
     }
     return false;
 }

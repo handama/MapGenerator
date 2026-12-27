@@ -1810,8 +1810,14 @@ private:
         const auto& fixed=domain_.fixtures.All();
         if (!fixed.mounted.empty()) for (auto edge : arm.source)
             for (auto p : {edge.high,edge.Low()}) if (fixed.MountAt(p)) result.push_back(p);
-        if (!graph_ || !arm.slides[0].empty() || !arm.slides[1].empty() || guide.empty()) return result;
+        if (!graph_ || guide.empty()) return result;
         const auto witnesses=graph_->Witnesses(arm.line);
+        // A movable map end can slide along the border, not across an
+        // interior landmark. GuideCover accounts for the swept border.
+        if (!arm.slides[0].empty() || !arm.slides[1].empty()) {
+            for (auto p:witnesses) if (graph_->Landmarks().contains(p)) result.push_back(p);
+            return result;
+        }
         if (witnesses.empty()) return result;
         // Rank the terminals against every incident face. With only the
         // chord witnesses, an unmarked arm falls back to a shortest join

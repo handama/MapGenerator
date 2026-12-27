@@ -780,6 +780,12 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         const auto attachedBanks=pathBridges.heads.empty() ? std::vector<Contour>{} : water.shores;
         auto protectedCells=withClearance(water.GuideLocks(ground));
         protectedCells.resize(static_cast<std::size_t>(ground.Extent())*ground.Extent());
+        // Shaping changes one incident face at a time. Leave one
+        // additional row for a real native frame beside a home plot.
+        // Only the original disk is reserved during actual paving.
+        for (const auto row:drawing.plots)
+            for (int y=row.y-1;y<=row.y+1;++y) for (int x=row.first-1;x<=row.past;++x)
+                if (ground.Contains({x,y})) protectedCells[ground.Index({x,y})]=true;
         ground.ProtectFootprints(FixtureId::Ramp,protectedCells);
         if (!water.shores.empty()) {
             auto locks=protectedCells;

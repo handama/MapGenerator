@@ -515,7 +515,7 @@ public:
     FreeComposition::Bands Bands(const MapDomain& map,std::uint32_t seed,FreeComposition::BandSurvey& stats,
         const std::function<bool(Point)>& eligible,const LandformPreference& preference,
         const Landform* parent,bool open=false,int minimumFace=MinimumMainPlateauArea,
-        double minimumScore=-std::numeric_limits<double>::infinity()) const
+        double minimumScore=-std::numeric_limits<double>::infinity(),bool supportsUpper=false) const
     {
         // Only turns preserving the rectangular frame act on the upper
         // perimeter. Keep the full action on the inhabited inner cut.
@@ -920,8 +920,11 @@ public:
                 for (auto p:PlayableFrameSkirts(map,high,free)) shape[Index(p-origin)]=1;
             }
             parts=partition();
-            if (open && !parent && pitch_==1 && action.Exact() && action.Enabled() &&
-                CompleteFrameLandings(map,origin,shape,support,parts,labels,minimumFace))
+            // Check a nested shelf at its own projected elevation. An
+            // outer edge can be visible on one turn and completely hidden
+            // on its peer even though the base of both shelves is live.
+            if (open && pitch_==1 && action.Exact() && action.Enabled() &&
+                CompleteFrameLandings(map,origin,shape,support,parts,labels,minimumFace,4*stats.tier,supportsUpper))
                 parts=partition();
         }
         stats.spaced=visibleArea();
@@ -1188,10 +1191,10 @@ private:
     // the two landing levels have a common section. Extend only affected
     // first-tier lips into their own available room before pairing rims.
     bool CompleteFrameLandings(const MapDomain& map,Point origin,Mask& shape,const Mask& support,
-        const std::vector<std::vector<Point>>& parts,const std::vector<int>& labels,int minimum) const
+        const std::vector<std::vector<Point>>& parts,const std::vector<int>& labels,int minimum,int datum,bool supportsUpper) const
     {
         const auto& action=map.symmetry;
-        Mask deficient(parts.size());
+        Mask deficient(parts.size()),child;
         for (std::size_t id=0;id<parts.size();++id) {
             const auto& part=parts[id];
             if (int(part.size())<minimum) continue;
@@ -1205,13 +1208,33 @@ private:
                 bool live=true;
                 for (int k=0;k<action.order && live;++k) {
                     const auto q=action.Map(p,k);
-                    live=map.InsideLocalSize(q,0) && map.InsideLocalSize(q,4);
+                    live=map.InsideLocalSize(q,datum) && map.InsideLocalSize(q,datum+4);
                 }
                 if (live) shared.push_back({p.y,p.x,p.x+1});
                 else outer=true;
             }
-            deficient[id]=outer && area>=minimum && !RoomCentre(UnionRegionSpans(std::move(shared)),
-                action.center,MinimumPlateauSection);
+            if (!outer || area<minimum) continue;
+            deficient[id]=!RoomCentre(UnionRegionSpans(std::move(shared)),action.center,MinimumPlateauSection);
+            // A second shelf inherits a full square inset from this base.
+            // Only find room for it where that physical inset already exists.
+            if (!deficient[id] && supportsUpper) {
+                constexpr int pad=MinimumPlateauSection;
+                if (child.empty()) child=Interior(shape,pad,0,false);
+                std::vector<RegionSpan> inner,live;
+                for (auto local:part) {
+                    const auto p=local+origin;
+                    if (!map.Contains(p) || !child[Index(local)]) continue;
+                    bool fits=true;
+                    inner.push_back({p.y,p.x,p.x+1});
+                    for (int k=0;k<action.order && fits;++k) {
+                        const auto q=action.Map(p,k);
+                        fits=map.InsideLocalSize(q,datum+4) && map.InsideLocalSize(q,datum+8);
+                    }
+                    if (fits) live.push_back(inner.back());
+                }
+                deficient[id]=int(inner.size())>=minimum && RoomCentre(UnionRegionSpans(std::move(inner)),action.center,pad)
+                    && !RoomCentre(UnionRegionSpans(std::move(live)),action.center,pad);
+            }
         }
         if (std::ranges::none_of(deficient,[](auto v){return v;})) return false;
 
@@ -2317,7 +2340,7 @@ FreeComposition::Bands FreeComposition::Boundaries(const HeightField& map,std::u
     const int minimumFace=MinimumMainPlateauArea+int(ridges.strength*extra);
     const double ridgeFloor=water || !ridges.strength ? -std::numeric_limits<double>::infinity() :
         -8.*(1.-ridges.strength);
-    auto result=NoiseRegion(box).Bands(map,seed,stats,available,value,parent,open,minimumFace,ridgeFloor);
+    auto result=NoiseRegion(box).Bands(map,seed,stats,available,value,parent,open,minimumFace,ridgeFloor,tier+1<tiers);
     for (auto& band:result) {
         // Remove only enclosed noise specks wholly within the permitted
         // room. A reserved island, landing or home is never filled.
