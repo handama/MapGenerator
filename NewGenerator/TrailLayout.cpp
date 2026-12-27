@@ -1624,7 +1624,8 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
             checkedBypasses=true;
             if (std::ranges::any_of(network,[&](const auto& prior) {
                 const auto& deck=prior.crossing->span;
-                if (!deck.paved || deck.elevated || deck.exitSide>=0 ||
+                if (std::ranges::any_of(prior.routes,&RouteTrip::drawn) ||
+                    !deck.paved || deck.elevated || deck.exitSide>=0 ||
                     !map.InsideLocalSize(deck.At(-1),deck.level) ||
                     !map.InsideLocalSize(deck.At(deck.Length()+1),deck.level)) return false;
                 auto without=terrainWalk;

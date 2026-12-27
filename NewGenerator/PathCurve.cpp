@@ -470,10 +470,11 @@ std::array<Point,2> PathCurve::TravelGoals(const MapDomain& domain) const
 
 // The route owns its remote goals. A shared passage can keep the same
 // sockets when a different set of routes uses it after an edit.
-std::vector<RouteTrip> PathGraph::PassageGoals(const MapDomain& domain,std::size_t node) const
+std::vector<RouteTrip> PathGraph::PassageGoals(const MapDomain& domain,std::size_t node,bool drawnOnly) const
 {
     std::vector<RouteTrip> goals;
     for (std::size_t id=0; id<routes_.size(); ++id) {
+        if (drawnOnly && (id>=originals_.size() || !originals_[id].drawn_)) continue;
         const auto& route=routes_[id];
         for (std::size_t i=1; i<route.size(); ++i) {
             const auto& use=route[i];
@@ -492,7 +493,7 @@ std::vector<RouteTrip> PathGraph::PassageGoals(const MapDomain& domain,std::size
                 if (mouth.fixed && mouth.fixed->exitsMap &&
                     domain.InsideLocalSize(mouth.socket.cell,part.EndLevel(side))) gates[end]=mouth.socket.cell;
             }
-            goals.push_back({id,gates,i,entry.port==1});
+            goals.push_back({id,gates,i,entry.port==1,originals_[id].drawn_});
             break;
         }
     }

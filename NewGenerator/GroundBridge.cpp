@@ -1465,7 +1465,10 @@ std::vector<BridgeTravel> PathBridges::TravelNetwork(const MapDomain& domain,con
             if (auto at=bridge.span.Overlap(prior.crossing->span))
                 throw std::runtime_error("overlapping decks at "+Location(*at));
         auto& trip=network.emplace_back(&bridge);
-        if (bridge.span.elevated && bridge.span.paved && bridge.span.exitSide<0) trip.routes=paths.PassageGoals(domain,bridge.node);
+        // Ground spans only need the authored users. Elevated highways
+        // also measure the complete ordered itinerary for automatic routes.
+        if (bridge.span.exitSide<0)
+            trip.routes=paths.PassageGoals(domain,bridge.node,!(bridge.span.elevated && bridge.span.paved));
     }
     return network;
 }
@@ -1582,8 +1585,8 @@ struct HighwayGroup {
             }
         } else if (log && !survey) RecordTravel(*log,nodes,start,finish,{},actual,remote ? "reachable" : "unreachable");
         const bool shorter=!distant && before->status==Status::Reached && after->length<before->length;
-        const bool insufficient=PlanningTravel(stage) && !distant && !joined && !shorter;
-        const char* result=distant ? "long-relay" : joined ? "connected" : shorter ? "shortened" :
+        const bool insufficient=!route.drawn && PlanningTravel(stage) && !distant && !joined && !shorter;
+        const char* result=distant ? "long-relay" : joined ? "connected" : route.drawn ? "required" : shorter ? "shortened" :
             insufficient ? "insufficient" : "reachable";
         if (survey && log) RecordTravel(*log,nodes,a,b,before,after,result);
         if (benefit) {
@@ -1642,7 +1645,8 @@ std::string BridgeTravel::Check(const LocalWalkGraph& terrain,std::span<const Br
     span.Attach(graph);
     const auto after=graph.Measure(first,last);
     if (after.length!=span.Length()+2) return "bridge transit failed at "+Location(first);
-    const bool requiredTrail=!span.paved && !span.elevated && !bridge.optional;
+    const bool required=(!span.paved && !span.elevated && !bridge.optional) ||
+        std::ranges::any_of(routes,&RouteTrip::drawn);
     // The access survey identifies physical spans by network index
     // before cuts have assigned nodes. Bound routes use the node IDs.
     const auto label=[&](const BridgeTravel& trip) {
@@ -1654,10 +1658,10 @@ std::string BridgeTravel::Check(const LocalWalkGraph& terrain,std::span<const Br
             const auto where=terrain.Level(terrain.Index(first))==MapDomain::Outside ? first : last;
             return "unreachable bridge route at "+Location(where)+" from "+Location(first)+" to "+Location(last);
         }
-        const bool reject=PlanningTravel(stage) && !requiredTrail
+        const bool reject=PlanningTravel(stage) && !required
             && !BridgeBenefit(approach,after,span.paved,span.elevated);
         if (log) RecordTravel(*log,key,first,last,approach,after,approach.status==Status::Disconnected
-            ? "connected" : requiredTrail ? "required" : reject ? "insufficient" :
+            ? "connected" : required ? "required" : reject ? "insufficient" :
             after.length<approach.length ? "shortened" : "reachable");
         if (reject && stage==TravelStage::Planning)
             return "insufficient bridge saving at "+Location(first)+" saving="+std::to_string(approach.length-after.length)

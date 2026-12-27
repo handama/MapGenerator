@@ -832,21 +832,21 @@ export function parseDesign(text) {
       if(doc.shapes.length>4096) throw Error('区域数量超过 4096。');
     } else if(el.localName==='circle'&&type==='ramp') {
       if(![+x,+y].every(Number.isInteger)||Math.abs(x-y)>=w||+x + +y<=w||+x + +y>w+2*h)
-        throw Error('坡口超出地图。');
+        throw Error('悬崖斜坡超出地图。');
       const p=['cx','cy'].map(k=>+el.getAttribute(k));
       const point=mapCell(p,w).join() === [+x,+y].join()?p:cellCenter([+x,+y],w);
       const lanes=el.dataset.lanes;
-      if(lanes!=null&&(!/^\d+$/.test(lanes)||!Number.isSafeInteger(+lanes))) throw Error('坡口宽度超出范围。');
+      if(lanes!=null&&(!/^\d+$/.test(lanes)||!Number.isSafeInteger(+lanes))) throw Error('悬崖斜坡宽度超出范围。');
       const ramp=rampShape(point,lanes==null?null:+lanes);
       const sweep=+el.dataset.sweep;
       if(sweep>0&&ramp.lanes===Math.round(sweep))
         ramp.sweep=sweep;
-      if(el.hasAttribute('data-via')&&!el.hasAttribute('data-ends')) throw Error('沿崖路径缺少坡口两端。');
+      if(el.hasAttribute('data-via')&&!el.hasAttribute('data-ends')) throw Error('沿崖路径缺少悬崖斜坡两端。');
       if(el.hasAttribute('data-ends')) {
-        const ends=readPoints(el.dataset.ends,2,'坡口两端');
+        const ends=readPoints(el.dataset.ends,2,'悬崖斜坡两端');
         const via=el.dataset.via?readPoints(el.dataset.via,1,'沿崖路径',Infinity):[];
         if(ends.length!==2||lanes==null||![...ends,...via].every(p=>onMap(mapCell(p,w),doc)))
-          throw Error('坡口两端需要在图内，并指定坡面宽度。');
+          throw Error('悬崖斜坡两端需要在图内，并指定坡面宽度。');
         ramp.arc=[ends[0],...via,ends[1]];
       }
       doc.shapes.push(ramp);

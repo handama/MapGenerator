@@ -1106,12 +1106,17 @@ try
             else require(issue.empty());
         }
         require(advisory.str()==gates.str());
+        auto drawn=network;
+        for (auto& link:drawn) link.routes.front().drawn=true;
+        for (const auto& link:drawn)
+            require(link.Check(graph,drawn,TravelStage::Planning,nullptr,{}).empty());
         const auto length=std::to_string(dy+36);
         const auto lost=dy>48 ? "\t\t\tlong-relay" : length+"\t"+length+(island ? "\t1\tconnected" : "\t0\tinsufficient");
         require(gates.str()=="0\t5,6\t60\t60\t96\t"+std::to_string(end.y)+"\t"+lost+"\n");
         require(neighbors.str().starts_with("4\t9\t1,0\t60\t60\t96\t"));
         if (dy>48) require(remote.str().ends_with("\t\t"+length+"\treachable\n"));
         graph.SetLevel(b.span.At(-1),MapDomain::Outside);
+        require(drawn[0].Check(graph,drawn,TravelStage::Planning,nullptr,{}).starts_with("bridge transit failed"));
         require(network[0].Check(graph,network,TravelStage::Planning,nullptr,{}).starts_with("bridge transit failed"));
         require(network[0].Check(graph,network,TravelStage::PlanningAdvisory,nullptr,{}).starts_with("bridge transit failed"));
     }

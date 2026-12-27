@@ -86,7 +86,7 @@ const hints={
   brush:'拖动绘制地形，可在地图框外起笔和收口，松开后自动闭合。',
   pan:'拖动画布，按 0 恢复全图。'
 };
-const featureLabels={ramp:'坡口',highway:'公路',trail:'小路'};
+const featureLabels={ramp:'悬崖斜坡',highway:'公路',trail:'小路'};
 const drawing=()=>tool==='brush'||tool==='pen';
 function editHint() {
   if(!drawing()) return hints[tool];
@@ -122,7 +122,7 @@ function releaseImages() {
 }
 const templates={
   gameplay:['1 对 7 守城',160,124],west:['西湾丘陵',160,124],waterfall:['台地与上下游水面',160,124],
-  valley:['河谷弯道与坡口',210,162],river:['双级瀑布与路网',200,200],islands:['群岛水崖',200,200]
+  valley:['河谷弯道与悬崖斜坡',210,162],river:['双级瀑布与路网',200,200],islands:['群岛水崖',200,200]
 };
 const roadOptions={...baseOptions,connectivity:80,highways:100,roads:58,slopes:92,
   veg:100,'surface-density':62,wetness:89,'terrain-wave':23,ore:50,tech:1};
@@ -277,7 +277,7 @@ function controls() {
   $('rampWidth').value=(ramp?shape.lanes:rampWidth)??'';
   $('waterBrush').hidden=kind!==0||!['pen','brush'].includes(tool);
   $('strokeLevel').textContent=draft.length?levelName(strokeLevel):'自动';
-  if(shape) $('selected').textContent=shape.type==='ramp'?(rampLoop(shape)?'整圈坡面 · 拖动圆点可收短':shape.arc?'坡口 · 拖动两端改长度':'坡口 · 拖动可沿崖移动'):
+  if(shape) $('selected').textContent=shape.type==='ramp'?(rampLoop(shape)?'整圈悬崖斜坡 · 拖动圆点可收短':shape.arc?'悬崖斜坡 · 拖动两端改长度':'悬崖斜坡 · 拖动可沿崖移动'):
     (featureLabels[shape.type]||materials[kindOf(shape)])+' · '+nodeCount(shape)+' 点';
   $('waterLevelRow').hidden=!shape?.water;
   if(shape?.water) $('waterLevel').value=shape.level;
@@ -439,7 +439,7 @@ function handles() {
       const w=loop?64:lanes>99?86:68;
       svg('rect',{x:-w/2,y:-11,width:w,height:22,rx:6,fill:'#142329',stroke:'#78debe'},badge);
       svg('text',{y:4,fill:'#b4f4df','text-anchor':'middle','font-size':12,'font-weight':600},badge)
-        .textContent=loop?'整圈坡面':lanes===0?'最窄':(measured.arc?'约 ':'')+lanes+' 格';
+        .textContent=loop?'整圈悬崖斜坡':lanes===0?'最窄':(measured.arc?'约 ':'')+lanes+' 格';
     }
   }
   if(draft.length||drawing()&&roadType(kind)&&hover) {
@@ -808,8 +808,8 @@ viewport.onpointerup=e=>{
     const {shape,replace}=stamp;
     if(shape===replace[0]) {handles();return;}
     remember();applyRamp(doc.shapes,stamp);draw();
-    status(rampLoop(shape)?'已沿整圈陆崖绘制坡面。':shape.lanes==null?'已放置自动坡口。沿崖拖动可指定坡口两端。':
-      shape.lanes===0?'已设置最窄坡口。':(shape.arc?'沿崖坡面约 ':'坡面宽 ')+shape.lanes+' 格，不含两侧坡翼。');
+    status(rampLoop(shape)?'已绘制整圈悬崖斜坡。':shape.lanes==null?'已放置悬崖斜坡，宽度自动。沿崖拖动可指定两端。':
+      shape.lanes===0?'已设置最窄悬崖斜坡。':(shape.arc?'沿崖坡面约 ':'坡面宽 ')+shape.lanes+' 格，不含两侧坡翼。');
   }
   else if(old.type==='brush') {
     if(roadType(kind)&&distance2(draft.at(-1),pointer(e))) draft.push(pointer(e));
@@ -851,7 +851,7 @@ for(const [i,text] of [...materials.entries(),...Object.entries(featureLabels)])
   const b=document.createElement('button'),swatch=document.createElement('i');
   swatch.className='swatch';
   if(typeof i==='number') swatch.style.background=colors[i];
-  else b.title=i==='ramp'?'沿陆崖拖出坡口的起点和终点，单击按选定宽度放置':i==='highway'?'沿格线画公路，靠近主路自动吸附':'小路两端可吸附到小路或公路，按回车或双击结束';
+  else b.title=i==='ramp'?'沿陆崖拖出悬崖斜坡的起点和终点，单击按选定宽度放置':i==='highway'?'沿格线画公路，靠近主路自动吸附':'小路两端可吸附到小路或公路，按回车或双击结束';
   b.dataset.kind=i;b.append(swatch,text);
   b.onclick=()=>{
     if(view!=='edit') setView('edit');
@@ -971,21 +971,21 @@ function explain(message) {
     ['invalid water step','两片水的落差超过一级，请补一片中间水面，或按 V 选中水域调整水位。'],
     ['incompatible network heights','道路在这里没有足够的直段安放坡面或桥头。请把过崖处拉直，给两端留出落脚点。'],
     ['no native grade for the requested interface','这段道路没有可接的坡面。请让过崖处沿地图格线延伸一小段。'],
-    ['no dry cliff for drawn ramp','坡口附近没有可用的陆崖，请移到相差一级的陆地交界。'],
-    ['drawn ramp width conflicts','这里已有不同宽度的通道，请改为自动宽度，或将坡口移开。'],
-    ['invalid drawn ramp width','坡口宽度必须是非负整数，留空可自动选宽。'],
-    ['invalid drawn ramp endpoints','坡口缺少完整的起点、终点或宽度。'],
-    ['no free shoulder for drawn ramp','坡口端点附近没有安放坡翼的空间，请将端点沿崖线移开几格。'],
+    ['no dry cliff for drawn ramp','悬崖斜坡附近没有可用的陆崖，请移到相差一级的陆地交界。'],
+    ['drawn ramp width conflicts','这里已有不同宽度的通道，请改为自动宽度，或将悬崖斜坡移开。'],
+    ['invalid drawn ramp width','悬崖斜坡宽度必须是非负整数，留空可自动选宽。'],
+    ['invalid drawn ramp endpoints','悬崖斜坡缺少完整的起点、终点或宽度。'],
+    ['no free shoulder for drawn ramp','悬崖斜坡端点附近没有安放坡翼的空间，请将端点沿崖线移开几格。'],
     ['drawn ramp overlaps','坡面与其他通道或岸边重叠，请把端点拖到空旷处。'],
-    ['drawn circuit requires','整圈坡面需要一条完整的陆崖，请让两端避开水岸和地图边界。'],
-    ['ramp outside map','坡口需要落在地图内的陆崖上。'],
+    ['drawn circuit requires','整圈悬崖斜坡需要一条完整的陆崖，请让两端避开水岸和地图边界。'],
+    ['ramp outside map','悬崖斜坡需要落在地图内的陆崖上。'],
     ['drawn slope meets adjacent tier','两级悬崖在标记处靠得太近，坡面无法落地。请在这里拉开两条崖线。'],
-    ['drawn slope landing mismatch','标记处的坡面和相邻地形接不上，请调整附近的崖线或坡口端点。'],
+    ['drawn slope landing mismatch','标记处的坡面和相邻地形接不上，请调整附近的崖线或悬崖斜坡端点。'],
     ['reserved port approach','标记处需要给相邻通道留出接入空间，请调整附近的崖线或路口。'],
-    ['no landing space for drawn ramp','坡口两侧没有可连通的落脚点，请检查相邻台地、岸线和道路。'],
+    ['no landing space for drawn ramp','悬崖斜坡两侧没有可连通的落脚点，请检查相邻台地、岸线和道路。'],
     ['road outside map','这条路完全在图框外。道路可以出图，请让其中一段经过地图。'],
     ['unreachable bridge route','跨水道路的两端在可玩范围内无法连通。请检查标记处的道路及通往桥头的路段。'],
-    ['unreachable bridge landing','跨水道路有一处桥头无法到达，请检查标记附近的岸线和坡口。'],
+    ['unreachable bridge landing','跨水道路有一处桥头无法到达，请检查标记附近的岸线和悬崖斜坡。'],
     ['blocked bridge landing','这处桥头没有可通行的落脚点，请把过水段移到较平坦的岸边。'],
     ['insufficient bridge saving','这段桥绕行距离太短，未达到架桥条件。请调整过河位置。'],
     ['no compatible road junction','这里放不下路口，请把交点移到直路段，并让两侧留出接入空间。'],
@@ -1017,9 +1017,9 @@ function reportError(message) {
   const rods=message.match(/ore pillars at .*?requested (\d+) fitted (\d+)/);
   const reason=rods?' 需要 '+rods[1]+' 根矿柱，当前可以放 '+rods[2]+' 根。每根周围须留 8 格同种矿石。':
     message.includes('ore pillars block access')?' 矿柱会堵住通道，请移动矿区或减少矿柱。':
-    unreachable?' 有 '+unreachable[1]+' 格空地，但出生点无法走到这里。请检查坡口或过水通道。':
+    unreachable?' 有 '+unreachable[1]+' 格空地，但出生点无法走到这里。请检查悬崖斜坡或过水通道。':
     shortage?' 需要 '+shortage[1]+' 格相连且可达的空地，当前可用 '+shortage[2]+' 格。':
-    message.includes('no walkable descent')?' 所在高地没有可通行的下坡通道。请检查坡口或连通性。':
+    message.includes('no walkable descent')?' 所在高地没有可通行的下坡通道。请检查悬崖斜坡或连通性。':
     message.includes('no visible buildable 6x6')?' 周围缺少连续可见的 6×6 可建造平地。':
     message.includes('on water')?' 位于水面，请移到陆地。':
     message.includes('overlaps')?' 与其他指定对象重叠，请移开。':
@@ -1036,7 +1036,7 @@ function reportError(message) {
     if(inside(position)) {
       problem=position;
       const anchorOnly=locations.length===1&&message.includes('no landing space for drawn ramp');
-      where=(anchorOnly?' 坡口定位格 (':' 地图格 (')+at.join(', ')+')';
+      where=(anchorOnly?' 悬崖斜坡定位格 (':' 地图格 (')+at.join(', ')+')';
       $('locate').hidden=false;
     }
   }
@@ -1205,7 +1205,7 @@ $('newForm').onsubmit=async e=>{
     replace({...design,name:templates[id][0]},id==='river'?roadOptions:baseOptions);
     status(id==='gameplay'?'已载入 1 对 7 守城。选择玩法对象可查看编号、矿量或建筑数量。':
       id==='waterfall'?'一块一级台地和两片水域。上游水位为一级，下游为海平面。两片水域沿台地直边相接，可直接生成瀑布。':
-      id==='valley'?'点选崖边坡口可拖动。按 N 调整弯道。生成时会在两片水之间规划分流，在道路交点安排路口。':
+      id==='valley'?'点选悬崖斜坡可拖动。按 N 调整弯道。生成时会在两片水之间规划分流，在道路交点安排路口。':
       id==='river'?'已载入双级瀑布。规划时会自动处理公路、小路和桥头。':'已载入示例，可编辑地形或更换种子。');
     $('editPanel').parentElement.scrollTop=0;
   } catch(err) {notify(err.message);}
@@ -1241,7 +1241,7 @@ async function load(file) {
       if(!design) throw Error('无法识别地形格式。');
       replace({...design,name},baseOptions);
       const message=design.legacyOreValue?'已忽略旧稿圈选矿区的目标价值，改按范围铺矿。原文件未改动。':design.limitedLevels?'高于三级的地形已按三级载入，原文件未改动。':
-        design.joinedRamps?'已将相邻的自动坡口合并为宽坡口，原文件未改动。':
+        design.joinedRamps?'已合并相邻的自动宽度悬崖斜坡，原文件未改动。':
         design.shapes.some(s=>roadType(s.type))?'道路可延伸到图框外，按 N 调整节点。':'按 N 调整轮廓节点。';
       status('已打开 '+file.name+'。'+message);
       if(design.limitedLevels||design.legacyOreValue) notify(message);

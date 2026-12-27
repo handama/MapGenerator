@@ -129,6 +129,7 @@ struct RouteTrip {
     std::array<Point,2> goals;
     std::size_t order; // directed station before cuts, reference order afterwards
     bool reverse; // enters at the last physical mouth
+    bool drawn=false;
 };
 
 // first is measured from this route's own start, in its travel direction.
@@ -339,7 +340,7 @@ public:
     bool HasProposals() const { return !proposals_.empty(); }
     void AttachBranches(const MapDomain& domain,std::span<const PathFixture> fixtures);
     bool Withdraw(std::size_t route);
-    std::vector<RouteTrip> PassageGoals(const MapDomain& domain,std::size_t node) const;
+    std::vector<RouteTrip> PassageGoals(const MapDomain& domain,std::size_t node,bool drawnOnly=false) const;
     void Confirm(const HeightField& ground,std::span<const MapCell> committed={}) const;
     std::vector<PathStamp> FixedNodes(std::size_t firstSection=0) const;
     void DeclareNodes(MapDomain& map) const;

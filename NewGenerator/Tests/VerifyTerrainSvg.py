@@ -268,6 +268,20 @@ def outside_coast(args):
     require(len(actual) == 1 and actual == waters(reference), 'closing the coast outside changed in-map water')
 
 
+def hand_drawn_bridge(args):
+    design = ROOT / 'NewGenerator/Tests/Fixtures/DrawnShortBridge.terrain.svg'
+    generate(args, 'drawn-preview', design, '--start-area', '800', stop='--plan-only')
+    case = generate(args, 'drawn-bridge', design, '--start-area', '800')
+    for stage in ('planned-ground-travel', 'ground-travel'):
+        trip, = [r for r in rows(case / 'stages', stage)
+                 if (r['from-x'], r['from-y'], r['to-x'], r['to-y']) == ('153', '161', '175', '161')]
+        require(trip['result'] == 'required' and int(trip['with']) == 22,
+                f'{case}: missing drawn crossing in {stage}')
+        if stage == 'planned-ground-travel':
+            require(int(trip['without']) == 26, 'lost four-cell saving regression')
+    verify_case(args, case, None, None)
+
+
 def hand_drawn_fall(args):
     # One plateau and two overlapping pools. No native pieces or hints.
     case = generate(args, 'waterfall', EXAMPLES / 'waterfall.terrain.svg')
@@ -286,6 +300,7 @@ def run(args):
     args.frames = native_water_frames(args.ini, args.tiles)[-1](with_paths=True)
     outside_coast(args)
     hand_drawn_fall(args)
+    hand_drawn_bridge(args)
     files = ({key: args.maps / spec[0] for key, spec in CASES.items()} if args.maps else
              {key: EXAMPLES / (key + '.terrain.svg') for key in ('river', 'islands')})
     for key, source in files.items():

@@ -741,7 +741,7 @@ std::vector<BridgeTravel> PathGraph::RequiredTravel(const MapDomain& domain,std:
             if (use==route.end()) continue;
             const auto offset=use->reverse ? part.Guide().size()-a.station : a.station;
             trip.routes.push_back({id,originals_[id].TravelGoals(domain),use->first+offset,
-                use->reverse!=(a.from==link.span.last)});
+                use->reverse!=(a.from==link.span.last),originals_[id].drawn_});
         }
     }
     for (const auto& [faces,item] : grades) ramps.push_back(std::get<PlannedRamp>(item->piece));
