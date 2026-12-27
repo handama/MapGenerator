@@ -178,8 +178,8 @@ struct WaterPlan {
     std::vector<Contour> dropIslands;
     std::vector<PrimaryIsland> primary;
     StartPlan settlement;
-    // An orbit of four or more homes cut by one lower-order river
-    // cannot preserve its walk relations on disconnected banks.
+    // A single river may cut across the order of the home sectors.
+    // The bank survey checks whether the actual cut preserves them.
     bool NeedsBankLink(const MapDomain& map) const {
         return map.symmetry.order>2 && primary.empty() && regions.size()==1 &&
             regions.front().kind==WaterKind::River && regions.front().openMouths.size()>=2;

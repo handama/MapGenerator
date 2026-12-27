@@ -77,6 +77,34 @@ static BankNetwork MainlandBanks(const MapDomain& map,std::span<const LakeIsland
     return network;
 }
 
+// Below the mainland threshold a river forces a link only when its
+// cut would change the walking relation between corresponding homes.
+// Certify the entire partition, including trips between distinct roles.
+// If any bank or home is unaccounted for, keep the obligation.
+static bool CarriesHomeOrder(const MapDomain& map,const WaterPlan& water,const BankNetwork& banks)
+{
+    const auto& homes=water.settlement.slots;
+    const int order=map.symmetry.order;
+    if (order<=2 || homes.empty() || homes.size()%order || banks.land.size()<2) return false;
+    std::vector<int> at;
+    for (const auto& home:homes) {
+        const auto i=std::ranges::find_if(banks.land,[&](const auto& bank) {return Covers(bank,home.target);});
+        if (i==banks.land.end()) return false;
+        at.push_back(int(i-banks.land.begin()));
+    }
+    std::vector<int> peer(banks.land.size(),-1);
+    const auto step=homes.size()/order;
+    for (std::size_t i=0;i<at.size();++i) {
+        const auto next=at[(i+step)%at.size()];
+        auto& other=peer[at[i]];
+        if (other>=0 && other!=next) return false;
+        other=next;
+    }
+    // A cyclic shift is onto. With every bank represented, a single
+    // image for each bank therefore implies a permutation of the banks.
+    return std::ranges::find(peer,-1)==peer.end();
+}
+
 BankNetwork BankNetwork::Survey(const MapDomain& map,const WaterPlan& water,
     const std::function<BoundarySurfaceCell(Point)>& surface,Coast coast)
 {
@@ -95,7 +123,9 @@ BankNetwork BankNetwork::Survey(const MapDomain& map,const WaterPlan& water,
                 terminals.push_back(span.b);
             }
         }
-        return MainlandBanks(map,water.islands,surface,coast,terminals);
+        auto banks=MainlandBanks(map,water.islands,surface,coast,terminals);
+        if (!Connectivity::Main(water.settlement.connectivity) && CarriesHomeOrder(map,water,banks)) return {};
+        return banks;
     }
     return network;
 }
