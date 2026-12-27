@@ -763,7 +763,9 @@ $('waterLevel').onchange=()=>{
 };
 $('clearStarts').onclick=()=>{remember();doc.starts=[];draw();};
 $('players').onchange=()=>{
-  remember();doc.players=+$('players').value;doc.starts=[];draw();
+  const before=checkpoint();
+  doc.players=+$('players').value;doc.starts=[];
+  remember(before);draw();
 };
 $('roll').onclick=()=>{
   $('seed').value=crypto.getRandomValues(new Uint32Array(1))[0];invalidate();controls();
