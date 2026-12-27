@@ -23,6 +23,9 @@ if __name__ == '__main__':
             ('BankOpening', None, False),
             ('IslandOrbit', 'RegionalPlan', False),
             ('FrameClearance', None, False),
+            ('SplitReturn', None, False),
+            ('ShoreSetback', None, True),
+            ('CorridorSurvey', 'RoadLayout', True),
             ('ProjectedRamp', 'RampPlan', True),
             ('LandingPlane', 'ContourSolver', True)):
         source = (src / 'Tests' / f'{case}Cases.cpp').read_text(encoding='utf-8-sig')

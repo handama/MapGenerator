@@ -2076,6 +2076,7 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     };
     work.approaches.Filter(live);
     std::vector<const std::vector<Point>*> options;
+    std::vector<const FixedPortSeats*> aprons;
     const auto reserve=[&](const FixedPortSeats& seat,std::optional<std::size_t> id) {
         options.clear();
         for (std::size_t a=0;a<seat.footprints.size();++a) {
@@ -2085,8 +2086,10 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
             for (auto q : option) if (!claims[ground.Index(q)]) claims[ground.Index(q)]=1;
         }
         if (options.empty()) return;
-        if (seat.flatSide && ground.Contains(*seat.flatSide) && !(profile_ && profile_->needsFlatApron))
+        if (seat.flatSide && ground.Contains(*seat.flatSide) && !(profile_ && profile_->needsFlatApron)) {
             claims[ground.Index(*seat.flatSide)]=2;
+            if (profile_ && seat.contour<work.contours.size()) aprons.push_back(&seat);
+        }
         for (auto q : *options.front()) if (std::ranges::all_of(options,[&](const auto* option) {
             return std::ranges::find(*option,q)!=option->end();
         })) {
@@ -2179,6 +2182,34 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     };
     const BoundaryFrameLookup frameAt=edit.remainingFrames ? edit.remainingFrames
         : BoundaryFrameLookup{[&](Point p) { return work.FrameAt(p); }};
+    // The footprint guard does not see the adjoining dry row. When
+    // a candidate reaches that row, check the actual first mates with
+    // the same contact rule they will see when this arm is settled.
+    // The test may keep any legal mate. No shoulder is reserved.
+    const auto leavesApron=[&](const FixedPortSeats& seat,const CliffShape& shape,Point origin) {
+        const auto& curve=work.contours[seat.contour];
+        const auto& bank=ProfileFor(curve);
+        const auto withCurrent=[&](Point p) {
+            const auto part=std::ranges::find(shape.frames,p-origin,&CliffFrame::offset);
+            return part==shape.frames.end() ? frameAt(p)
+                : BoundaryFrameClaim{&*part,id_,-1,&shape,&work.contours[id_]};
+        };
+        for (bool entering : {true,false}) {
+            const auto& turns=entering ? catalog.Entering(seat.port,bank.family) : catalog.Leaving(seat.port,bank.family);
+            for (const auto& turn : turns) {
+                const auto& mate=catalog.Shape(turn.shape);
+                const auto at=seat.port.cell-mate.ports[entering ? turn.entry : turn.entry^1].cell;
+                if (!mate.VisiblePorts(ground,at)) continue;
+                if (std::ranges::any_of(mate.frames,[&](const auto& f) {
+                    const auto p=at+f.offset;
+                    return ground.Contains(p) && withCurrent(p).frame;
+                })) continue;
+                if (!AttachNativeFrame(ground,catalog,work.fixed,bank,mate,at,curve.low,withCurrent).conflict)
+                    return true;
+            }
+        }
+        return false;
+    };
     // Attachment is a property of this placement and the retained
     // frames of this window. Evaluate it lazily on a selected prefix,
     // or on the reach graph when opening an obstructed interval. A
@@ -2244,6 +2275,9 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                     firstFixed=p;
                 return reject("occupied native frame",p);
             }
+            if (claims[i]==2) for (const auto* seat:aprons)
+                if (seat->flatSide==p && !leavesApron(*seat,shape,origin))
+                    return reject("unjoined socket apron",p);
             const int displacement=deviation(p);
             if (anchor && displacement>CliffPortApproach) return reject("outside exchange window",p);
             value.distance+=displacement;
@@ -5992,6 +6026,19 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
             const NativeContact contact{item.piece,item.cell,item.contour};
             IncludeContacts(passageContacts,std::span<const NativeContact>(&contact,1));
         }
+        // A candidate can close the last walk cell while a different
+        // prefix hits the wall immediately across that cell. A cut alone
+        // is not evidence against the wall. Require an actual collision
+        // from this window and the same live owner at that contact.
+        if (passageContacts.empty() && !obstruction.passageWitnesses.empty()) {
+            std::set<Point> fringe;
+            for (const auto& witness:obstruction.passageWitnesses)
+                for (auto p:witness.cut) for (auto step:Direction) fringe.insert(p+step);
+            for (const auto& hit:obstruction.contacts)
+                if (fringe.contains(hit.cell) && ground.Contains(hit.cell) &&
+                    owners[ground.Index(hit.cell)]==hit.piece)
+                    passageContacts.push_back(hit);
+        }
         // An unseatable provisional joint can hide the obstacle. Release
         // against the first interval that actually encountered it.
         const auto failedEnd=next;
@@ -6031,7 +6078,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
             })) break;
             auto extra=source;
             extra.insert(extra.end(),adjacent.begin(),adjacent.end());
-            const auto both=LocateObstruction(work,runs,initial,{ground,extra},{},obstruction.primary);
+            const auto both=LocateObstruction(work,runs,initial,{ground,extra},{},contactPrimary);
             if (!both || both->run!=neighbor->run || both->first>neighbor->first || both->past<neighbor->past) break;
             source=std::move(extra);
             neighbor=both;

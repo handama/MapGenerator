@@ -297,6 +297,23 @@ bool HasFlatApron(const MapDomain& ground,const CliffRules& rules,const TerrainD
     return true;
 }
 
+// A road can step one cell away from the bank when the landing
+// and its turn still fit on that side. A retained cliff or a fixed
+// mouth backing the turn removes that freedom. Inspect only the
+// actual frames, without attributing material to a planning guide.
+static bool RoomBehindRoad(const MapDomain& ground,const TerrainDraft& fixed,
+    Point station,Point away,const BoundaryFrameLookup& settled)
+{
+    const auto center=station+away;
+    for (int y=-FlatApronReach;y<=FlatApronReach;++y)
+        for (int x=-FlatApronReach;x<=FlatApronReach;++x) {
+            const auto at=center+Point{x,y};
+            if (!ground.Contains(at) || fixed.keyFrames[ground.Index(at)] ||
+                (settled && settled(at).frame)) return false;
+        }
+    return true;
+}
+
 // Invoked on a concrete placed prefix. A margin may be shared by
 // compatible native frames. Conflict reports the actual blocking
 // frame so a withdrawal can release both the owner and its margin.
@@ -340,7 +357,8 @@ FrameAttachment AttachNativeFrame(const MapDomain& ground,const CliffRules& rule
                     contact!=TerrainDraft::ApronConflict::Flexible && !face) continue;
                 if (contact!=TerrainDraft::ApronConflict::None) {
                     if (contact==TerrainDraft::ApronConflict::FaceOrCorner &&
-                        !BehindNativeFace(ground,fixed,p,datum+frame.elevation,settled,datum)) return {p};
+                        !BehindNativeFace(ground,fixed,p,datum+frame.elevation,settled,datum) &&
+                        !RoomBehindRoad(ground,fixed,p,{dx,dy},settled)) return {p};
                     result.competes=true;
                     if (competing) competing->insert(p);
                 }

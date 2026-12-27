@@ -4,6 +4,32 @@
 using namespace NewGenerator;
 
 namespace {
+// Independent return bends leave unbroken shoulders along both sector
+// edges. Measure signed distances in world space after displacement.
+void ReturnBend(int order,double heading,double width,double phase,double waist,double radius)
+{
+    const auto normal=Polar(heading),side=normal.Side();
+    const double sector=Pi/order;
+    const auto wave=[&](double t) {
+        const auto turn=std::hypot(t,6.)-6.;
+        return normal*(waist+turn*.82+3.*std::sin(.31*t+phase))+side*t;
+    };
+    constexpr int reach=32;
+    const auto move=ReturnBendOffset(sector,width,reach,radius,normal,wave);
+    const double room=std::max(2.,width*.5)+std::hypot(ShoreClearance+.5,ShoreClearance+.5)+1.;
+    double slack=1.e6;
+    for (int i=-2*reach;i<=2*reach;++i) {
+        const auto p=wave(i*.5)+normal*move;
+        slack=std::min(slack,Dot(p,normal)-radius-room);
+        for (int sign:{-1,1}) {
+            const auto border=Polar(heading+sign*sector);
+            slack=std::min(slack,sign*(p.x*border.y-p.y*border.x)-room);
+        }
+    }
+    if (!std::isfinite(move) || move<0 || slack< -1.e-8 || (move>0 && slack>1.e-8))
+        throw std::runtime_error("missing shoulder or unnecessary translation");
+}
+
 void Islets(int players,int order,int rings,int offset,bool broken)
 {
     HeightField map(160,160);
@@ -49,5 +75,15 @@ int main()
             }
         }
     std::cout<<"islet orbits "<<passed<<" passed, "<<failed<<" failed\n";
+    int complete=0;
+    for (int order:{4,6,8}) for (double angle:{0.,Pi/4,1.38,3.19})
+        for (double width:{3.,7.,14.}) for (double phase:{0.,1.3,2.6,5.1})
+            for (double waist:{9.,36.,115.}) for (double inside:{0.,21.}) {
+                try {ReturnBend(order,angle,width,phase,waist,inside);++complete;}
+                catch (const std::exception& e) {
+                    if (++failed<=4) std::cout<<"FAIL bend "<<order<<" "<<angle<<" "<<e.what()<<'\n';
+                }
+            }
+    std::cout<<"return bends "<<complete<<" passed\n";
     return failed!=0;
 }

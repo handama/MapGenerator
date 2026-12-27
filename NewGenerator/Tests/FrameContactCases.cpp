@@ -8,7 +8,7 @@
 using namespace NewGenerator;
 
 namespace {
-void Frame(int width,int height,int offset,int angle,int reach)
+void Frame(int width,int height,int offset,int angle,int reach,bool nested)
 {
     HeightField map(width,height);
     const int sum=width+height;
@@ -25,7 +25,7 @@ void Frame(int width,int height,int offset,int angle,int reach)
         if (map.Contains(p)) top.insert(p);
     }
     const auto initial=top.size();
-    for (auto p:TangentFrameTips(map,[&](Point q){return top.contains(q);})) top.erase(p);
+    for (auto p:TangentFrameTips(map,[&](Point q){return top.contains(q);},nested)) top.erase(p);
     std::vector<RegionSpan> spans;
     for (auto p:top) spans.push_back({p.y,p.x,p.x+1});
     const auto rings=OutlineRegionSpans(UnionRegionSpans(std::move(spans)),true);
@@ -159,8 +159,8 @@ int main()
 {
     int passed=0,missed=0;
     for (int width:{96,121}) for (int height:{92,111}) for (int offset:{-12,0,13})
-        for (int angle=0;angle<4;++angle) for (int reach:{0,3,8}) {
-            try {Frame(width,height,offset,angle,reach);++passed;}
+        for (int angle=0;angle<4;++angle) for (int reach:{0,3,8}) for (bool nested:{false,true}) {
+            try {Frame(width,height,offset,angle,reach,nested);++passed;}
             catch (const std::exception& e) {
                 ++missed;
                 std::cout<<"FAIL frame "<<width<<"x"<<height<<" offset "<<offset<<" turn "<<angle

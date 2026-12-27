@@ -903,12 +903,15 @@ public:
             // existing lip clearance through the last approach as well.
             // Nested shelves already have an inset from their parent.
             // Transferring the lower lip there would split short upper arcs.
-            if (open && !parent && action.Exact() && action.order>1 && !station.empty()) {
-                for (std::size_t i=0;i<count_;++i)
+            if (open && action.Exact() && action.order>1 && !station.empty()) {
+                if (!parent) for (std::size_t i=0;i<count_;++i)
                     if (!shape[station[i]]) shape[i]=0;
                 if (pitch_==1) {
                     const auto high=[&](Point p){return Has(shape,p-origin);};
-                    for (auto p:TangentFrameTips(map,high)) shape[Index(p-origin)]=0;
+                    // A single tangent corner still splits an upper
+                    // rim. Retract just the tip on a nested shelf,
+                    // leaving its own open lips independent of the base.
+                    for (auto p:TangentFrameTips(map,high,parent!=nullptr)) shape[Index(p-origin)]=0;
                 }
             }
             if (open && !parent && pitch_==1) {

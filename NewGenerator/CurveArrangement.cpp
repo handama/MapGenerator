@@ -483,6 +483,7 @@ void CurveArrangement::IndexWitnesses(const MapDomain& domain)
     // the outer arc from a shortcut through the bounded face. Use one
     // geometric representative of each such face for this edit only.
     std::map<std::pair<Point,Point>,std::vector<Id>> bundles;
+    std::map<std::pair<Id,Id>,unsigned> contacts;
     for (Id i=0;i<paths_.size();++i) if (kinds_[i]==Kind::Open && !Path(i).empty()) {
         const auto a=Edge(Path(i).front()).Start(),b=Edge(Path(i).back()).End();
         // Two degree-two cuts only subdivide one ring. Treating the
@@ -490,6 +491,15 @@ void CurveArrangement::IndexWitnesses(const MapDomain& domain)
         if (a==b || Ends(a).size()<2 || Ends(b).size()<2 ||
             (Ends(a).size()==2 && Ends(b).size()==2)) continue;
         bundles[std::minmax(a,b)].push_back(i);
+        // Another junction can split either side of a return. The two
+        // arms no longer have the same endpoints, but can still bound
+        // the very same pair of faces. A shortcut around the opposite
+        // side inverts the entire island without crossing another arm.
+        if (Ends(a).size()>2 && Ends(b).size()>2) {
+            const auto h=Path(i).front();
+            const auto left=Half(h).face,right=Half(Twin(h)).face;
+            if (left && right && left!=right) ++contacts[std::minmax(left,right)];
+        }
     }
     std::set<Id> lenses;
     for (const auto& [ends,arms] : bundles) if (arms.size()>1) {
@@ -500,6 +510,10 @@ void CurveArrangement::IndexWitnesses(const MapDomain& domain)
             if (left!=right) { ++common[left]; ++common[right]; }
         }
         for (const auto& [face,count] : common) if (face && count>=2) lenses.insert(face);
+    }
+    for (const auto& [pair,count] : contacts) if (count>1) {
+        lenses.insert(pair.first);
+        lenses.insert(pair.second);
     }
     if (!lenses.empty()) {
         std::map<Id,std::vector<RegionSpan>> rows;

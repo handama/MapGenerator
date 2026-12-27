@@ -10,7 +10,7 @@ namespace NewGenerator
 // isolated tip, with a complete inward corner and no adjacent frontage.
 // The first dry neighbour on the low side must also clear the frame,
 // otherwise ExposeBoundaryContacts splits it again at final clearance.
-inline std::vector<Point> TangentFrameTips(const MapDomain& map,const auto& high)
+inline std::vector<Point> TangentFrameTips(const MapDomain& map,const auto& high,bool isolatedOnly=false)
 {
     std::vector<Point> tips;
     for (int y=1;y<map.Extent();++y) {
@@ -25,7 +25,7 @@ inline std::vector<Point> TangentFrameTips(const MapDomain& map,const auto& high
                 // The exposed ends of two different lips can meet at
                 // one vertex. Open their low notch through the border,
                 // including its images on the longer diagonal.
-                if (map.Contains(p+a-b) && high(p+a-b) && !high(p+a) && !high(p+a+a+b)) {
+                if (!isolatedOnly && map.Contains(p+a-b) && high(p+a-b) && !high(p+a) && !high(p+a+a+b)) {
                     for (int i=0;i<map.symmetry.order;++i) for (auto at:{p,p+a-b}) {
                         const auto q=map.symmetry.Map(at,i);
                         if (map.Contains(q) && high(q)) tips.push_back(q);
@@ -41,6 +41,7 @@ inline std::vector<Point> TangentFrameTips(const MapDomain& map,const auto& high
             }
         }
     }
+    if (isolatedOnly) return tips;
     // A short edge interval meeting the vertex of the diamond may
     // otherwise slide onto another side after a turn. Keep only the
     // common lip within the corner, leaving the interior shoulders free.

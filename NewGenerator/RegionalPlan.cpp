@@ -852,6 +852,15 @@ struct Drawing {
         }
     }
 
+    // A complete turn of the banks may comprise several player sectors.
+    std::optional<HeightField> WaterSurveyFrame(int order) const {
+        if (!action.Enabled() || order>=n) return {};
+        HeightField frame(map.Width(),map.Height(),0);
+        frame.symmetry={order==2 ? MapSymmetry::Transform::Center :
+            MapSymmetry::Transform::Rotate,order,action.sum,action.center};
+        return frame;
+    }
+
     // Grow two halves from each interior station until they cross the
     // frame. The frame clips the curve, it does not choose its heading
     // or require the two contacts to be on opposite edges.
@@ -1036,6 +1045,18 @@ struct Drawing {
             return line.layer==FreeComposition::Stream || line.layer==FreeComposition::Bar;
         });
         auto systems=MergeRiverPaths(map,std::move(paths));
+        // Wide through systems can divide the playable land just like
+        // an open basin. Survey their complete banks together before
+        // shaping any one river. Districts are fitted to the resulting
+        // curves, so there are no fixed home sites at this point.
+        Rows landings;
+        if (Connectivity::Main(water.settlement.connectivity)) {
+            std::vector<ContactPlanner::Face> faces;
+            for (auto& body:systems) faces.push_back({std::move(body.rims),-1});
+            const auto waterFrame=WaterSurveyFrame(art.waterOrder);
+            water.approaches=PlanMainlandLandings(waterFrame ? *waterFrame : map,faces,landings,{});
+            for (std::size_t k=0;k<systems.size();++k) systems[k].rims=std::move(faces[k].rims);
+        }
         // Keep macro edits out of the other rivers' actual shoulders.
         // Recompute the clearance of each accepted body from its new rims.
         const auto shoulder=[&](const WaterBody& body) {
@@ -1047,10 +1068,11 @@ struct Drawing {
         for (auto& river:systems) {
             const auto start=river.course.front();
             const auto current=water.regions.size();
-            Rows reserved;
+            Rows reserved=landings;
             for (std::size_t j=0;j<margins.size();++j) if (j!=current)
                 reserved.insert(reserved.end(),margins[j].begin(),margins[j].end());
             std::string issue;
+            if (!landings.empty() && margins.size()>1) reserved=UnionRegionSpans(std::move(reserved));
             if (!PlanBody(map,water,std::move(river),reserved,&issue))
                 return Reject("river network "+issue,start);
             const auto& body=water.regions.back();
@@ -3941,12 +3963,7 @@ struct Drawing {
             water.target>=reachArea+n*bankSpan*bankSpan ? reachArea : 0;
         // Only the water contour survey uses the subgroup. All dry
         // clearance disks and later structural surveys keep the full orbit.
-        std::optional<HeightField> waterFrame;
-        if (art.waterOrder<n) {
-            auto& frame=waterFrame.emplace(map.Width(),map.Height(),0);
-            frame.symmetry={art.waterOrder==2 ? MapSymmetry::Transform::Center :
-                MapSymmetry::Transform::Rotate,art.waterOrder,action.sum,action.center};
-        }
+        const auto waterFrame=WaterSurveyFrame(art.waterOrder);
         auto lakes=art.Boundaries(waterFrame ? *waterFrame : map,seed^0x77617472u,water.target-allowance,true,0,eligible);
         if (lakes.empty()) {
             const auto& s=art.surveys.back();

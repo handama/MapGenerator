@@ -210,6 +210,9 @@ struct Survey {
             const auto prior=i==lo ? face : At(c.At(i-1));
             const bool crossing=face!=prior;
             Support state=std::ranges::find(overHome,i)!=overHome.end() ? Occupied : Direct;
+            // A dry through segment fixes every landing along its length.
+            // A bridge deck, in contrast, can cross a retained water cell.
+            if (!face.waterOwner && NearRetainedEndpoint(p,half)) state=Occupied;
             if (crossing && !face.waterOwner && !prior.waterOwner && face.level!=prior.level && !held.body.empty()) {
                 const bool down=prior.level>face.level;
                 const int forward=c.axis ? 1 : 2;
@@ -238,15 +241,17 @@ struct Survey {
         }
         return events.Query(a,b);
     }
-    bool LevelGround(Point p,int margin,bool clip=false) const {
-        if (!map.Contains(p) || At(p).waterOwner) return false;
+    bool NearRetainedEndpoint(Point p,int margin) const {
         // A movable bank can yield. At a retained wet endpoint the
         // outer lane, the flat apron and the dry shore face must all
         // fit before the first cell that must remain water.
         const int setback=std::max(margin+FlatApronReach,half+FlatApronReach+1);
-        if (std::ranges::any_of(retainedWater,[&](Point q) {
+        return std::ranges::any_of(retainedWater,[&](Point q) {
             return std::max(std::abs(p.x-q.x),std::abs(p.y-q.y))<=setback;
-        })) return false;
+        });
+    }
+    bool LevelGround(Point p,int margin,bool clip=false) const {
+        if (!map.Contains(p) || At(p).waterOwner || NearRetainedEndpoint(p,margin)) return false;
         const auto center=At(p);
         for (int y=-margin;y<=margin;++y) for (int x=-margin;x<=margin;++x) {
             const auto q=p+Point{x,y};
@@ -2631,8 +2636,14 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
             std::vector<Corridor> corridors;
             for (int t=1;t<extent-1;++t) {
                 const auto [lo,hi]=map.AxisRange(t);
-                if (hi-lo<16 || (!localIslands && !survey.Central(t) &&
-                    !islands.ServesLand(axis,t))) continue;
+                if (hi-lo<16) continue;
+                // An edge-to-edge trunk divides the map. A feeder ending
+                // on the island only needs a usable junction with the
+                // existing network. Its axis can be outside the central
+                // band, just as when the plan has only local streets.
+                const bool transverse=localIslands || survey.Central(t) || islands.ServesLand(axis,t);
+                const bool feeder=!transverse && islandAxes && !chosen.empty();
+                if (!transverse && !feeder) continue;
                 if (std::ranges::any_of(chosen,[&](auto c){
                     return c.axis==axis && std::abs(c.lane-t)<=ParallelClearance+profile.lanes;
                 })) continue;
@@ -2699,7 +2710,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                         // Consider a useful interior highway in the same
                         // survey when a through route consumes a player's
                         // last shelf or the reserved bridge approaches.
-                        if (through) corridors.push_back(c);
+                        if (through && transverse) corridors.push_back(c);
                         continue;
                     }
                     int penalty=INT_MAX;
@@ -2795,8 +2806,9 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                 // island network. Independent coasts can have their own
                 // streets and edge-to-edge roads need no artificial tie.
                 const int contacts=islandAxes && a.interior && turn<0 ? islands.Contacts(a,chosen,linked) : 0;
-                if (islandAxes && !terrain.water.independentCoasts &&
-                    a.interior && !chosen.empty() && !linked) return;
+                if (islandAxes && a.interior && !chosen.empty() && !linked &&
+                    (!terrain.water.independentCoasts || (through && !survey.Central(a.lane) &&
+                        !islands.ServesLand(axis,a.lane)))) return;
                 if (a.grade && (support!=Survey::Direct || risk>=10000)) return;
                 if (n && risk>=10000) return;
                 for (const auto& [p,degree] : incidents) {

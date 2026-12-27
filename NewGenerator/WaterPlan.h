@@ -122,6 +122,20 @@ struct BankApproach {
     static constexpr int DryDepth(int highways) { return highways>=50 ? Setback+ArmRows : Apron; }
     bool Overlaps(Point first,Point last,int margin) const;
     static constexpr int SameReachSpacing=30;
+    // For parallel crossings of one bank pair, only the two extremes
+    // are needed to tell whether a proposed axis can keep a second
+    // independent crossing outside its spacing interval.
+    struct Frontage {
+        std::optional<int> first,last;
+        void Include(int lane) {
+            first=std::min(first.value_or(lane),lane);
+            last=std::max(last.value_or(lane),lane);
+        }
+        bool Divides(int lane) const {
+            return first && *last-*first>SameReachSpacing &&
+                lane-*first<=SameReachSpacing && *last-lane<=SameReachSpacing;
+        }
+    };
     static int Separation(Point a,Point b,Point p,Point q) {
         return std::max({0,p.x-b.x,a.x-q.x,p.y-b.y,a.y-q.y});
     }

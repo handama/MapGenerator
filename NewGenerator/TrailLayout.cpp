@@ -1496,6 +1496,32 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
             }
         return shortfall;
     };
+    // On a reach with a constrained shoulder, the cheapest first
+    // crossing can leave only a second site which seals a socket.
+    // Measure usable parallel frontage before committing either span.
+    using Reach=std::tuple<std::size_t,std::size_t,bool>;
+    const auto reachOf=[](const PathBridge& b) {
+        return Reach{b.banks.front().contour,b.banks.back().contour,b.span.AlongX()};
+    };
+    const auto laneOf=[](const BridgeSpan& s) {return s.AlongX() ? s.first.y : s.first.x;};
+    std::map<Reach,BankApproach::Frontage> usable;
+    if (remaining[0]>1) {
+        std::map<Reach,std::set<int>> clear;
+        for (const auto& site:candidates) if (site.crowded && !site.crossesSea && !site.bridge.span.elevated)
+            clear.try_emplace(reachOf(site.bridge));
+        for (const auto& site:candidates) if (!site.crowded && !site.crossesSea && !site.bridge.span.elevated) {
+            const auto& b=site.bridge;
+            auto found=clear.find(reachOf(b));
+            if (found!=clear.end() && !map.fixtures.All().PlacementConflict(map,b.Declaration(rules,map,surface)))
+                found->second.insert(laneOf(b.span));
+        }
+        // A lone axis squeezed between two shoulders cannot slide
+        // when a neighbouring reach claims a landing. Measure only
+        // axes with both lateral moves for this ranking preference.
+        for (const auto& [key,lanes]:clear) for (int lane:lanes)
+            if (lanes.contains(lane-1) && lanes.contains(lane+1))
+                usable[key].Include(lane);
+    }
     // Price each optional passage once, before adding any neighbouring
     // fixtures. The selected seats still have to fit at confirmation.
     std::vector<bool> highwayBanks(candidates.size());
@@ -1516,7 +1542,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
         // high bridges retain their slots and their separate quotas.
         struct Choice {
             int category;
-            bool flush,unserved;
+            bool crowded,divides,flush,unserved;
             int shortfall;
             PassageCost::Saving cost;
             std::size_t index;
@@ -1541,8 +1567,17 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
                 return crowdedTurn(candidates[i].bridge.span);
             }));
             const bool complete=std::ranges::all_of(group,[&](auto i){return highwayBanks[i];});
+            // Repricing after an accepted crossing must preserve the
+            // earlier socket survey. A short deck can shadow an entire
+            // turning lane of an already committed upper approach.
+            const bool crowded=std::ranges::any_of(group,[&](auto i){return candidates[i].crowded;});
+            const bool divides=fresh && remaining[0]>int(group.size()) && std::ranges::any_of(group,[&](auto i) {
+                const auto& b=candidates[i].bridge;
+                const auto found=usable.find(reachOf(b));
+                return found!=usable.end() && found->second.Divides(laneOf(b.span));
+            });
             channel.push_back({neededGroup(group) ? 0 : fresh ? 1 : 2,
-                shortfall==CliffPortApproach,!complete,shortfall,cost.rank,*it});
+                crowded,divides,shortfall==CliffPortApproach,!complete,shortfall,cost.rank,*it});
         }
         std::ranges::sort(channel);
         auto next=channel.begin();
