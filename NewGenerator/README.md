@@ -59,6 +59,8 @@ python -B -X utf8 NewGenerator/Tests/VerifyTerrainSketch.py Release/SketchCheck 
 python -B -X utf8 NewGenerator/Tests/VerifyTerrainSketch.py Release/TrailPreviews --tiles $tiles --trail-previews
 # 小路接小路，24 种方向组合和 4 种特殊接法均生成 YRM 并检查实际端口
 python -B -X utf8 NewGenerator/Tests/VerifyTerrainSketch.py Release/TrailTees --tiles $tiles --trail-tees
+# 弯道十字口原稿和 40 种分笔、相邻接入及贯通路口的 YRM 回读
+python -B -X utf8 NewGenerator/Tests/VerifyTerrainSketch.py Release/TrailCrossings --tiles $tiles --trail-crossings
 ```
 
 几何测试使用 Node.js 22.7 或更高版本。两个 Python 脚本各自需要新输出目录和独立地形检查器，缺少时先运行 `Tools/BuildConnectionCheck.ps1`。在独立工作树中可传 `--checker 主工作树/MapGenerator/Tools/CheckTerrain.py` 使用已有检查器。`VerifyTerrainSvg.py` 默认检查随附的三张样图、非法输入、独立高位湖、自动构图往返、种子差异、路口、阶段与存档。指定 `--maps 主工作树/MapGenerator/Release/Maps` 直接读取五张历史复杂规划图和一张零人引导图，额外核对带路网的双种子输出。

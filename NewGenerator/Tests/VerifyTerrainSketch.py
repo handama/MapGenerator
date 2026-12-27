@@ -216,6 +216,71 @@ def trail_tees(args, full=False):
     print(f'PASS {len(cases)} trail tee layouts')
 
 
+def trail_crossings(args, full=False):
+    def check(d, expected):
+        nodes = rows(d, 'confirmed-path-nodes')
+        joints = {r['node']: svg.point(r) for r in nodes if r['kind'] == 'junction'}
+        mouths = rows(d, 'confirmed-path-mouths')
+        require(Counter(joints.values()) == Counter(expected.keys()), f'{d}: misplaced joints {joints}')
+        for node, point in joints.items():
+            arms = [r for r in mouths if r['node'] == node]
+            require(Counter(r['kind'] for r in arms) == expected[point] and
+                    len(arms) == len({r['port'] for r in arms}) == len({r['section'] for r in arms}),
+                    f'{d}: missing or shared native mouth at {point}')
+        return nodes
+
+    # Two independent trail ends at the same station next to a bend.
+    # Check the entire design including the ramp and the off-map exit.
+    fixture = svg.ROOT / 'NewGenerator/Tests/Fixtures/BentCrossing.terrain.svg'
+    case = svg.generate(args, 'bent-crossing', fixture, '--terrain-wave', '50', '--connectivity', '35',
+                        '--ore', '40', '--roads', '0', '--highways', '0', '--slopes', '50', '--hills', '0',
+                        '--wetness', '50', '--veg', '50', '--surface-density', '45', '--tech', '0')
+    svg.verify_case(args, case, None, None)
+    svg.verify_mouths(case, 1)
+    verify_road_ports(case / 'stages')
+    nodes = check(case / 'stages', {(127, 56): {'trail': 4}, (158, 109): {'trail': 1, 'highway': 2}})
+    require({svg.point(r) for r in nodes if r['kind'] == 'stop'} == {(149, 86)} and
+            (109, 52) in {svg.point(r) for r in nodes if r['kind'] == 'exit'}, 'lost the outer trail ends')
+
+    # Test the same topology on orthogonal and diagonal native axes.
+    for a, b in [(1, 0), (0, 1), (1, 1), (1, -1)]:
+        def stroke(*points):
+            xy = ' '.join(f'{160+(a-b)*x-(a+b)*y},{119.5+(a+b)*x+(a-b)*y}' for x, y in points)
+            return f'<polyline data-type="trail" points="{xy}"/>'
+
+        trunk = stroke((-36, 0), (36, 0))
+        left, right = stroke((0, -36), (0, 0)), stroke((0, 0), (0, 36))
+        bend = stroke((-35, 0), (0, 0), (1, 0), (7, -5), (34, -12))
+        cases = {
+            'exact': (trunk, left, right),
+            'split': (stroke((-36, 0), (0, 0)), stroke((0, 0), (36, 0)), left, right),
+            'offset': (trunk, left, stroke((1, 0), (1, 36))),
+            'reverse': (stroke((36, 0), (-36, 0)), stroke((1, 36), (1, 0)), stroke((0, 0), (0, -36))),
+            'separate': (trunk, left, stroke((9, 0), (9, 36))),
+            'same-side': (trunk, left, stroke((9, 0), (9, -36))),
+            'oblique': (trunk, stroke((-30, -30), (0, 0)), stroke((0, 0), (30, 30))),
+            'curve': (bend, left, right),
+            'pass': (bend, stroke((0, -36), (0, 36))),
+            'skew': (trunk, stroke((-20, -30), (0, 0)), stroke((0, 0), (22, 28))),
+        }
+        for tag, lines in cases.items():
+            name = f'junction-{a}-{b}-{tag}'
+            d = args.out / name / 'stages'
+            design = drawing(args, name, *lines)
+            separate = tag in {'separate', 'same-side'}
+            if full:
+                case = svg.generate(args, name, design, '--hills', '0')
+                verify_roads(case, 6 if separate else 4, kinds={'trail'})
+            else:
+                svg.generate(args, name, design, '--hills', '0', '--stages', d, stop='--plan-only')
+            expected = {(140, 140): {'trail': 4}}
+            if separate:
+                expected = {(140, 140): {'trail': 3}, (140+9*a, 140+9*b): {'trail': 3}}
+            nodes = check(d, expected)
+            require(sum(r['kind'] == 'stop' for r in nodes) == 4, f'{name}: unbound or missing ends')
+    print('PASS bent crossing and 40 rotated junction layouts')
+
+
 def drawn_connections(args):
     fixtures = svg.ROOT / 'NewGenerator/Tests/Fixtures'
     # These are the sampled curves as saved by the editor. The second
@@ -807,6 +872,7 @@ def run(args):
     highway_junctions(args)
     drawn_connections(args)
     trail_tees(args)
+    trail_crossings(args)
     trail_grade(args)
     stacked_trail(args)
     double_trail(args)
@@ -848,8 +914,14 @@ if __name__ == '__main__':
     parser = svg.argument_parser(__doc__)
     parser.add_argument('--trail-previews', action='store_true', help='only run the multi-tier trail preview matrix')
     parser.add_argument('--trail-tees', action='store_true', help='generate and read back all 28 trail tee layouts')
+    parser.add_argument('--trail-crossings', action='store_true', help='read back the bent crossing and rotated junctions')
     args = parser.parse_args()
-    if args.trail_tees:
+    if args.trail_crossings:
+        args.out.mkdir(parents=True)
+        args.read = svg.native_catalog(args.ini, args.tiles)
+        args.frames = svg.native_water_frames(args.ini, args.tiles)[-1](with_paths=True)
+        trail_crossings(args, full=True)
+    elif args.trail_tees:
         args.out.mkdir(parents=True)
         trail_tees(args, full=True)
     elif args.trail_previews:

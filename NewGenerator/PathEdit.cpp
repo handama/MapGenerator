@@ -182,6 +182,17 @@ std::array<JointArm,2> IncidentArms(const PathCurve& path,std::optional<Point> a
 
 // Compare the original, independently projected junction with the existing
 // one in actual TMP cells. A nearby ray alone says nothing about overlap.
+std::optional<Point> JointOverlap(const MapDomain& domain,const PathEnd& a,const PathEnd& b)
+{
+    for (const auto& frame:a.fixed->frames) {
+        const auto at=a.Origin()+frame.offset;
+        const auto& existing=b.fixed->frames;
+        if (domain.Contains(at) && std::ranges::find(existing,at-b.Origin(),&CliffFrame::offset)!=existing.end())
+            return at;
+    }
+    return {};
+}
+
 std::optional<Point> JointOverlap(const MapDomain& domain,const PathCurve& original,const PathEnd& retained,
     const PathCurve& incoming,std::span<const PathFixture> fixtures)
 {
@@ -190,13 +201,7 @@ std::optional<Point> JointOverlap(const MapDomain& domain,const PathCurve& origi
     for (const auto& shape : fixtures) {
         const auto joins=BindMouths(shape,rays);
         if (joins.empty()) continue;
-        const auto origin=joins.front().Origin();
-        for (const auto& frame : shape.frames) {
-            const auto at=origin+frame.offset;
-            const auto& existing=retained.fixed->frames;
-            if (domain.Contains(at) && std::ranges::find(existing,at-retained.Origin(),&CliffFrame::offset)!=existing.end())
-                return at;
-        }
+        if (auto at=JointOverlap(domain,joins.front(),retained)) return at;
     }
     return {};
 }
@@ -568,8 +573,9 @@ void PathGraph::AlignDrawnCrossings(const TerrainPlan& terrain)
             if (!terrain.levels.Contains(p) || face(p)!=ground || (k && stations.at(p).size()!=1)) return {};
         }
         for (int sign:{-1,1}) {
-            const auto delta=g[i+sign*reach]-at;
-            if (std::abs(axis.x*delta.y-axis.y*delta.x)>reach-entry) return {};
+            // A sampled bend can need more stations than the original
+            // tail. The fixed window is spatial: keep its outer knot,
+            // allow a forward connection and check every new cell.
             const Point step{sign*axis.x,sign*axis.y};
             for (int k=1;k<=entry;++k) out.push_back(at+Point{k*step.x,k*step.y});
             const auto last=out.back(),tail=g[i+sign*reach]-last;
@@ -704,39 +710,45 @@ void PathGraph::BindStreetEnds(const TerrainPlan& terrain,std::span<const PathFi
         return false;
     };
     struct Stem { std::size_t slot; int end; };
-    const auto bind=[&](std::size_t hostSlot,Point at,std::span<const Stem> stems) {
-        auto& carrier=sections_[hostSlot];
-        const auto ground=face(at);
-        if (ground.waterOwner) return;
-        auto fixed=FixedNodes();
+    const auto armsAt=[&](const PathCurve* carrier,Point at,std::span<const Stem> stems) {
         std::vector<JointArm> arms;
-        const auto rays=IncidentArms(carrier,at);
         for (auto [slot,end]:stems) {
             const auto& line=sections_[slot];
-            int facing=line.Ends()[end].socket.facing^2;
-            // Like-family tee mouths are normal to a through axis. A
-            // rounded last step can point diagonally at two different
-            // ports. Retain its side, leaving both through ports free.
-            if (drawn && line.Profile().directions==8 && line.Profile().family==carrier.Profile().family &&
-                rays[0].ray.facing==(rays[1].ray.facing^2)) {
-                const auto reach=approach(line,end,at);
-                const int axis=rays[0].ray.facing;
-                const int normal=(axis&4)|((axis+1)&3);
+            arms.push_back(drawn ? JointArm{line,{at,line.Ends()[end].socket.facing^2,CliffPort::Center}}
+                                 : IncidentArms(line,at)[1-end]);
+        }
+        if (!carrier) return arms;
+        const auto rays=IncidentArms(*carrier,at);
+        // Use the approach rather than a single rounded step. Opposing
+        // stems share a center, independent of which stroke was first.
+        if (drawn && carrier->Profile().directions==8 && rays[0].ray.facing==(rays[1].ray.facing^2)) {
+            const int axis=rays[0].ray.facing,normal=(axis&4)|((axis+1)&3);
+            for (std::size_t i=0;i<stems.size();++i) {
+                auto& arm=arms[i];
+                if (arm.path.Profile().family!=carrier->Profile().family) continue;
+                const auto reach=approach(arm.path,stems[i].end,at);
                 const auto projection=[&](int dir) {
                     const auto v=GridStep(dir);
                     return reach.x*v.x+reach.y*v.y;
                 };
-                if (std::abs(projection(normal))>std::abs(projection(axis)))
-                    facing=projection(normal)>0 ? normal : normal^2;
+                const auto side=projection(normal);
+                if (side && (stems.size()>1 || std::abs(side)>std::abs(projection(axis))))
+                    arm.ray.facing=side>0 ? normal : normal^2;
             }
-            arms.push_back(drawn ? JointArm{line,{at,facing,CliffPort::Center}} : IncidentArms(line,at)[1-end]);
-            if (drawn) std::erase_if(fixed,[&](const auto& stamp){return stamp.node==line.nodes_[end];});
         }
-        const bool through=drawn || stems.size()==1;
-        if (through) for (int side:{0,1}) {
+        for (int side:{0,1}) {
             auto& arm=arms.emplace_back(rays[side]);
-            if (drawn && carrier.Profile().directions==8) arm.guideSign=side ? 1 : -1;
+            if (drawn && carrier->Profile().directions==8) arm.guideSign=side ? 1 : -1;
         }
+        return arms;
+    };
+    const auto bind=[&](const PathCurve* carrier,Point at,std::span<const Stem> stems) {
+        const auto ground=face(at);
+        if (ground.waterOwner) return;
+        auto fixed=FixedNodes();
+        if (drawn) for (auto [slot,end]:stems)
+            std::erase_if(fixed,[&](const auto& stamp){return stamp.node==sections_[slot].nodes_[end];});
+        const auto arms=armsAt(carrier,at,stems);
         bool attached=false;
         for (const auto& shape:fixtures) {
             const auto ends=BindMouths(shape,arms);
@@ -790,13 +802,13 @@ void PathGraph::BindStreetEnds(const TerrainPlan& terrain,std::span<const PathFi
                 if (!trim(line,end,ends[k])) { fits=false; break; }
             }
             if (!fits) continue;
-            if (through) {
+            if (carrier) {
                 const auto host=std::span(ends).subspan(stems.size());
-                const auto cut=JointCut(carrier,host);
+                const auto cut=JointCut(*carrier,host);
                 if (!cut) continue;
-                sharedHighways_.try_emplace(carrier.source_,carrier);
-                grades_[{carrier.source_,carrier.first_+cut->first}]=ground.level;
-                Split(carrier.source_,carrier.Id(),*cut,nextNode_,host);
+                sharedHighways_.try_emplace(carrier->source_,*carrier);
+                grades_[{carrier->source_,carrier->first_+cut->first}]=ground.level;
+                Split(carrier->source_,carrier->Id(),*cut,nextNode_,host);
                 grades_.clear();
             }
             for (auto& [slot,line]:edited) sections_[slot]=std::move(line);
@@ -808,6 +820,16 @@ void PathGraph::BindStreetEnds(const TerrainPlan& terrain,std::span<const PathFi
             throw std::runtime_error("no compatible road junction at ("+std::to_string(at.x)+","+std::to_string(at.y)+")");
     };
     if (drawn) {
+        // Three or four separate strokes can terminate at one point.
+        // Consume their provisional stops together, without a carrier cut.
+        std::map<Point,std::vector<Stem>> stops;
+        for (std::size_t i=0;i<sections_.size();++i) if (sections_[i].drawn_)
+            for (int end:{0,1}) {
+                const auto& tip=sections_[i].Ends()[end];
+                if (tip.IsStop()) stops[tip.terminal].push_back({i,end});
+            }
+        for (const auto& [at,stems]:stops) if (stems.size()>=3) bind(nullptr,at,stems);
+
         // Project all provisional ends onto the intact carrier. Two strokes
         // snapped to opposite sides of the same station form one crossing.
         // Keep the station (not a section pointer) across earlier cuts.
@@ -824,10 +846,35 @@ void PathGraph::BindStreetEnds(const TerrainPlan& terrain,std::span<const PathFi
                 }
             }
             if (contacts.empty()) continue;
-            // Cut from the far end so the remaining contacts stay on j.
+            // As for an upgrade in InsertJunction, two independent tees
+            // can share a node only if their actual native bodies overlap.
+            const auto tee=[&](Point at) -> std::optional<PathEnd> {
+                const auto arms=armsAt(&host,at,contacts.at(at));
+                for (const auto& shape:fixtures) {
+                    const auto ends=BindMouths(shape,arms);
+                    if (!ends.empty()) return ends.front();
+                }
+                return {};
+            };
             std::vector<Point> order;
-            for (auto p:host.Guide()) if (contacts.contains(p)) order.push_back(p);
-            for (auto p:order | std::views::reverse) bind(j,p,contacts.at(p));
+            for (auto p:host.Guide()) {
+                if (!contacts.contains(p)) continue;
+                if (!order.empty() && contacts.at(p).size()==1 && contacts.at(order.back()).size()==1) {
+                    const auto q=order.back(),gap=p-q;
+                    if (std::max(std::abs(gap.x),std::abs(gap.y))==1 && face(p)==face(q)) {
+                        const auto a=tee(p),b=tee(q);
+                        if (a && b && a->Mouth().facing==(b->Mouth().facing^2) && JointOverlap(map,*a,*b)) {
+                            const auto [first,last]=std::minmax(p,q);
+                            contacts.at(first).push_back(contacts.at(last).front());
+                            order.back()=first;
+                            continue;
+                        }
+                    }
+                }
+                order.push_back(p);
+            }
+            // Cut from the far end so the remaining contacts stay on j.
+            for (auto p:order | std::views::reverse) bind(&sections_[j],p,contacts.at(p));
         }
     } else for (std::size_t i=0;i<sections_.size();++i) for (std::size_t j=0;j<i;++j) {
         const auto& a=sections_[i];
@@ -840,7 +887,7 @@ void PathGraph::BindStreetEnds(const TerrainPlan& terrain,std::span<const PathFi
         std::vector<Stem> stems;
         if (const int end=shortEnd(a,at); end>=0) stems.push_back({i,end});
         if (const int end=shortEnd(b,at); end>=0) stems.push_back({j,end});
-        if (!stems.empty()) bind(stems.front().slot==i ? j : i,at,stems);
+        if (!stems.empty()) bind(stems.size()==2 ? nullptr : stems.front().slot==i ? &b : &a,at,stems);
     }
     for (auto& [id,link] : districts_) {
         const auto& line=sharedHighways_.contains(id) ? sharedHighways_.at(id) : Part(id);
