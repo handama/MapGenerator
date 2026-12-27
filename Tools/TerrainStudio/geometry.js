@@ -1,25 +1,150 @@
 // Projected SVG units, viewBox = 0 0 2w 2h. Only geometry and start hints
 // cross the generator boundary. All palette processing stays in the browser.
-export const colors=['#25678e','#a6c99a','#ded6a7','#dcae78','#bf805e','#945740'];
-const waterColors=[colors[0],'#2887ae','#38a4bc','#52bece','#79dada'];
+export const colors=['#25678e','#a6c99a','#ded6a7','#dcae78','#bf805e'];
+const waterColors=[colors[0],'#2887ae','#38a4bc','#52bece'];
 export const fillOf=shape=>shape.water ? waterColors[shape.level] : colors[1+shape.level];
-export const materials=['水域','平原','一级高地','二级高地','三级高地','四级高地'];
+export const materials=['水域','平原','一级高地','二级高地','三级高地'];
+export const maxLevel=materials.length-2;
 export const clamp=(n,a,b)=>Math.min(b,Math.max(a,n));
+// Keep the edited side in whole map cells. Its partner is always derived
+// from the bitmap, never from an earlier rounded pair.
+export function linkedImageSize(image,axis,value) {
+  const a=image[axis],b=image[axis==='width'?'height':'width'];
+  if(12*Math.max(a,b)>499*Math.min(a,b)) return null;
+  // 12 <= round(n*b/a) and n + round(n*b/a) <= 511.
+  const min=Math.max(12,Math.ceil(11.5*a/b));
+  const max=Math.min(499,Math.ceil(511.5*a/(a+b))-1);
+  const n=clamp(value,min,max),other=Math.round(n*b/a);
+  return axis==='width'?{width:n,height:other}:{width:other,height:n};
+}
+
 export const distance2=([x,y],[u,v])=>(x-u)**2+(y-v)**2;
 export const cellCenter=([x,y],w)=>[x-y+w,x+y-w-.5];
 export const mapCell=([u,v],w)=>[Math.round((u+v+.5)/2),Math.round((v+.5-u)/2+w)];
-// Each native map axis projects to a 45-degree diagonal. Clip along
-// the chosen axis, otherwise the last segment bends at the map frame.
-export function snapEdge([u,v],[x,y],w,h) {
+// Each native map axis projects to a 45-degree diagonal, even off the map.
+export function snapEdge([u,v],[x,y]) {
   const dx=x-u,dy=y-v,sign=dx*dy<0?-1:1;
-  const d=clamp(Math.round((dx+sign*dy)*5000)/10000,
-    Math.max(-u,sign>0?-v:v-2*h),Math.min(2*w-u,sign>0?2*h-v:v));
+  const d=Math.round((dx+sign*dy)*5000)/10000;
   return [u+d,v+sign*d];
 }
+const svgNumber=n=>+n.toFixed(4);
 export const pathData=rings=>rings.map(r=>'M'+r.map(([x,y])=>
-  +x.toFixed(4)+' '+ +y.toFixed(4)).join('L')+'Z').join('');
+  svgNumber(x)+' '+svgNumber(y)).join('L')+'Z').join('');
 export const layer=(kind,rings)=>({water:kind===0,level:Math.max(0,kind-1),rings});
 export const kindOf=shape=>shape.water ? 0 : shape.level+1;
+
+// Match SVG painter order and even-odd holes, including in the margin.
+export function surfaceAt(shapes,[x,y]) {
+  for(let k=shapes.length-1;k>=0;k--) {
+    const shape=shapes[k];
+    let inside=false;
+    for(const ring of shape.rings) {
+      let a=ring.at(-1);
+      for(const b of ring) {
+        if((a[1]>y)!==(b[1]>y)&&x<a[0]+(b[0]-a[0])*(y-a[1])/(b[1]-a[1])) inside=!inside;
+        a=b;
+      }
+    }
+    if(inside) return shape;
+  }
+  return {water:false,level:0};
+}
+
+// Walk a stroke through the visible SVG regions. A lip must have one
+// continuous upper reach and one lower reach. Ignore buried edges and holes
+// which do not change the visible elevation.
+function strokeSteps(shapes,start,end) {
+  const [x,y]=start,dx=end[0]-x,dy=end[1]-y;
+  const cuts=[0,1];
+  for(const {rings} of shapes) for(const ring of rings) {
+    let a=ring.at(-1);
+    for(const b of ring) {
+      const u=b[0]-a[0],v=b[1]-a[1],det=dx*v-dy*u;
+      if(det) {
+        const t=((a[0]-x)*v-(a[1]-y)*u)/det,s=((a[0]-x)*dy-(a[1]-y)*dx)/det;
+        if(t>0&&t<1&&s>=0&&s<=1) cuts.push(t);
+      }
+      a=b;
+    }
+  }
+  cuts.sort((a,b)=>a-b);
+  const steps=[];
+  for(let i=1;i<cuts.length;i++) {
+    if(cuts[i]-cuts[i-1]<1e-7) continue;
+    const t=(cuts[i]+cuts[i-1])*.5;
+    const level=surfaceAt(shapes,[x+dx*t,y+dy*t]).level;
+    if(level!==steps.at(-1)?.level) steps.push({level,start:cuts[i-1]});
+    if(steps.length>2) break;
+  }
+  return steps;
+}
+
+// A river segment is drawn away from the shared edge. Both sides keep a
+// straight throat before widening into a pool centred on the dragged end.
+function reachRing(project,side,offset,length,half,padding=0) {
+  const radius=half+7+padding,neck=half+padding;
+  const point=(x,y)=>project(x,side*y);
+  const wall=sign=>[0,.24,.42,.58,.75,.9,1].map(t=>{
+    const bend=clamp((t-.24)/.76,0,1),flare=clamp((t-.42)/.58,0,1);
+    const smooth=k=>k*k*(3-2*k);
+    return point(offset*smooth(bend)+sign*(neck+(radius-neck)*smooth(flare)),t*length);
+  });
+  const cap=Array.from({length:7},(_,i)=>{
+    const a=Math.PI*(i+1)/8;
+    return point(offset-radius*Math.cos(a),length+radius*Math.sin(a));
+  });
+  return [...wall(-1),...cap,...wall(1).reverse()];
+}
+
+// Only editable land and water contours cross the SVG boundary. The native
+// planner still owns all waterfall ends, approaches, clearances and pieces.
+export function waterfallStroke({shapes,w,h},from,to,width=9) {
+  // Ignore screen transform roundoff at integer and half-cell boundaries.
+  from=from.map(svgNumber);to=to.map(svgNumber);
+  if(distance2(from,to)<16*16) return {error:'拖远一些，让水流两端都有空间。'};
+  if(!Number.isInteger(width)||width<2||width>20) return {error:'瀑布宽度应为 2 至 20 格。'};
+  const steps=strokeSteps(shapes,from,to);
+  if(steps.length>2||Math.abs(steps[0].level-steps.at(-1).level)>1)
+    return {error:'一笔只能跨一级台地。请在中间台地停下，再画下一段。'};
+  const create=steps.length===1;
+  const low=Math.min(steps[0].level,steps.at(-1).level),high=low+1;
+  if(high>maxLevel) return {error:'已在最高台地，请拖向相邻的二级台地。'};
+  const t=create ? .5 : steps[1].start;
+  const center=from.map((v,i)=>v+(to[i]-v)*t);
+  if(steps[0].level<steps.at(-1).level) [from,to]=[to,from];
+  if(create&&surfaceAt(shapes,from).water) return {error:'平地起笔会新增上游台地，请从陆地起笔或跨过一级台地。'};
+  // In projected SVG space a unit step on either native axis is (±1, ±1).
+  // Snap the lip between rows, with an integer number of wet cell centres.
+  const dx=Math.sign(to[0]-from[0])||1,dy=Math.sign(to[1]-from[1])||1;
+  const across=([x,y])=>(-dy*x+dx*(y+.5))/2;
+  const along=([x,y])=>(dx*x+dy*(y+.5))/2;
+  const half=width/2,u=Math.round(across(center)-half+.5)+half-.5,v=Math.floor(along(center))+.5;
+  const project=(a,b)=>[dx*(v+b)-dy*(u+a),dy*(v+b)+dx*(u+a)-.5];
+  const lip=[project(-half,0),project(half,0)];
+  const land=[],water=[];
+  for(const [side,target,level] of [[-1,from,high],[1,to,low]]) {
+    const length=Math.max(22+half,side*(along(target)-v));
+    const offset=across(target)-u;
+    const ring=reachRing(project,side,offset,length,half);
+    const reach={water:true,level,rings:[ring]};
+    water.push(reach);
+    // Give both dry shoulders the height of their reach, including when
+    // the existing cliff crosses the stroke obliquely. Do not paint over
+    // an established pool at the far end of the stroke.
+    const probes=reachRing(project,side,offset,length,half,6);
+    probes[0]=project(-half-6,.5*side);probes[probes.length-1]=project(half+6,.5*side);
+    const needsBank=(create&&side<0)||probes.some(p=>surfaceAt(shapes,p).level!==level);
+    if(needsBank) {
+      const wetEnd=surfaceAt(shapes,target).water;
+      const bank=wetEnd?reachRing(project,side,0,10,half,8):reachRing(project,side,offset,length,half,13);
+      land.push(layer(level+1,[bank]));
+    }
+  }
+  const inset=([x,y])=>x>=8&&y>=8&&x<=w*2-8&&y<=h*2-8;
+  if(!lip.every(inset)||!water.every(s=>s.rings[0].every(inset)))
+    return {error:'瀑布离地图边缘太近。请向内移动，给两侧水岸留出空间。'};
+  return {shapes:[...land,...water],lip,from,to,high,low,create};
+}
 
 export function serialize({w,h,players,shapes,starts}) {
   const lines=['<svg xmlns="http://www.w3.org/2000/svg" data-terrain-version="1" data-width="'+w+
@@ -97,8 +222,10 @@ export function parseDesign(text) {
     if(el.hasAttribute('transform')||el.children.length) throw Error('请先展开分组和变换。');
     const {type,level,x,y}=el.dataset;
     if(el.localName==='path'&&['land','water'].includes(type)&&/^[0-4]$/.test(level)) {
+      // Older SVGs may include a level above the workbench palette.
+      if(+level>maxLevel) doc.limitedLevels=true;
       for(const rings of separate(parsePath(el.getAttribute('d')||'')))
-        doc.shapes.push({water:type==='water',level:+level,rings});
+        doc.shapes.push({water:type==='water',level:Math.min(+level,maxLevel),rings});
       if(doc.shapes.length>4096) throw Error('区域数量超过 4096。');
     } else if(el.localName==='circle'&&type==='start') {
       if(![+x,+y].every(Number.isInteger)||Math.abs(x-y)>=w||+x + +y<=w||+x + +y>w+2*h)
@@ -283,7 +410,7 @@ export function outlines(mask,w,h,tolerance=0) {
 
 export function vectorize(rgba,w,h,{mode,palette,thresholds,smooth,minimum,gap}) {
   if(rgba.length!==4*w*h) throw Error('底图尺寸不匹配。');
-  if(mode==='height'&&(!thresholds?.length||thresholds.length>5||thresholds.some((v,i)=>
+  if(mode==='height'&&(!thresholds?.length||thresholds.length>maxLevel+1||thresholds.some((v,i)=>
     !Number.isFinite(v)||v<0||v>256||(i&&v<=thresholds[i-1]&&v!==256)))) throw Error('请使各级阈值依次升高。');
   if(mode!=='height'&&!palette?.length) throw Error('缺少可识别的颜色。');
   const classes=new Uint8Array(w*h);
@@ -303,7 +430,8 @@ export function vectorize(rgba,w,h,{mode,palette,thresholds,smooth,minimum,gap})
   }
   const shapes=[];
   let removed=0,previous=null,trimmed=0;
-  for(const kind of [0,2,3,4,5]) {
+  for(let kind=0;kind<materials.length;kind++) {
+    if(kind===1) continue; // Plains are the background.
     let mask=classes.map(v=>Number(kind===0 ? v===0 : v>=kind));
     if(kind && !mask.includes(1)) break;
     for(let i=0;i<smooth;i++) mask=filter(mask,w,h,2);

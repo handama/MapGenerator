@@ -34,6 +34,7 @@
     <button data-tool="node" data-icon="node" title="拖动节点，双击线段插点 (N)">节点</button>
     <button data-tool="pen" data-icon="pen" title="逐点绘制，单击首点或按回车闭合 (P)">多边形</button>
     <button data-tool="brush" data-icon="brush" title="按住拖动，松开闭合 (B)">手绘</button>
+    <button data-tool="fall" data-icon="fall" title="跨过台地边缘拖出瀑布 (W)">瀑布</button>
     <button data-tool="pan" data-icon="pan" title="平移画布 (H)，也可按住空格拖动">平移</button>
     <hr>
     <button id="undo" data-icon="undo" title="Ctrl + Z">撤销</button>
@@ -60,12 +61,18 @@
           <clipPath id="bounds"><rect id="clip"/></clipPath>
         </defs>
         <g id="scene">
-          <rect id="paper" fill="#a6c99a"/>
+          <!-- The editable paths span the whole workspace. The paper and its
+               full-colour copy are visual only, so clicks reach the same path on either side. -->
+          <g opacity=".45"><g id="areas"></g></g>
+          <rect id="paper" fill="#a6c99a" pointer-events="none"/>
           <g clip-path="url(#bounds)">
-            <g id="areas"></g><image id="reference" preserveAspectRatio="none"/>
+            <use href="#areas" pointer-events="none"/>
+            <image id="reference" preserveAspectRatio="none"/>
             <rect id="gridOverlay" fill="url(#mesh)" pointer-events="none"/>
+            <g id="flow" pointer-events="none"></g>
             <g id="marks"></g>
           </g>
+          <rect id="frame" fill="none" stroke="#effaff" stroke-opacity=".68" vector-effect="non-scaling-stroke" pointer-events="none"/>
           <g id="handles"></g><g id="problem" pointer-events="none"></g>
         </g>
       </svg>
@@ -85,6 +92,11 @@
       <section>
         <h2>绘制地形 <small id="nShapes"></small></h2>
         <div id="swatches"></div>
+        <div id="waterBrush" class="row" hidden><span>水位随起笔位置</span><strong id="strokeLevel"></strong></div>
+        <div id="fallOptions" hidden>
+          <div id="fallWidthRow"></div>
+          <p id="fallTip" role="status"></p>
+        </div>
         <div id="selection" hidden>
           <div class="row"><span id="selected"></span><button id="simplify">简化节点</button></div>
           <label class="row" id="waterLevelRow" hidden>水面高度<select id="waterLevel"></select></label>
@@ -148,16 +160,21 @@
     </select></label>
     <div class="row"><label>宽度<input type="number" required min="12" max="499" id="width" value="160"></label>
     <label>高度<input type="number" required min="12" max="499" id="height" value="124"></label></div>
-    <p id="dimHelp">宽高之和不能超过 511。新建后可用撤销返回。</p>
+    <div id="ratioRow" class="row" hidden>
+      <label class="check"><input id="keepRatio" type="checkbox" checked>保持比例</label>
+      <span id="originalSize"></span>
+    </div>
+    <p id="dimHelp" aria-live="polite">宽高之和不能超过 511。新建后可用撤销返回。</p>
     <div class="actions"><button type="button" id="cancelNew">取消</button><button class="primary" id="confirmNew">创建</button></div>
   </form>
 </dialog>
 <dialog id="helpDialog">
   <h2>画出你想要的地形</h2>
-  <p>选择水域、平原或高地，用多边形逐点绘制，按回车或点击首点闭合。手绘工具会在松手时闭合轮廓。后画的区域覆盖前面的区域，平原可以在水中画岛。</p>
+  <p>选择水域、平原或高地，用多边形逐点绘制，按回车或点击首点闭合。手绘工具会在松手时闭合轮廓。可以在地图框外起笔和收口，半透明部分也能编辑。保存 SVG 保留框外节点，生成时只取框内地形。后画的区域覆盖前面的区域，平原可以在水中画岛。</p>
   <p>节点工具可拖动顶点，双击边线增加节点，选中后按 Delete 删除。长按空格移动画布，滚轮缩放，按 0 复位。按 Esc 取消当前绘制。</p>
-  <p>高地每级相差 4 层。请先画一级高地，再在内部画二级，给相邻崖线留出约 6 格。公路、小路、坡口和桥头都由生成器处理。</p>
-  <p>水域的蓝色越浅，水位越高。选中水域可调整水位。相差一级的水面需沿同一条格边方向相接。用多边形工具按住 Shift 点击下一点，沿格边画直线。生成器据此确认瀑布位置。编号圆点是出生提示，选择工具可拖动。</p>
+  <p>高地最多三级，每级相差 4 层。请先画一级高地，再在内部画二级，给相邻崖线留出约 6 格。公路、小路、坡口和桥头都由生成器处理。</p>
+  <p>画完一块可直接画下一块。画水时，第一点所在区域决定整片水的高度。按 V 切回选择工具，点选水面可修改水位。编号圆点是可拖动的出生提示。</p>
+  <p>按 W 使用瀑布工具，从台地拖到相邻低地，看到水流箭头后松开。在平地上拖动会自动补一块上游台地。水池和台地都能编辑，撤销一次可移除整笔。手动画水时，按住 Shift 可沿格边画直线。</p>
   <p>同一张设计稿只改种子，连续生成两张地图后，可在画布左上切换最近两次成图。切换时保留缩放和位置，种子、下载文件和结果目录同步更新。</p>
   <p>支持 NewGenerator 的 plan.svg、guides.svg 和 terrain.svg。保存 SVG 保留地形和出生提示。种子和道路密度等参数独立保存在每次生成目录的 options.json。图片底稿只在当前页面使用。文件和输出留在本机。</p>
   <div class="actions"><button id="closeHelp" class="primary">开始编辑</button></div>

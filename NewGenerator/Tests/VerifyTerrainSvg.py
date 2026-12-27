@@ -234,6 +234,26 @@ def verify_traffic_variation(args, network, design):
     verify_seeds(network, other)
 
 
+def outside_coast(args):
+    # The shore is open at the top and left of the map. The user closes it in the margin.
+    template = ('<svg xmlns="http://www.w3.org/2000/svg" data-terrain-version="1" data-width="160" '
+                'data-height="124" data-players="4" viewBox="0 0 320 248">'
+                '<path data-type="water" data-level="0" d="{}"/></svg>')
+    coast = 'L95 12L90 26L75 48L65 60L49 72L28 76'
+    source = args.out / 'outside.terrain.svg'
+    source.write_text(template.format('M-14 -11L95 -11' + coast + 'L-14 84Z'), encoding='utf-8')
+    case = generate(args, 'outside', source, '--slopes', '50', '--hills', '0')
+    verify_case(args, case, None, None)
+    clipped = case / 'clipped.terrain.svg'
+    clipped.write_text(template.format('M0 0L95 0' + coast + 'L0 81.3333Z'), encoding='utf-8')
+    reference = case / 'reference.terrain.svg'
+    subprocess.run([args.cli, '--design', clipped, '--regions-only', '--export-design', reference], check=True)
+    def waters(path):
+        return [p.get('d') for p in ET.parse(path).findall('{*}path') if p.get('data-type') == 'water']
+    actual = waters(case / 'design.terrain.svg')
+    require(len(actual) == 1 and actual == waters(reference), 'closing the coast outside changed in-map water')
+
+
 def hand_drawn_fall(args):
     # One plateau and two overlapping pools. No native pieces or hints.
     case = generate(args, 'waterfall', EXAMPLES / 'waterfall.terrain.svg')
@@ -250,6 +270,7 @@ def run(args):
     generated_design(args)
     args.read = native_catalog(args.ini, args.tiles)
     args.frames = native_water_frames(args.ini, args.tiles)[-1](with_paths=True)
+    outside_coast(args)
     hand_drawn_fall(args)
     files = ({key: args.maps / spec[0] for key, spec in CASES.items()} if args.maps else
              {key: EXAMPLES / (key + '.terrain.svg') for key in ('river', 'islands')})

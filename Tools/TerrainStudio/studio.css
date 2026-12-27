@@ -53,10 +53,17 @@ aside{border-left:1px solid var(--edge);overflow-y:auto;scrollbar-width:thin;scr
 aside section{padding:17px 18px;border-bottom:1px solid var(--edge)}
 h2{font-size:14px;font-weight:600;justify-content:space-between;margin:0 0 15px}
 h2 small{font-size:12px;color:var(--muted);font-weight:400}
-#swatches{display:grid;grid-template-columns:1fr 1fr;gap:7px}
-#swatches button{background:#232d36;justify-content:flex-start;gap:9px;font-size:13px;padding:9px 8px}
+#swatches{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:7px}
+#swatches button{grid-column:span 2;flex-direction:column;background:#232d36;gap:6px;font-size:13px;padding:8px 4px}
+#swatches button:nth-child(-n+2){grid-column:span 3}
+#swatches i.swatch{width:calc(100% - 8px);height:7px;border-radius:3px}
 #swatches button.active{border-color:var(--accent);color:var(--accent);background:var(--tint)}
 #swatches button:hover{background:#34414c}
+#fallOptions{margin-top:14px}
+#fallTip{line-height:1.6}
+#fallTip.error{color:#ffbc92}
+#waterBrush{margin-top:12px;font-size:12px;color:var(--muted)}
+#strokeLevel{color:var(--accent);font-weight:500}
 i.swatch{width:17px;height:17px;display:inline-block;border-radius:4px;box-shadow:inset 0 0 0 1px #fff2}
 .row{justify-content:space-between;gap:7px;font-size:13px;color:#bdcad4}
 .row+.row,.row+.slider,.slider+.slider,.row+#basicSliders,.slider+.row{margin-top:13px}
@@ -100,6 +107,7 @@ dialog::backdrop{background:#071115aa}
 dialog h2{font-size:17px}
 dialog label{flex:1}
 #template{width:206px}
+#originalSize{color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
 details .check{margin-top:14px}
 dialog input[type=number]{display:block;width:100%;margin-top:6px}
 dialog .actions{margin-top:20px}
@@ -109,7 +117,7 @@ dialog p{font-size:13px}
 #busy b{width:15px;height:15px;border:2px solid var(--accent);border-right-color:transparent;border-radius:50%;animation:spin .7s linear infinite}
 #notice{bottom:52px;background:#332c29;color:#ffddba;max-width:80%;pointer-events:none;overflow-wrap:anywhere}
 @keyframes spin{to{transform:rotate(1turn)}}
-@media(max-height:760px){header{height:56px}nav button{padding:5px 0}aside section{padding:13px 16px}h2{margin-bottom:11px}#swatches button{padding:6px 8px}.row+.row,.slider+.slider{margin-top:10px}}
-@media(max-width:1080px){header{gap:10px;padding:0 12px}.bar{padding-left:8px}.bar button,.actions button{padding-inline:7px}main{grid-template-columns:62px minmax(0,1fr) 268px}.caption{padding:0 10px;gap:6px}.caption button{padding:4px 7px}.caption strong{max-width:22%}.brand small{letter-spacing:1px}.brand{font-size:15px}aside section{padding-inline:14px}}
+@media(max-height:760px){header{height:56px}nav button{padding:5px 0}aside section{padding:13px 16px}h2{margin-bottom:11px}#swatches button{padding:6px 4px}.row+.row,.slider+.slider{margin-top:10px}}
+@media(max-width:1080px){#swatches button{font-size:12px}header{gap:10px;padding:0 12px}.bar{padding-left:8px}.bar button,.actions button{padding-inline:7px}main{grid-template-columns:62px minmax(0,1fr) 268px}.caption{padding:0 10px;gap:6px}.caption button{padding:4px 7px}.caption strong{max-width:22%}.brand small{letter-spacing:1px}.brand{font-size:15px}aside section{padding-inline:14px}}
 @media(max-width:870px){.brand div,header button svg,#size{display:none}header{gap:4px;font-size:12px}.actions,.bar{gap:2px}main{grid-template-columns:53px minmax(0,1fr) 240px}.caption strong{display:none}.slider{grid-template-columns:65px 1fr 26px}#swatches button{gap:4px;font-size:12px}.caption{padding-inline:5px}.bar{border:none;padding-left:0}}
 @media(max-width:680px){body{overflow:auto;height:auto}header{min-height:78px;flex-wrap:wrap;justify-content:space-between;padding-block:6px}.brand{display:none}.actions,.bar{margin:auto}main{grid-template-columns:52px minmax(0,1fr);grid-template-rows:65dvh auto}aside{grid-column:1/-1;border-top:1px solid var(--edge)}nav button{font-size:10px}nav button svg{width:16px;height:16px}.caption{justify-content:space-between}.tabs{margin:0}.workspace{grid-template-rows:42px minmax(0,1fr) 32px}footer{padding-inline:8px}#coords{display:none}}

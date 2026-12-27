@@ -44,7 +44,12 @@ def check_phases(d, empty):
                   'plan-starts', 'export-yrm', 'readback-yrm', 'publish-yrm']
         domain = rows(d, 'plan-domain') or rows(d, 'symmetry')
         no_players = domain and int(domain[0]['players']) == 0
-        expected = [(s, 'skipped' if s == 'plan-starts' and no_players else 'done') for s in finish]
+        # A bare shoreline has curves to pave but no fixed pieces to stamp.
+        require((d / 'confirmed-fixtures.tsv').is_file(), f'{d}: missing fixture declarations')
+        fixed = (rows(d, 'confirmed-fixtures') or rows(d, 'confirmed-ground-bridges')
+                 or (d / 'path-stamps.state').is_file())
+        skipped = {'stage-key-terrain': not fixed, 'plan-starts': no_players}
+        expected = [(s, 'skipped' if skipped.get(s) else 'done') for s in finish]
         actual = [(r['stage'], r['status']) for r in phases if r['stage'] in finish]
         require(actual == expected, f'{d}: paving, fill, commit or readback differs: {actual} vs {expected}')
     blank = (d / ('plan-ramps-unfilled.state' if empty else 'road-plan-unfilled.state')).read_bytes()

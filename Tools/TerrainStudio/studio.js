@@ -1,4 +1,4 @@
-import {colors, fillOf, materials, clamp, cellCenter, mapCell, snapEdge, pathData, layer, kindOf, serialize,
+import {colors, fillOf, materials, maxLevel, clamp, linkedImageSize, cellCenter, mapCell, snapEdge, pathData, layer, kindOf, surfaceAt, waterfallStroke, serialize,
   parseDesign, distance2, segmentDistance2, simplify, paletteOf, vectorize, example} from './geometry.js';
 
 const $=id=>document.getElementById(id);
@@ -19,6 +19,7 @@ const icons={
   node:'M6 5L17 8 M18 11L10 18 M4 8L7 17 M2 3H7V8H2Z M16 6H21V11H16Z M6 16H11V21H6Z',
   pen:'M4 20L6 13L17 2L22 7L11 18Z M14 5L19 10 M6 13L11 18',
   brush:'M9 14L19 3Q22 2 21 5L12 17 M9 14Q4 13 4 18L2 21Q12 22 12 17Z',
+  fall:'M2 4H10Q14 4 14 8V15M2 8H7Q10 8 10 11V16M11 13L14 16L17 13M4 20Q6 18 9 20T14 20T20 20M18 4V9',
   pan:'M6 12V6A1.6 1.6 0 0 1 9.2 6V11V4A1.6 1.6 0 0 1 12.4 4V11V5A1.6 1.6 0 0 1 15.6 5V11V7A1.6 1.6 0 0 1 18.8 7V15Q19 22 13 22H11Q8 22 6 19L2 13Q2 10 6 12Z',
   undo:'M9 5L3 11L9 17M3 11H14Q21 11 21 19',
   redo:'M15 5L21 11L15 17M21 11H10Q3 11 3 19',
@@ -41,6 +42,7 @@ function slider(parent,id,text,value,min=0,max=100) {
   Object.assign(input,{type:'range',min,max,value,id});
   label.append(text,input,out);$(parent).append(label);
 }
+slider('fallWidthRow','fallWidth','瀑布宽度',9,2,20);
 slider('basicSliders','terrain-wave','岸崖波动',50);
 slider('basicSliders','connectivity','连通度',35);
 slider('basicSliders','ore','矿产',40);
@@ -55,7 +57,6 @@ slider('thresholds','sea','海平面',55,0,255);
 slider('thresholds','tier1','一级高地',125,0,255);
 slider('thresholds','tier2','二级高地',188,0,255);
 slider('thresholds','tier3','三级高地',235,0,256);
-slider('thresholds','tier4','四级高地',256,0,256);
 slider('filters','smooth','平滑次数',2,0,5);
 slider('filters','minimum','最小面积',65,0,300);
 slider('filters','gap','台地间距',6,0,12);
@@ -67,9 +68,11 @@ for(const input of all('input[type=range]')) input.oninput=refreshRanges;
 refreshRanges();
 for(let n=0;n<=8;n++) $('players').add(new Option(n ? n+' 人' : '仅地形',n));
 
-for(let n=0;n<=4;n++) $('waterLevel').add(new Option(n?'第 '+n+' 级':'海平面',n));
+const levelName=n=>['海平面','一级','二级','三级'][n];
+for(let n=0;n<=maxLevel;n++) $('waterLevel').add(new Option(levelName(n),n));
 
 let doc=example(),ref=null,tool='select',kind=0,selected=-1,vertex=null,view='edit',preview=null;
+let strokeLevel=0;
 let zoom=1,pan=[0,0],unit=1,draft=[],hover=null,drag=null,space=false,grid=false,working=false;
 let trace=null,pending=null,noticeTimer,problem=null,edgeTap=null;
 const history=[],future=[];
@@ -77,8 +80,9 @@ const nodeCount=shape=>shape.rings.reduce((n,r)=>n+r.length,0);
 const hints={
   select:'点击区域选择，拖动可移动区域。滚轮缩放，空格拖动画布。',
   node:'拖动节点，双击边线或按 Shift 单击插点，Delete 删除选中的节点。',
-  pen:'逐点绘制，Shift 沿格边画直线，回车或点击首点闭合。退格撤回上一点。',
-  brush:'按住拖动绘制地形，松开后自动闭合。',
+  pen:'可在地图框外落点。Shift 沿格边画直线，回车或点击首点闭合，退格撤回上一点。',
+  brush:'拖动绘制地形，可在地图框外起笔和收口，松开后自动闭合。',
+  fall:'从上游拖向下游，松开画出瀑布。按 Esc 取消，按 V 切换选择工具。',
   pan:'拖动画布，按 0 恢复全图。'
 };
 function notify(message) {
@@ -152,6 +156,10 @@ function controls() {
   $('players').value=doc.players;
   $('nShapes').textContent=doc.shapes.reduce((n,s)=>n+s.rings.length,0)+' 条轮廓';
   $('selection').hidden=!shape;
+  $('fallOptions').hidden=tool!=='fall';
+  if(tool==='fall'&&!drag) fallTip('跨一级台地拖动，自动对齐上下游。在平地上拖动会新增一块上游台地。');
+  $('waterBrush').hidden=kind!==0||!['pen','brush'].includes(tool);
+  $('strokeLevel').textContent=draft.length?levelName(strokeLevel):'自动';
   if(shape) $('selected').textContent=materials[kindOf(shape)]+' · '+nodeCount(shape)+' 点';
   $('waterLevelRow').hidden=!shape?.water;
   if(shape?.water) $('waterLevel').value=shape.level;
@@ -168,12 +176,12 @@ function controls() {
     !comparisons.every(row=>row[view]);
   $('hint').textContent=trace?'预览图片轮廓，应用后可用节点工具继续编辑。':
     view==='edit'?hints[tool]:'滚轮缩放，拖动查看细节。点击「设计稿」继续编辑。';
-  $('canvas').style.cursor=trace?'default':space||tool==='pan'?'grab':['pen','brush'].includes(tool)?'crosshair':'default';
+  $('canvas').style.cursor=trace?'default':space||tool==='pan'?'grab':['pen','brush','fall'].includes(tool)?'crosshair':'default';
   for(const b of all('[data-tool]')) {
     b.classList.toggle('active',b.dataset.tool===tool && editing);
     b.disabled=!!trace||working;
   }
-  for(const b of all('[data-kind]')) b.classList.toggle('active',Number(b.dataset.kind)===kind);
+  for(const b of all('[data-kind]')) b.classList.toggle('active',tool!=='fall'&&Number(b.dataset.kind)===kind);
   for(const b of all('[data-view]')) {
     b.classList.toggle('active',view===b.dataset.view);
     b.disabled=working || (b.dataset.view!=='edit'&&(!!trace||!preview?.[b.dataset.view]));
@@ -187,7 +195,7 @@ function setTool(next) {
   if(view!=='edit') setView('edit');
   if(next!==tool) {draft=[];vertex=null;hover=null;edgeTap=null;}
   tool=next;
-  if(tool==='pen'||tool==='brush') selected=-1;
+  if(tool==='pen'||tool==='brush'||tool==='fall') selected=-1;
   draw();
 }
 function setView(next) {
@@ -217,7 +225,7 @@ function scaleAt(factor,event) {
 }
 function draw() {
   controls();transform();
-  for(const id of ['clip','paper','reference','gridOverlay']) {
+  for(const id of ['clip','paper','frame','reference','gridOverlay']) {
     $(id).setAttribute('width',doc.w*2);$(id).setAttribute('height',doc.h*2);
   }
   $('gridOverlay').style.display=grid?'block':'none';
@@ -230,6 +238,8 @@ function draw() {
     svg('path',{d:pathData(shape.rings),fill:fillOf(shape),'fill-rule':'evenodd',
       'data-index':i,class:i===selected?'focus':''},$('areas'));
   }
+  $('flow').replaceChildren();
+  if(doc.shapes.some(s=>s.water&&s.level>0)) drawFlow();
   $('marks').replaceChildren();
   for(const [i,start] of doc.starts.entries()) {
     const [x,y]=cellCenter(start,doc.w);
@@ -261,10 +271,11 @@ function handles() {
       });
     }
   }
+  if(drag?.type==='fall') previewFall(group,drag);
   if(draft.length) {
     const points=hover&&tool==='pen'?[...draft,hover]:draft;
     svg('polyline',{points:points.map(p=>p.join(',')).join(' '),stroke:'#fff','stroke-width':2/unit,
-      'stroke-linejoin':'round',fill:colors[kind],'fill-opacity':.6},group);
+      'stroke-linejoin':'round',fill:kind===0?fillOf({water:true,level:strokeLevel}):colors[kind],'fill-opacity':.6},group);
     for(const [x,y] of tool==='brush'?[draft[0]]:draft)
       svg('circle',{cx:x,cy:y,r:4/unit,fill:'white',stroke:'#23404c','stroke-width':1/unit},group);
   }
@@ -286,13 +297,71 @@ function nearest(p,edge=false) {
   return match;
 }
 function penPoint(p,e) {
-  return e.shiftKey&&draft.length?snapEdge(draft.at(-1),p,doc.w,doc.h):p;
+  return e.shiftKey&&draft.length?snapEdge(draft.at(-1),p):p;
+}
+function fallTip(text,error=false) {
+  const el=$('fallTip');
+  if(el.textContent!==text) el.textContent=text;
+  el.classList.toggle('error',error);
+}
+function flowMark(group,[a,b],down) {
+  const x=(a[0]+b[0])/2,y=(a[1]+b[1])/2;
+  const heading=Math.atan2(down[1],down[0])*180/Math.PI;
+  const stroke={'stroke-width':2,'vector-effect':'non-scaling-stroke','stroke-linecap':'round'};
+  svg('line',{x1:a[0],y1:a[1],x2:b[0],y2:b[1],stroke:'#b6fffa',...stroke},group);
+  const arrow=svg('g',{transform:'translate('+x+' '+y+') rotate('+heading+')'},group);
+  svg('path',{d:'M-4 -2.5L-1 0L-4 2.5 M0 -2.5L3 0L0 2.5',stroke:'white',
+    fill:'none','stroke-linejoin':'round',...stroke},arrow);
+}
+// Reconstruct the indicator from visible, coincident water edges so that
+// it survives a save/reload and disappears if a later edit breaks the lip.
+function drawFlow() {
+  const edges=new Map();
+  for(const s of doc.shapes) if(s.water) for(const ring of s.rings) {
+    let a=ring.at(-1);
+    for(const b of ring) {
+      const d=[b[1]-a[1],a[0]-b[0]],len=Math.hypot(...d);
+      if(len>=2&&Math.abs(Math.abs(d[0])-Math.abs(d[1]))<.001) {
+        const key=a[0]<b[0]?[a,b].join():[b,a].join();
+        if(edges.has(key)&&Math.abs(edges.get(key)-s.level)===1) {
+          const side=sign=>surfaceAt(doc.shapes,a.map((v,i)=>(v+b[i])/2+sign*d[i]/len));
+          const plus=side(1),minus=side(-1);
+          if(plus.water&&minus.water&&Math.abs(plus.level-minus.level)===1)
+            flowMark($('flow'),[a,b],plus.level<minus.level?d:d.map(v=>-v));
+        }
+        edges.set(key,s.level);
+      }
+      a=b;
+    }
+  }
+}
+function previewFall(group,{start,end}) {
+  const plan=waterfallStroke(doc,start,end,+$('fallWidth').value);
+  if(plan.error) {
+    svg('polyline',{points:[start,end].map(p=>p.join(',')).join(' '),stroke:'#ffb18d',
+      'stroke-width':2/unit,'stroke-dasharray':5/unit,fill:'none'},group);
+    fallTip(plan.error,true);return;
+  }
+  for(const s of plan.shapes)
+    svg('path',{d:pathData(s.rings),fill:fillOf(s),'fill-opacity':s.water ? .9 : .7,
+      stroke:s.water?'white':'#fff9','stroke-width':1.3/unit,'stroke-linejoin':'round'},group);
+  flowMark(group,plan.lip,plan.to.map((v,i)=>v-plan.from[i]));
+  fallTip(levelName(plan.high)+' → '+levelName(plan.low)+(plan.create?' · 会新增上游台地':'')+'。松开绘制，Esc 取消。');
+}
+function finishFall(start,end) {
+  const plan=waterfallStroke(doc,start,end,+$('fallWidth').value);
+  if(plan.error) {handles();fallTip(plan.error,true);notify(plan.error);return;}
+  remember();doc.shapes.push(...plan.shapes);draw();
+  status('已画出'+levelName(plan.high)+'到'+levelName(plan.low)+'的瀑布。可继续绘制，或按 V 选择水域。');
 }
 function finish() {
   if(draft.length<3) return notify('至少需要三个节点。');
   const ring=tool==='brush'?simplify(draft,1.6):draft;
-  remember();doc.shapes.push(layer(kind,[ring]));selected=doc.shapes.length-1;
-  draft=[];hover=null;setTool('select');
+  const shape=layer(kind,[ring]);
+  if(shape.water) shape.level=strokeLevel;
+  remember();doc.shapes.push(shape);
+  draft=[];hover=null;selected=-1;vertex=null;draw();
+  if(shape.water) status('已画好'+levelName(strokeLevel)+'水域。下一笔会重新取水位。');
 }
 function cancel() {
   if(drag?.before) doc=drag.before.doc;
@@ -346,8 +415,12 @@ viewport.onpointerdown=e=>{
   }
   if(trace) return;
   const p=pointer(e);
+  if(tool==='fall') {
+    $('notice').hidden=true;
+    drag={type:'fall',start:p,end:p};handles();return;
+  }
   if(tool==='brush'||tool==='pen') {
-    if(!inside(p)) return;
+    if(!draft.length) strokeLevel=surfaceAt(doc.shapes,p).level;
     if(tool==='brush') {draft=[p];drag={type:'brush'};}
     else if(draft.length>=3&&distance2(p,draft[0])*unit*unit<100) {finish();return;}
     else {
@@ -388,13 +461,18 @@ viewport.onpointermove=e=>{
   if(drag?.type==='pan') {pan=[e.clientX-drag.x,e.clientY-drag.y];transform();return;}
   if(view!=='edit'||trace||working) return;
   const p=pointer(e);
-  $('coords').textContent=inside(p)?'X / Y  '+mapCell(p,doc.w).join(' , '):'';
+  $('coords').textContent=inside(p)?'X / Y  '+mapCell(p,doc.w).join(' , '):'地图框外';
   if(!drag) {
+    if(kind===0&&!draft.length&&(tool==='pen'||tool==='brush'))
+      $('strokeLevel').textContent=levelName(doc.shapes[e.target.dataset.index]?.level??0);
     if(tool==='pen'&&draft.length) {hover=penPoint(p,e);handles();}
     return;
   }
+  if(drag.type==='fall') {
+    drag.end=p;handles();return;
+  }
   if(drag.type==='brush') {
-    if(inside(p)&&distance2(draft.at(-1),p)*unit*unit>9) {draft.push(p);handles();}
+    if(distance2(draft.at(-1),p)*unit*unit>9) {draft.push(p);handles();}
     return;
   }
   if(!drag.changed&&distance2(p,drag.start)*unit*unit<4) return;
@@ -412,12 +490,15 @@ viewport.onpointermove=e=>{
     const dx=p[0]-drag.start[0],dy=p[1]-drag.start[1];
     shape.rings=drag.before.doc.shapes[selected].rings.map(r=>r.map(([x,y])=>[x+dx,y+dy]));
   }
+  $('flow').replaceChildren();
   $('areas').children[selected].setAttribute('d',pathData(shape.rings));handles();
 };
-viewport.onpointerup=()=>{
+viewport.onpointerup=e=>{
   if(!drag) return;
   const old=drag;drag=null;
-  if(old.type==='brush') {
+  if(old.type==='fall') {finishFall(old.start,pointer(e));return;}
+  if(old.type==='pan') handles();
+  else if(old.type==='brush') {
     if(draft.length>=3) finish();else cancel();
   } else if(old.changed) {remember(old.before);draw();}
 };
@@ -463,8 +544,9 @@ $('roll').onclick=()=>{
   $('seed').value=crypto.getRandomValues(new Uint32Array(1))[0];invalidate();controls();
 };
 $('opacity').addEventListener('input',draw);
-for(const input of all('#editPanel input:not(#opacity):not(#stages):not(#highlightOre)')) input.addEventListener('input',invalidate);
+for(const input of all('#editPanel input:not(#opacity):not(#stages):not(#highlightOre):not(#fallWidth)')) input.addEventListener('input',invalidate);
 window.addEventListener('keydown',e=>{
+  if(drag&&e.key==='Escape') {cancel();return;}
   if(working||trace||drag||document.querySelector('dialog[open]')||e.target.closest('input,select,textarea')) return;
   const key=e.key.toLowerCase(),mod=e.ctrlKey||e.metaKey;
   if(mod) {
@@ -477,7 +559,7 @@ window.addEventListener('keydown',e=>{
   if(key==='0') fit();
   if(key==='escape') {if(view==='edit') cancel();else setView('edit');return;}
   if(view!=='edit') return;
-  const tools={v:'select',p:'pen',n:'node',h:'pan',b:'brush'};
+  const tools={v:'select',p:'pen',n:'node',h:'pan',b:'brush',w:'fall'};
   if(tools[key]) setTool(tools[key]);
   if(key==='g') $('grid').click();
   if(key===' ') {e.preventDefault();space=true;controls();}
@@ -516,7 +598,7 @@ function explain(message) {
     ['water above adjacent land','水面高于相邻陆地，请降低水位或抬高周围陆地。'],
     ['water covers the whole map','水域覆盖了整张地图，请用平原画出陆地或岛屿。'],
     ['invalid water step','相邻水面的高度只能相差一级。'],
-    ['waterfall requires a straight','上下游需要沿同一条格边相接。用多边形工具按住 Shift 绘制直边。'],
+    ['waterfall requires a straight','上下游需要沿直边相接。按 W 选择瀑布工具，跨台地边缘拖动即可自动对齐。'],
     ['multiple downstream','该水域连接了多个下游水面，请保留一个下游。'],
     ['misses the map','有区域太小或落在地图之外，请移动、放大或删除该区域。'],
     ['not a NewGenerator','请打开 NewGenerator 的规划图、引导图或地形 SVG。普通图片请通过「导入图片」提取轮廓。'],
@@ -613,16 +695,50 @@ $('save').onclick=()=>{
   a.download=doc.name+'.terrain.svg';a.click();
   setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 };
+let sizeAxis='width';
+function syncImageSize(commit) {
+  if(!pending||$('keepRatio').disabled) return;
+  const help=$('dimHelp');
+  if(!$('keepRatio').checked) {
+    help.textContent='可分别设置宽高，宽高之和不能超过 511 格。';
+    return;
+  }
+  const value=$(sizeAxis).valueAsNumber;
+  if(!Number.isInteger(value)) return;
+  const size=linkedImageSize(pending,sizeAxis,value);
+  // Leave the active field alone while the user is still typing a number.
+  const other=sizeAxis==='width'?'height':'width';
+  $(other).value=size[other];
+  if(commit) $(sizeAxis).value=size[sizeAxis];
+  help.textContent=size[sizeAxis]===value?'按原图比例取整，宽高之和不能超过 511 格。':
+    '每边至少 12 格，宽高之和最多 511 格。'+(commit?'已':'将')+'调整为 '+size.width+' × '+size.height+'。';
+}
+for(const axis of ['width','height']) {
+  $(axis).oninput=()=>{sizeAxis=axis;syncImageSize(false);};
+  $(axis).onchange=()=>{sizeAxis=axis;syncImageSize(true);};
+}
+$('keepRatio').onchange=()=>syncImageSize(true);
 function dimensions(image=null) {
   pending=image;
   $('templateRow').hidden=!!image;$('template').value='';
+  $('ratioRow').hidden=!image;
   $('width').disabled=$('height').disabled=false;
   $('newTitle').textContent=image?'设置底图尺寸':'新建地图';
-  const ratio=image?image.width/image.height:doc.w/doc.h;
-  const w=clamp(Math.round(Math.min(256,256*ratio,508*ratio/(ratio+1),Math.max(136,180*ratio))),12,256);
-  $('width').value=image?w:doc.w;
-  $('height').value=image?clamp(Math.round(w/ratio),12,511-w):doc.h;
-  $('dimHelp').textContent=image?'图片按目标宽高缩放。确认后可以调整颜色或灰度阈值。':'宽高之和不能超过 511。新建后可用撤销返回。';
+  if(image) {
+    sizeAxis='width';
+    const ratio=image.width/image.height;
+    const w=Math.round(Math.min(256,256*ratio,508*ratio/(ratio+1),Math.max(136,180*ratio)));
+    const size=linkedImageSize(image,'width',w);
+    $('originalSize').textContent='原图 '+image.width+' × '+image.height+' 像素';
+    $('keepRatio').checked=!!size;$('keepRatio').disabled=!size;
+    $('width').value=size?size.width:ratio>1?499:12;
+    $('height').value=size?size.height:ratio>1?12:499;
+    $('dimHelp').textContent=size?'按原图比例取整，宽高之和不能超过 511 格。':
+      '原图比例超出地图尺寸范围，无法保持比例。每边至少 12 格，宽高之和最多 511 格。';
+  } else {
+    $('width').value=doc.w;$('height').value=doc.h;
+    $('dimHelp').textContent='宽高之和不能超过 511。新建后可用撤销返回。';
+  }
   $('confirmNew').textContent=image?'预览轮廓':'创建';
   $('newDialog').showModal();
 }
@@ -640,6 +756,7 @@ $('newDialog').onclose=()=>{pending=null;releaseImages();};
 $('cancelNew').onclick=()=>$('newDialog').close();
 $('newForm').onsubmit=async e=>{
   e.preventDefault();
+  syncImageSize(true);
   const w=+$('width').value,h=+$('height').value;
   if(w+h>511) {$('dimHelp').textContent='宽高之和为 '+(w+h)+'，请缩小到 511 以内。';return;}
   const id=$('template').value;
@@ -672,7 +789,9 @@ async function load(file) {
       if(!design) design=parseDesign((await api('import',{svg:raw})).svg);
       if(!design) throw Error('无法识别地形格式。');
       replace({...design,name});
-      status('已打开 '+file.name+'。道路、坡口和桥位将在规划时确定。');
+      const message=design.limitedLevels?'高于三级的地形已按三级载入，原文件未改动。':'道路、坡口和桥位将在规划时确定。';
+      status('已打开 '+file.name+'。'+message);
+      if(design.limitedLevels) notify(message);
     } else {
       if(!['image/png','image/jpeg','image/webp','image/bmp'].includes(file.type)) throw Error('请选择 PNG、JPEG、WebP、BMP 或地形 SVG。');
       if(file.size>32*1024*1024) throw Error('图片超过 32 MiB。');
@@ -724,7 +843,7 @@ function retrace() {
   const mode=$('mode').value,gray=mode==='height';
   $('palette').hidden=gray;$('thresholds').hidden=!gray;
   $('traceTips').textContent=gray?'低于海平面为水域，越亮地势越高。阈值依次升高，256 表示关闭该级。':'按原图主色指定地形，透明区域作平原。相近色合并，最多显示 10 种。';
-  const thresholds=['sea','tier1','tier2','tier3','tier4'].map(id=>+$(id).value);
+  const thresholds=all('#thresholds input').map(input=>+input.value);
   $('apply').disabled=true;
   try {
     const result=vectorize(trace.pixels,doc.w,doc.h,{mode,palette:trace.palette,thresholds,

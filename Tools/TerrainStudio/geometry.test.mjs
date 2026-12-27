@@ -1,8 +1,36 @@
 // Run with Node 22.7 or later. No browser or third-party packages required.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {cellCenter, mapCell, snapEdge, separate, simplify, outlines, parsePath, pathData, paletteOf,
+import {materials, maxLevel, linkedImageSize, surfaceAt, waterfallStroke, cellCenter, mapCell, snapEdge, separate, simplify, outlines, parsePath, pathData, paletteOf,
         vectorize, fillOf, layer, serialize, example} from './geometry.js';
+
+test('linked import dimensions use either axis of the original image',()=>{
+  const source={width:606,height:390};
+  assert.deepEqual(linkedImageSize(source,'width',256),{width:256,height:165});
+  assert.deepEqual(linkedImageSize(source,'height',130),{width:202,height:130});
+  assert.deepEqual(linkedImageSize({width:390,height:606},'width',130),{width:130,height:202});
+  assert.deepEqual(linkedImageSize({width:1920,height:1080},'height',180),{width:320,height:180});
+});
+
+test('linked sizes respect integer map dimensions, including the combined limit',()=>{
+  assert.deepEqual(linkedImageSize({width:1,height:1},'width',256),{width:255,height:255});
+  assert.deepEqual(linkedImageSize({width:16,height:9},'width',499),{width:327,height:184});
+  assert.deepEqual(linkedImageSize({width:9,height:16},'height',499),{width:184,height:327});
+  assert.deepEqual(linkedImageSize({width:499,height:12},'height',100),{width:499,height:12});
+  assert.equal(linkedImageSize({width:12,height:500},'width',12),null);
+  for(const image of [{width:606,height:390},{width:4,height:7},{width:1,height:40}]) {
+    for(const axis of ['width','height']) for(let value=1;value<=512;value++) {
+      const size=linkedImageSize(image,axis,value);
+      const other=axis==='width'?'height':'width';
+      assert.ok(size.width>=12&&size.height>=12&&size.width+size.height<=511);
+      assert.equal(size[other],Math.round(size[axis]*image[other]/image[axis]));
+      if(value!==size[axis]) {
+        const p=Math.round(value*image[other]/image[axis]);
+        assert.ok(value<12||p<12||value+p>511);
+      }
+    }
+  }
+});
 
 const area=ring=>ring.reduce((sum,[x,y],i)=>{
   const [u,v]=ring[(i+1)%ring.length];
@@ -36,13 +64,61 @@ test('projected coordinates and map markers invert on non-square domains',()=>{
   assert(!xml.includes('image'));
 });
 
-test('constraining polygon edges preserves a map axis at all four borders',()=>{
-  assert.deepEqual(snapEdge([40,51],[50,39],80,60),[51,40]);
-  for(const p of [[150,100],[140,8],[10,1],[5,111],[150,50]]) {
-    const [u,v]=snapEdge([40,51],p,80,60);
-    assert.equal(Math.abs(u-40),Math.abs(v-51));
-    assert.ok(0<=u&&u<=160&&0<=v&&v<=120);
+test('a shift-constrained edge continues across each map border',()=>{
+  assert.deepEqual(snapEdge([40,51],[50,39]),[51,40]);
+  for(const p of [[170,150],[170,-30],[-50,-30],[-50,150]]) {
+    const [u,v]=snapEdge([60,60],p);
+    assert.equal(Math.abs(u-60),Math.abs(v-60));
+    assert.ok((u<0||u>120)&&(v<0||v>120));
   }
+  const rings=[[[-14,-7],[48,-7],[32,34],[-14,25]]];
+  assert.deepEqual(parsePath(pathData(rings)),rings);
+  const xml=serialize({w:60,h:60,players:0,starts:[],shapes:[layer(0,rings)]});
+  assert.match(xml,/viewBox="0 0 120 120"/);
+  assert.ok(xml.includes(pathData(rings)));
+});
+
+const box=(x,y,w,h)=>[[x,y],[x+w,y],[x+w,y+h],[x,y+h]];
+test('water picks the visible level at the first point, through holes and over other water',()=>{
+  const shapes=[layer(2,[box(-15,0,120,100)]),layer(3,[box(10,10,80,80),box(20,20,20,20)]),
+    {water:true,level:3,rings:[box(60,60,12,12)]},layer(1,[box(65,65,4,4)])];
+  assert.deepEqual([[-10,10],[17,16],[23,24],[62,64],[66,66],[150,70]].map(p=>surfaceAt(shapes,p).level),
+    [1,2,1,3,0,0]);
+});
+
+test('waterfall stroke places a grid-aligned common edge in all directions',()=>{
+  const doc={w:180,h:170,shapes:[]};
+  for(const dx of [-1,1]) for(const dy of [-1,1]) for(const width of [2,9,16,20]) {
+    const from=[180-44*dx,170-44*dy],to=[180+44*dx,170+44*dy];
+    const {shapes,lip,create}=waterfallStroke(doc,from,to,width);
+    assert.equal(create,true);
+    assert.deepEqual(shapes.map(s=>[s.water,s.level]),[[false,1],[true,1],[true,0]]);
+    const [a,b]=lip;
+    assert.equal(Math.abs(b[0]-a[0]),width);
+    assert.equal(Math.abs(b[1]-a[1]),width);
+    for(const [x,y] of lip) {
+      assert.ok(Number.isInteger((x+y+1.5)/2));
+      assert.ok(Number.isInteger((y-x+1.5)/2));
+    }
+    for(const s of shapes.slice(-2)) assert.deepEqual([s.rings[0][0],s.rings[0].at(-1)],lip);
+    assert.equal(surfaceAt(shapes,from).level,1);
+    assert.equal(surfaceAt(shapes,to).level,0);
+  }
+  assert.deepEqual(doc.shapes,[]);
+});
+
+test('an existing cliff sets flow in either drag direction, rejecting multiple steps',()=>{
+  const doc={w:160,h:124,shapes:[layer(2,[box(55,30,185,85)])]};
+  const a=[142,67],b=[175,173],plan=waterfallStroke(doc,a,b);
+  assert.deepEqual(waterfallStroke(doc,b,a),plan);
+  assert.equal(plan.create,false);
+  assert.equal(plan.high,1);
+  assert.deepEqual(plan.from,a);
+  assert.ok(waterfallStroke(doc,a,a).error);
+  assert.ok(waterfallStroke(doc,[1,1],[15,15]).error);
+  doc.shapes.push(layer(3,[box(112,44,50,40)]));
+  assert.ok(waterfallStroke(doc,a,b).error);
+  assert.equal(doc.shapes.length,2);
 });
 
 test('linear paths preserve subpaths and reject partial or unsupported commands',()=>{
@@ -52,7 +128,7 @@ test('linear paths preserve subpaths and reject partial or unsupported commands'
   assert.equal(simplify([[0,0],[1,0],[3,0],[3,2],[0,2]],.1).length,4);
 });
 
-const params={mode:'height',thresholds:[55,125,188,235,256],smooth:0,minimum:0,gap:0};
+const params={mode:'height',thresholds:[55,125,188,235],smooth:0,minimum:0,gap:0};
 const pixels=colors=>new Uint8ClampedArray(colors.flatMap(c=>c.length===4?c:[...c,255]));
 const gray=values=>pixels(values.map(v=>[v,v,v]));
 test('grayscale thresholds include the boundary and allow an unused upper tier',()=>{
@@ -60,8 +136,17 @@ test('grayscale thresholds include the boundary and allow an unused upper tier',
   assert.deepEqual(shapes.map(s=>area(s.rings[0])/4),[1,6,4,2]);
   assert.deepEqual(shapes.map(s=>s.level),[0,1,2,3]);
   assert.throws(()=>vectorize(gray([100]),1,1,{...params,thresholds:[120,100]}));
-  const disabled=vectorize(gray([255]),1,1,{...params,thresholds:[50,125,188,256,256]});
+  const disabled=vectorize(gray([255]),1,1,{...params,thresholds:[50,125,188,256]});
   assert.equal(disabled.shapes.at(-1).level,2);
+});
+
+test('the workbench caps colour and grayscale terrain at three tiers',()=>{
+  assert.equal(maxLevel,3);
+  assert.deepEqual(materials,['水域','平原','一级高地','二级高地','三级高地']);
+  assert.throws(()=>vectorize(gray([255]),1,1,{...params,thresholds:[10,20,30,40,50]}));
+  const {shapes}=vectorize(gray([255]),1,1,{...params,mode:'color',palette:[{rgb:[255,255,255],kind:4}]});
+  assert.deepEqual(shapes.map(s=>s.level),[1,2,3]);
+  for(const s of shapes) assert.match(fillOf(s),/^#[0-9a-f]{6}$/);
 });
 
 test('edited colour labels match equivalent grayscale and ignore transparent samples',()=>{
