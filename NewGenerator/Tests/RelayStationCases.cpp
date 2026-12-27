@@ -280,6 +280,86 @@ void BridgeBends(const CliffRules& rules)
     std::cout<<"bridge bends "<<joined<<" connected, "<<graded<<" with two grades\n";
 }
 
+// A raised junction can propose a short dry span before its return
+// to the lower road. Both the head and the descent may clear a home
+// individually while the strip *between* them cuts through the plot.
+// Compare the assigned road surface against the whole buildable disk.
+bool SharedFrontage(const CliffRules& rules)
+{
+    int cases=0,bad=0,direct=0,retained=0,controls=0;
+    for (int facing=0;facing<4;++facing) {
+        TerrainPlan terrain{HeightField(104,104)};
+        auto& map=terrain.levels;
+        DescribeRegionLevels({{}},map);
+        const auto centre=map.symmetry.center;
+        DistrictLink road{facing%2,2,0,centre};
+        road.straight=true;
+        auto profile=CliffRules::Highway();
+        profile.fit=GuideFit::Follow;
+        for (int end:{0,1}) {
+            const int f=(facing+2*end)%4;
+            const auto tip=PathEnd::ToBoundary(map,centre,f,profile.lanes);
+            road.ends[end]={tip.terminal,f,CliffPort::Center};
+        }
+        auto graph=PathGraph::Plan(map,std::array{PathDemand{road,profile}},rules.PathFixtures());
+        const auto& path=graph.Sections().front();
+        const auto line=path.Guide();
+        const int mid=int(line.size()/2);
+        for (int sign:{-1,1}) for (int hand:{-1,1}) for (int area:{450,800}) {
+            const auto at=[&](int d){ return mid+sign*d; };
+            const auto cut=[&](int a,int b){return CurveCut{std::min(at(a),at(b)),std::max(at(a),at(b))};};
+            const auto step=line[at(1)]-line[mid];
+            const Point side{hand*step.y,-hand*step.x};
+            terrain.water.startArea=area;
+            const int limit=StartPlot::DiskSquared(area),r=int(std::sqrt(limit));
+            for (int across:{0,r-2,r,r+1,r+12}) for (int along:{r+8,r+10,r+14,r+30}) {
+                const auto home=line[at(along)]+Point{side.x*across,side.y*across};
+                const bool far=across>r+1 || along>=r+30;
+                terrain.water.settlement.slots={{home,1,0,0}};
+                const auto inside=[&](Point p) {
+                    const auto d=p-home;
+                    return d.x*d.x+d.y*d.y<=limit;
+                };
+                PathIntervals plan(int(line.size()),{PathRun::Land,4});
+                plan.Anchor({mid,mid},{PathRun::Land,4});
+                plan.Set(cut(1,1),{PathRun::HighBridge,4});
+                plan.Set(cut(2,61),{PathRun::Land,0});
+                plan.Set(cut(62,79),{PathRun::HighBridge,4});
+                const auto shared=[&](int i) {
+                    for (int lane=-profile.lanes/2;lane<=profile.lanes/2;++lane)
+                        if (inside(line[at(i)]+Point{lane*side.x,lane*side.y})) return true;
+                    return false;
+                };
+                ++cases;
+                try {
+                    FixedSpace held;
+                    ProjectPathStations(path,plan,terrain,rules,held,17);
+                    Check(plan.At(mid)==PathRun{PathRun::Land,4},"lost upper contact");
+                    Check(plan.At(at(70)).form==PathRun::HighBridge,"lost far span");
+                    Check(!std::ranges::any_of(held.uneven,inside) &&
+                        !std::ranges::any_of(held.sockets,inside),"plot crosses a wing");
+                    for (int i=2;i<=60;++i) if (shared(i))
+                        Check(plan.At(at(i))==PathRun{PathRun::Land,0},"approach crosses plot");
+                    const auto spans=std::ranges::count_if(plan.Starts(),[](const auto& run) {
+                        return run.second.form==PathRun::HighBridge;
+                    });
+                    if (far) {
+                        Check(spans==2,"dropped a clear span");
+                        ++controls;
+                    } else if (spans==1) ++direct;
+                    else ++retained;
+                } catch (const std::exception& e) {
+                    if (++bad<=4) std::cout<<"FAIL frontage "<<facing<<" "<<sign<<" "<<hand<<" "
+                        <<area<<" "<<across<<" "<<along<<" "<<e.what()<<std::endl;
+                }
+            }
+        }
+    }
+    std::cout<<"shared frontage "<<cases<<" tested, "<<bad<<" failed, "<<direct<<" direct, "
+        <<retained<<" bridged, "<<controls<<" clear controls"<<std::endl;
+    return !bad && direct && retained && controls;
+}
+
 bool PlotBends(const CliffRules& rules)
 {
     int passed=0,bad=0;
@@ -527,6 +607,7 @@ int wmain(int argc,wchar_t** argv)
     BridgeBends(rules);
     BesideSeam(rules);
     CoupledGrades(rules);
+    const bool frontage=SharedFrontage(rules);
     const bool plots=PlotGrades(rules);
     const bool bends=PlotBends(rules);
     const bool meetings=PlotJunctions(rules);
@@ -555,5 +636,5 @@ int wmain(int argc,wchar_t** argv)
                 ++bad;
             }
     std::cout<<"relay stations "<<ok<<" passed, "<<bad<<" failed, "<<possible<<" with clearance witness\n";
-    return bad!=0 || !plots || !bends || !meetings;
+    return bad!=0 || !plots || !bends || !meetings || !frontage;
 }

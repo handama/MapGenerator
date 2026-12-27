@@ -117,10 +117,157 @@ void Wide(int width,bool vertical,int shear,int offset,bool symmetric,bool join)
     }
     Require(reached.contains(last),"broken crossing");
 }
+
+// Two islands approach a surveyed crossing from opposite sides. A
+// centre that slides inward sees a monotonically smaller clearance.
+// If even the first possible pair collides, no symmetric chain fits.
+void PinchedChannels()
+{
+    constexpr int n=124,half=56;
+    constexpr int low=BankRelay::Radius-1+2*ShoreClearance+1;
+    constexpr int guard=BankRelay::Radius+ShoreClearance;
+    int joined=0,separate=0,shifted=0;
+    for (bool vertical:{false,true}) for (int start:{32,34,36,38,40,42,44,46})
+        for (int height:{11,12,13,14,15,16,17}) {
+            HeightField field(n,n);
+            field.symmetry={MapSymmetry::Transform::Center,2,2*n,{n,n}};
+            const auto at=[&](int x,int y) {
+                return vertical ? Point{n+y,n+x-half} : Point{n+x-half,n+y};
+            };
+            std::vector<RegionSpan> river;
+            for (int i=1;i<2*half;++i) for (int j=-35;j<=35;++j) {
+                if (i>=start && i<=2*half-start && std::abs(j)>=height && std::abs(j)<height+6) continue;
+                const auto p=at(i,j);
+                river.push_back({p.y,p.x,p.x+1});
+            }
+            const auto rims=OutlineRegionSpans(UnionRegionSpans(std::move(river)),false);
+            const CurveRegionValues wet(field.Extent(),std::array{CurveRegionSource{1,rims}});
+            const auto open=[&](int x) {
+                const int d=std::max(0,start-x);
+                return d*d+height*height>guard*guard;
+            };
+            const std::array axes{BankApproach{at(0,0),at(2*half,0),1,2,2*half,0}};
+            Labels groups{0,1,2};
+            std::vector<BankApproach> sites;
+            std::vector<Point> centres;
+            JoinWideReaches(field,wet,axes,groups,sites,centres);
+            if (!open(low)) {
+                Require(groups[1]!=groups[2] && sites.empty() && centres.empty(),"joined through island");
+                ++separate;
+                continue;
+            }
+            Require(groups[1]==groups[2] && sites.size()==3 && centres.size()==2,"missed two relay windows");
+            Require(field.symmetry.Map(centres[0])==centres[1],"asymmetric relay pair");
+            const auto station=vertical ? centres.front().y-n+half : centres.front().x-n+half;
+            Require(station>=low && open(station),"misplaced relay");
+            ++joined;
+            shifted+=!open(RelayStations(2*half,true).front());
+            std::map<int,BankNetwork::Rows> caps;
+            ProjectLandings(sites,false,caps,centres,2);
+            for (const auto& site:sites) {
+                const BridgeSpan span{site.a,site.b,0,false,false};
+                Require(span.Length()==site.length && site.length<=SingleWaterGap,"span exceeds deck");
+                for (int lane=-1;lane<=1;++lane) for (int j=1;j<site.length;++j)
+                    Require(wet[field.Index(span.At(j,lane))]==1,"deck over original island");
+            }
+        }
+    Require(joined && separate && shifted,"missing channel controls");
+    std::cout<<"pinched channels "<<joined<<" joined, "<<separate<<" separated, "<<shifted<<" moved\n";
+}
+
+// Compare the projected centres with exhaustive placements on a
+// short diagnostic axis. The two recesses need not line up. A valid
+// exchanged crossing must use exactly the reflected set of stations.
+void StationWindows()
+{
+    constexpr int r=BankRelay::Radius-1,lo=2*ShoreClearance+1;
+    int joined=0,blocked=0,changed=0;
+    for (int length:{87,99,104,111,112,119,126,136,145})
+        for (int a:{22,24,26,32,42}) for (int b:{23,25,30,39}) for (int gap:{0,2,5})
+            for (bool exchange:{false,true}) for (bool centre:{false,true}) {
+                const auto clear=[&](int s) {
+                    return (s>=a && s<=a+gap) || (length-s>=b && length-s<=b+gap) ||
+                        (centre && std::abs(2*s-length)<=gap);
+                };
+                std::vector<int> cells;
+                for (int s=lo+r;s<=length-lo-r;++s) if (clear(s)) cells.push_back(s);
+                auto valid=[&](std::span<const int> stations) {
+                    if (stations.empty()) return false;
+                    int start=0;
+                    for (int s:stations) {
+                        const int leg=s-r-start;
+                        if (leg<lo || leg>MainlandReach || !clear(s)) return false;
+                        if (exchange && std::ranges::find(stations,length-s)==stations.end()) return false;
+                        start=s+r;
+                    }
+                    return length-start>=lo && length-start<=MainlandReach;
+                };
+                std::vector<int> trial;
+                const auto possible=[&](auto&& self,std::size_t first)->bool {
+                    if (valid(trial)) return true;
+                    for (auto i=first;i<cells.size();++i) {
+                        if (!trial.empty() && cells[i]-trial.back()<2*r+lo) continue;
+                        trial.push_back(cells[i]);
+                        if (self(self,i+1)) return true;
+                        trial.pop_back();
+                    }
+                    return false;
+                };
+                const auto stations=FitRelayStations(length,exchange,clear);
+                if (possible(possible,0)) {
+                    Require(valid(stations),"missed a legal relay chain");
+                    ++joined;
+                    changed+=!valid(RelayStations(length,exchange));
+                } else {
+                    Require(stations.empty(),"joined across an impossible landing");
+                    ++blocked;
+                }
+            }
+    Require(joined && blocked && changed,"no station contrast");
+    std::cout<<"landing intervals "<<joined<<" joined, "<<blocked<<" separated, "<<changed<<" moved\n";
+}
+
+// One new shoulder may close a shallow pocket. A different bank,
+// an established water body, or the minimum area changes the result.
+void LandingPockets()
+{
+    int count=0;
+    for (int w:{1,2,3,5,7,8,10,12}) for (int h:{1,2,3,5,7,10}) for (int side=0;side<4;++side)
+        for (int mode=0;mode<3;++mode) {
+            BankNetwork network;
+            network.land.resize(2);
+            BankNetwork::Rows wet;
+            for (int y=100;y<100+h;++y) wet.push_back({y,100,100+w});
+            const auto rims=OutlineRegionSpans(wet,false);
+            Require(rims.size()==1,"pocket outline");
+            std::map<int,BankNetwork::Rows> caps;
+            for (auto e:rims.front().Edges()) {
+                const auto p=e.high;
+                const RegionSpan cell{p.y,p.x,p.x+1};
+                if (e.outward==side) caps[1].push_back(cell);
+                if (e.outward!=side || mode==1)
+                    network.land[mode==2 && e.outward==(side^2)].push_back(cell);
+            }
+            for (auto& bank:network.land) bank=UnionRegionSpans(std::move(bank));
+            const auto noses=OutlineRegionSpans(UnionRegionSpans(caps.at(1)),true);
+            const bool absorbed=EnclosedByLanding(rims.front(),noses,network,caps);
+            Require(absorbed==(mode==0 && w*h<MinimumConnectedRegionArea),"merged water pocket with wrong bank");
+            ++count;
+        }
+    std::cout<<"landing pockets "<<count<<" passed\n";
+}
 }
 
 int main()
 {
+    try {
+        StationWindows();
+    PinchedChannels();
+        LandingPockets();
+    } catch (const std::exception& e) {
+        std::cout<<"FAIL landing "<<e.what()<<'\n';
+        return 1;
+    }
     int passed=0,failed=0;
     for (int length=117;length<512;++length) for (bool exchanged:{false,true}) {
         const auto locations=RelayStations(length,exchanged);

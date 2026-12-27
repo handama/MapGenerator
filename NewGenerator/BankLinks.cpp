@@ -1114,6 +1114,13 @@ static void ProjectLandings(std::span<BankApproach> sites,bool strait,
     }
 }
 
+static bool SmallLandingInlet(const Contour& rim,std::span<const Contour> caps)
+{
+    const auto area=TwiceDirectedArea(rim.Edges());
+    return rim.closed && area<0 && -area<2*MinimumConnectedRegionArea &&
+        std::ranges::any_of(rim.Edges(),[&](auto e){return Covers(caps,e.high);});
+}
+
 static void JoinLandings(const HeightField& map,WaterPlan& plan,std::map<int,std::vector<RegionSpan>>& additions)
 {
     auto& sea=plan.regions.front();
@@ -1128,9 +1135,7 @@ static void JoinLandings(const HeightField& map,WaterPlan& plan,std::map<int,std
         // rim in the sea. Compare both with the *outer* bank, before
         // requiring a single connected island. Never merge dry fragments.
         const auto inlet=[&](const Contour& rim,std::span<const Contour> bank) {
-            const auto area=TwiceDirectedArea(rim.Edges());
-            if (!rim.closed || area>=0 || -area>=2*MinimumConnectedRegionArea ||
-                !std::ranges::any_of(rim.Edges(),[&](auto e){ return Covers(caps,e.high); })) return false;
+            if (!SmallLandingInlet(rim,caps)) return false;
             for (auto row:MapInterior(map,{rim})) for (int x=row.first;x<row.past;++x)
                 if (!Covers(bank,{x,row.y})) return false;
             return true;
@@ -1385,6 +1390,62 @@ static bool RelaySpace(const HeightField& map,const CurveRegionValues& wet,Point
     return true;
 }
 
+// On a broken channel the evenly spaced centres can fall on two
+// different promontories. Project all usable stations of the complete
+// orbit in one pass. A leg may use the same rounded landing allowance
+// as a direct crossing. The terminal gap counts on both banks.
+static std::vector<int> FitRelayStations(int length,bool exchanged,const auto& available)
+{
+    constexpr int r=BankRelay::Radius-1,low=2*ShoreClearance+1;
+    struct Cost {
+        int stretch=0,count=0,squares=0;
+        auto operator<=>(const Cost&) const = default;
+        void Add(int gap) {
+            const int extra=std::max(0,gap-SingleWaterGap);
+            stretch+=extra*extra;
+            squares+=gap*gap;
+        }
+    };
+    struct State { Cost cost; int previous; };
+    const int end=exchanged ? length/2 : length-r-low;
+    if (end<r+low) return {};
+    std::vector<std::optional<State>> best(end+1);
+    std::optional<State> goal;
+    for (int s=r+low;s<=end;++s) {
+        std::optional<State> row;
+        const auto include=[&](Cost cost,int previous,int gap) {
+            if (gap<low || gap>MainlandReach) return;
+            cost.Add(gap);
+            ++cost.count;
+            if (!row || cost<row->cost) row=State{cost,previous};
+        };
+        include({},-1,s-r);
+        for (int i=std::max(r+low,s-2*r-MainlandReach);i<=s-2*r-low;++i)
+            if (best[i]) include(best[i]->cost,i,s-2*r-i);
+        if (!row || !available(s) || (exchanged && s*2!=length && !available(length-s))) continue;
+        best[s]=row;
+        auto total=row->cost;
+        if (exchanged) {
+            total.stretch*=2;
+            total.squares*=2;
+            total.count=2*total.count-int(s*2==length);
+        }
+        if (!exchanged || s*2!=length) {
+            const int gap=length-(exchanged ? 2 : 1)*(s+r);
+            if (gap<low || gap>MainlandReach) continue;
+            total.Add(gap);
+        }
+        if (!goal || total<goal->cost) goal=State{total,s};
+    }
+    if (!goal) return {};
+    std::vector<int> stations;
+    for (int s=goal->previous;s>=0;s=best[s]->previous) stations.push_back(s);
+    std::ranges::reverse(stations);
+    if (exchanged) for (int i=int(stations.size())-1;i>=0;--i)
+        if (stations[i]*2!=length) stations.push_back(length-stations[i]);
+    return stations;
+}
+
 // Only components for which neither a single landing nor a shared turn
 // exists need a multi-span crossing. Pay for every member of a symmetry
 // orbit together. All pads and connections enter the original water plan.
@@ -1397,16 +1458,17 @@ static void JoinWideReaches(const HeightField& map,const CurveRegionValues& wet,
     std::map<Axis,const BankApproach*> placed;
     for (const auto& a:axes) if (groups[a.from]!=groups[a.to]) placed[{a.a,a.b}]=&a;
     struct Family {
-        struct Line { const BankApproach* axis; std::vector<int> stations; };
+        struct Line { const BankApproach* axis; bool reversed; };
         std::vector<Line> lines;
+        bool exchanged;
+        std::vector<int> stations;
     };
     std::vector<Family> families;
     for (auto [key,c]:placed) {
+        if (c->length<2*(BankRelay::Radius+2*ShoreClearance)) continue;
         const bool exchanged=action.Enabled() && action.order%2==0 &&
             action.Map(c->a,action.order/2)==c->b && action.Map(c->b,action.order/2)==c->a;
-        const auto stations=RelayStations(c->length,exchanged);
-        if (stations.empty()) continue;
-        Family f{{{c,stations}}};
+        Family f{{{c,false}},exchanged,RelayStations(c->length,exchanged)};
         bool complete=true;
         for (int k=1;k<action.order;++k) {
             auto a=action.Map(key.first,k),b=action.Map(key.second,k);
@@ -1418,33 +1480,49 @@ static void JoinWideReaches(const HeightField& map,const CurveRegionValues& wet,
                 std::ranges::any_of(f.lines,[&](const auto& prior) {
                     return prior.axis->Overlaps(a,b,2*BankRelay::Radius+ShoreClearance);
                 })) {complete=false;break;}
-            auto& member=f.lines.emplace_back(Family::Line{it->second,stations});
-            if (reversed) {
-                for (auto& s:member.stations) s=c->length-s;
-                std::ranges::reverse(member.stations);
-            }
+            f.lines.push_back({it->second,reversed});
         }
         if (complete) families.push_back(std::move(f));
     }
     const auto rank=[](const Family& f) {
         const auto& a=*f.lines.front().axis;
-        return std::tuple{f.lines.size()*(1+f.lines.front().stations.size()),-a.slack,a.length,a.a};
+        return std::tuple{f.lines.size()*(1+std::max<std::size_t>(1,f.stations.size())),-a.slack,a.length,a.a};
     };
     std::ranges::sort(families,{},rank);
-    for (const auto& f:families) {
+    std::map<Point,bool> clearance;
+    for (auto& f:families) {
         if (std::ranges::all_of(f.lines,[&](const auto& line){
             return groups[line.axis->from]==groups[line.axis->to];
         })) continue;
-        const auto clear=[&](const Family::Line& line) {
-            const auto* c=line.axis;
+        if (std::ranges::any_of(f.lines,[&](const auto& line) {
             constexpr int reach=BankRelay::Radius+ShoreClearance;
-            for (const auto& other:chosen) if (other.Overlaps(c->a,c->b,reach)) return false;
-            const BridgeSpan span{c->a,c->b,0,false,false};
-            for (int s:line.stations) if (!RelaySpace(map,wet,span.At(s,0))) return false;
+            return std::ranges::any_of(chosen,[&](const auto& other) {
+                return other.Overlaps(line.axis->a,line.axis->b,reach);
+            });
+        })) continue;
+        const int length=f.lines.front().axis->length;
+        const auto available=[&](int s) {
+            for (const auto& [axis,reversed]:f.lines) {
+                const BridgeSpan span{axis->a,axis->b,0,false,false};
+                const auto p=span.At(reversed ? length-s : s,0);
+                auto [it,fresh]=clearance.try_emplace(p);
+                if (fresh) it->second=RelaySpace(map,wet,p);
+                if (!it->second) return false;
+            }
             return true;
         };
-        if (!std::ranges::all_of(f.lines,clear)) continue;
-        for (const auto& [c,stations]:f.lines) {
+        // Equal gaps give the minimum spread with no extra projection.
+        // A tight bend can move that optimum off the usable part of the
+        // axis. Determine the entire chain before adding any dry cells.
+        if (f.stations.empty() || !std::ranges::all_of(f.stations,available))
+            f.stations=FitRelayStations(length,f.exchanged,available);
+        if (f.stations.empty()) continue;
+        for (const auto& [c,reversed]:f.lines) {
+            auto stations=f.stations;
+            if (reversed) {
+                for (auto& s:stations) s=length-s;
+                std::ranges::reverse(stations);
+            }
             const BridgeSpan span{c->a,c->b,0,false,false};
             int prior=c->from,start=0;
             const auto leg=[&](int end,int id) {
@@ -1714,6 +1792,27 @@ static void KeepFrameBanks(const HeightField& map,std::span<ContactPlanner::Face
     clearings=UnionRegionSpans(std::move(clearings));
 }
 
+// Two shoulders around a bend can seal a pocket at the same bank.
+// At least one edge must be new, and the entire perimeter must lie
+// on that one bank or on its own extension.
+static bool EnclosedByLanding(const Contour& rim,std::span<const Contour> noses,
+    const BankNetwork& banks,const std::map<int,BankNetwork::Rows>& caps)
+{
+    if (!SmallLandingInlet(rim,noses)) return false;
+    for (const auto& [id,rows]:caps) {
+        if (id>int(banks.land.size())) continue;
+        const auto& original=banks.land.at(id-1);
+        const auto added=UnionRegionSpans(rows);
+        bool extended=false;
+        if (std::ranges::all_of(rim.Edges(),[&](auto e) {
+            if (Covers(original,e.high)) return true;
+            extended=true;
+            return Covers(added,e.high);
+        }) && extended) return true;
+    }
+    return false;
+}
+
 std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
     std::span<ContactPlanner::Face> faces,std::vector<RegionSpan>& clearings,std::span<const Point> homes,bool connect)
 {
@@ -1781,7 +1880,11 @@ std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
     std::vector<std::vector<Contour>> adjusted;
     for (const auto& face : faces) {
         auto next=CombineRegionRims(face.rims,noses,RimOperation::Subtract,false);
-        if (next.size()!=face.rims.size()+extra.at(adjusted.size()+1)) return {};
+        const auto expected=face.rims.size()+extra.at(adjusted.size()+1);
+        if (next.size()>expected) std::erase_if(next,[&](const Contour& rim) {
+            return EnclosedByLanding(rim,noses,banks,caps);
+        });
+        if (next.size()!=expected) return {};
         adjusted.push_back(std::move(next));
     }
     for (std::size_t i=0;i<faces.size();++i) faces[i].rims=std::move(adjusted[i]);

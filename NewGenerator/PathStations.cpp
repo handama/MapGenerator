@@ -412,6 +412,48 @@ bool InvadesPlot(const FixedSpace& seat,const WaterPlan& water,bool includeAppro
     return false;
 }
 
+// A level road may share a buildable disk. Two individually clear
+// interfaces can still raise the entire intervening strip across that
+// disk. Keep one station in each connected reach on the home plane.
+// A station bounds this projection only, not a physical landing or
+// a junction for subsequent support design.
+std::set<int> SharedLand(const PathCurve& path,const PathIntervals& plan,
+    const TerrainPlan& terrain,const CliffRules& rules,int first,int last)
+{
+    auto limits=plan.Anchors();
+    const auto line=path.Guide();
+    const int radius=StartPlot::DiskSquared(terrain.water.startArea);
+    for (const auto& home:terrain.water.settlement.slots) {
+        const auto at=home.target;
+        if (!terrain.levels.Contains(at)) continue;
+        const PathRun flat{PathRun::Land,terrain.levels.Level(at)};
+        int closest=-1,best=0;
+        for (int i=first;i<=last;++i) {
+            const auto p=line[i];
+            const auto d=p-at;
+            const int distance=d.x*d.x+d.y*d.y;
+            const auto touches=[&](Point step) {
+                for (auto offset:rules.CrossSection(path.Profile().family,step)) {
+                    const auto q=d+offset;
+                    if (q.x*q.x+q.y*q.y<=radius) return true;
+                }
+                return false;
+            };
+            const int reach=path.Profile().lanes/2;
+            const int dx=std::max(0,std::abs(d.x)-reach),dy=std::max(0,std::abs(d.y)-reach);
+            if (dx*dx+dy*dy<=radius && plan.At(i)==flat && (distance<=radius ||
+                (i<last && touches(line[i+1]-p)) || (i>first && touches(p-line[i-1])))) {
+                if (closest<0 || distance<best) { closest=i; best=distance; }
+            } else if (closest>=0) {
+                limits.insert(closest);
+                closest=-1;
+            }
+        }
+        if (closest>=0) limits.insert(closest);
+    }
+    return limits;
+}
+
 // A declaration borrows only the footprint of a fixed interface.
 FixedSpace Declaration(const PathCurve& path,const Change& change,CurveCut seat,const CliffRules& rules,bool wet)
 {
@@ -620,8 +662,9 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
         return side.level==run.level-4 ? side.waterOwner : 0;
     };
     std::map<int,int> projected;
+    const auto limits=SharedLand(path,plan,terrain,rules,first,last);
     std::vector<int> ends{first};
-    for (int i : plan.Anchors()) if (i>first && i<last) ends.push_back(i);
+    for (int i : limits) if (i>first && i<last) ends.push_back(i);
     ends.push_back(last);
     PathIntervals result(plan.Size());
     for (std::size_t k=1; k<ends.size(); ++k) {
@@ -739,7 +782,7 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
             return true;
         };
         const auto terminal=[&](int side,PathRun run) {
-            return !path.Ends()[side].fixed && !plan.Anchors().contains(side ? b : a)
+            return !path.Ends()[side].fixed && !limits.contains(side ? b : a)
                 && (run.form!=PathRun::HighBridge || path.Profile().family==BoundaryFamily::Highway);
         };
         while (Required(steps)>length || !capacity()) {
@@ -767,9 +810,9 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
             // already next to an anchored station, in either direction.
             const auto target=step.Contact(step.seat);
             int distance=plan.Size();
-            if (plan.Anchors().contains(a) || (a==first && path.Ends()[0].fixed))
+            if (limits.contains(a) || (a==first && path.Ends()[0].fixed))
                 distance=std::min(distance,std::max(0,target-a));
-            if (plan.Anchors().contains(b) || (b==last && path.Ends()[1].fixed))
+            if (limits.contains(b) || (b==last && path.Ends()[1].fixed))
                 distance=std::min(distance,std::max(0,b-target));
             return std::pair{!step.Head(),distance};
         });
