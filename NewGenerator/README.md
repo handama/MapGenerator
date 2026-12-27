@@ -59,7 +59,7 @@ python -B -X utf8 NewGenerator/Tests/VerifyTerrainSketch.py Release/SketchCheck 
 python -B -X utf8 NewGenerator/Tests/VerifyTerrainSketch.py Release/TrailPreviews --tiles $tiles --trail-previews
 # 小路接小路，24 种方向组合和 4 种特殊接法均生成 YRM 并检查实际端口
 python -B -X utf8 NewGenerator/Tests/VerifyTerrainSketch.py Release/TrailTees --tiles $tiles --trail-tees
-# 弯道十字口原稿和 40 种分笔、相邻接入及贯通路口的 YRM 回读
+# 弯道和近距十字口两份原稿，以及 56 种分笔、合并、错开及贯通路口的 YRM 回读
 python -B -X utf8 NewGenerator/Tests/VerifyTerrainSketch.py Release/TrailCrossings --tiles $tiles --trail-crossings
 ```
 

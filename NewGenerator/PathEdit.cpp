@@ -742,12 +742,14 @@ void PathGraph::BindStreetEnds(const TerrainPlan& terrain,std::span<const PathFi
         }
         return arms;
     };
-    const auto bind=[&](const PathCurve* carrier,Point at,std::span<const Stem> stems) {
+    const auto bind=[&](const PathCurve* carrier,Point at,std::span<const Stem> stems,
+                        std::optional<std::size_t> displaced={}) {
         const auto ground=face(at);
         if (ground.waterOwner) return;
         auto fixed=FixedNodes();
         if (drawn) for (auto [slot,end]:stems)
             std::erase_if(fixed,[&](const auto& stamp){return stamp.node==sections_[slot].nodes_[end];});
+        if (displaced) std::erase_if(fixed,[&](const auto& stamp){return stamp.node==*displaced;});
         const auto arms=armsAt(carrier,at,stems);
         bool attached=false;
         for (const auto& shape:fixtures) {
@@ -846,35 +848,104 @@ void PathGraph::BindStreetEnds(const TerrainPlan& terrain,std::span<const PathFi
                 }
             }
             if (contacts.empty()) continue;
-            // As for an upgrade in InsertJunction, two independent tees
-            // can share a node only if their actual native bodies overlap.
-            const auto tee=[&](Point at) -> std::optional<PathEnd> {
+            // Plan adjacent contacts before either cut consumes the other's
+            // approach. Even disjoint bodies need room between facing sockets.
+            const auto tee=[&](Point at) {
                 const auto arms=armsAt(&host,at,contacts.at(at));
                 for (const auto& shape:fixtures) {
-                    const auto ends=BindMouths(shape,arms);
-                    if (!ends.empty()) return ends.front();
+                    auto ends=BindMouths(shape,arms);
+                    if (!ends.empty()) return ends;
                 }
-                return {};
+                return std::vector<PathEnd>{};
             };
-            std::vector<Point> order;
-            for (auto p:host.Guide()) {
+            const auto guide=host.Guide();
+            struct Contact { int station; std::optional<std::size_t> displaced; };
+            std::vector<Contact> order;
+            for (int i=0;i<int(guide.size());++i) {
+                const auto p=guide[i];
                 if (!contacts.contains(p)) continue;
-                if (!order.empty() && contacts.at(p).size()==1 && contacts.at(order.back()).size()==1) {
-                    const auto q=order.back(),gap=p-q;
-                    if (std::max(std::abs(gap.x),std::abs(gap.y))==1 && face(p)==face(q)) {
-                        const auto a=tee(p),b=tee(q);
-                        if (a && b && a->Mouth().facing==(b->Mouth().facing^2) && JointOverlap(map,*a,*b)) {
-                            const auto [first,last]=std::minmax(p,q);
-                            contacts.at(first).push_back(contacts.at(last).front());
-                            order.back()=first;
-                            continue;
+                order.push_back({i,{}});
+                if (order.size()<2 || contacts.at(p).size()!=1) continue;
+                auto& previous=order[order.size()-2];
+                const int k=previous.station,gap=i-k;
+                const auto q=guide[k];
+                if (gap>CliffPortApproach || contacts.at(q).size()!=1 || face(p)!=face(q)) continue;
+                const auto a=tee(q),b=tee(p);
+                if (a.empty() || b.empty() || a[2].socket.facing!=(b[1].socket.facing^2)) continue;
+                const auto axis=GridStep(a[2].Mouth().facing);
+                const auto along=[&](int n){return q+Point{axis.x*n,axis.y*n};};
+                if (p!=along(gap)) continue;
+                const auto span=b[1].socket.cell-a[2].socket.cell;
+                const int room=(span.x*axis.x+span.y*axis.y)/(axis.x*axis.x+axis.y*axis.y);
+                if (room>=0 && !JointOverlap(map,a.front(),b.front())) continue;
+                if (a.front().Mouth().facing==(b.front().Mouth().facing^2)) {
+                    const auto [first,last]=std::minmax(p,q);
+                    contacts.at(first).push_back(contacts.at(last).front());
+                    previous.station=first==q ? k : i;
+                    order.pop_back();
+                    continue;
+                }
+                // Spread same-side tees by the socket deficit. Both stops
+                // are provisional until their two cuts have been published.
+                const int shift=-room;
+                if (shift<=0 || host.Profile().directions!=8) continue;
+                const int back=shift/2+(shift%2 && q>p),forward=shift-back;
+                const auto l=along(-back),r=along(gap+forward);
+                if (k<=back || i+forward+1>=int(guide.size()) ||
+                    (back && contacts.contains(l)) || (forward && contacts.contains(r))) continue;
+                bool clear=true;
+                for (int n=-back;n<=gap+forward;++n)
+                    if (guide[k+n]!=along(n) || face(guide[k+n])!=face(q) ||
+                        ((n<0 || n>gap) && contacts.contains(guide[k+n]))) clear=false;
+                if (!clear) continue;
+                const auto [slot,end]=contacts.at(q).front();
+                const auto [other,tip]=contacts.at(p).front();
+                auto& left=sections_[slot];
+                auto& right=sections_[other];
+                const auto& u=left.Ends()[1-end];
+                const auto& v=right.Ends()[1-tip];
+                // Two parallel short strokes can also overlap at their free
+                // stops. Keep each stroke straight if both ends must move.
+                if (slot!=other && u.IsStop() && v.IsStop() && JointOverlap(map,u,v)) {
+                    const auto movable=[&](const PathCurve& line,Point delta) {
+                        const auto g=line.Guide();
+                        if (g.size()<2) return false;
+                        const auto step=g[1]-g[0];
+                        for (std::size_t m=0;m<g.size();++m) {
+                            if (m && g[m]-g[m-1]!=step) return false;
+                            if (!map.Contains(g[m]+delta) || face(g[m]+delta)!=face(q)) return false;
                         }
+                        for (const auto& stop:line.Ends()) for (const auto& f:stop.fixed->frames) {
+                            const auto at=stop.Origin()+delta+f.offset;
+                            if (!map.Contains(at) || face(at)!=face(q)) return false;
+                        }
+                        return true;
+                    };
+                    const auto translate=[](PathCurve& line,Point delta) {
+                        for (auto& cell:line.guide_) cell=cell+delta;
+                        for (auto& stop:line.ends_) {
+                            stop.terminal=stop.terminal+delta;
+                            stop.socket.cell=stop.socket.cell+delta;
+                        }
+                    };
+                    if (movable(left,l-q) && movable(right,r-p)) {
+                        translate(left,l-q);
+                        translate(right,r-p);
                     }
                 }
-                order.push_back(p);
+                contacts[l]=contacts.at(q);
+                contacts[r]=contacts.at(p);
+                previous.station=k-back;
+                i+=forward;
+                order.back()={i,sections_[slot].nodes_[end]};
             }
-            // Cut from the far end so the remaining contacts stay on j.
-            for (auto p:order | std::views::reverse) bind(&sections_[j],p,contacts.at(p));
+            // Copy positions before splitting invalidates the original guide.
+            std::vector<Point> positions;
+            for (auto c:order) positions.push_back(guide[c.station]);
+            for (std::size_t n=order.size();n>0;--n) {
+                const auto at=positions[n-1];
+                bind(&sections_[j],at,contacts.at(at),order[n-1].displaced);
+            }
         }
     } else for (std::size_t i=0;i<sections_.size();++i) for (std::size_t j=0;j<i;++j) {
         const auto& a=sections_[i];

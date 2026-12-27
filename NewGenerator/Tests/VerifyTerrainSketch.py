@@ -242,6 +242,14 @@ def trail_crossings(args, full=False):
     require({svg.point(r) for r in nodes if r['kind'] == 'stop'} == {(149, 86)} and
             (109, 52) in {svg.point(r) for r in nodes if r['kind'] == 'exit'}, 'lost the outer trail ends')
 
+    near = fixture.with_name('NearTrailContacts.terrain.svg')
+    case = svg.generate(args, 'near-contacts', near, '--terrain-wave', '50', '--connectivity', '35',
+                        '--ore', '40', '--roads', '0', '--highways', '0', '--slopes', '50', '--hills', '0',
+                        '--wetness', '50', '--veg', '50', '--surface-density', '45', '--tech', '0')
+    svg.verify_case(args, case, None, None)
+    verify_roads(case, 4, kinds={'trail'})
+    check(case / 'stages', {(146, 42): {'trail': 4}})
+
     # Test the same topology on orthogonal and diagonal native axes.
     for a, b in [(1, 0), (0, 1), (1, 1), (1, -1)]:
         def stroke(*points):
@@ -254,6 +262,10 @@ def trail_crossings(args, full=False):
         cases = {
             'exact': (trunk, left, right),
             'split': (stroke((-36, 0), (0, 0)), stroke((0, 0), (36, 0)), left, right),
+            'near': (trunk, left, stroke((2, 0), (2, 36))),
+            'parallel': (trunk, left, stroke((1, 0), (1, -36))),
+            'spread': (trunk, left, stroke((2, 0), (2, -36))),
+            'touching': (trunk, left, stroke((3, 0), (3, 36))),
             'offset': (trunk, left, stroke((1, 0), (1, 36))),
             'reverse': (stroke((36, 0), (-36, 0)), stroke((1, 36), (1, 0)), stroke((0, 0), (0, -36))),
             'separate': (trunk, left, stroke((9, 0), (9, 36))),
@@ -267,7 +279,7 @@ def trail_crossings(args, full=False):
             name = f'junction-{a}-{b}-{tag}'
             d = args.out / name / 'stages'
             design = drawing(args, name, *lines)
-            separate = tag in {'separate', 'same-side'}
+            separate = tag in {'separate', 'same-side', 'parallel', 'spread', 'touching'}
             if full:
                 case = svg.generate(args, name, design, '--hills', '0')
                 verify_roads(case, 6 if separate else 4, kinds={'trail'})
@@ -275,10 +287,12 @@ def trail_crossings(args, full=False):
                 svg.generate(args, name, design, '--hills', '0', '--stages', d, stop='--plan-only')
             expected = {(140, 140): {'trail': 4}}
             if separate:
-                expected = {(140, 140): {'trail': 3}, (140+9*a, 140+9*b): {'trail': 3}}
+                start = -1 if tag == 'parallel' else 0
+                gap = 9 if tag in {'separate', 'same-side'} else 3
+                expected = {(140+n*a, 140+n*b): {'trail': 3} for n in (start, start+gap)}
             nodes = check(d, expected)
             require(sum(r['kind'] == 'stop' for r in nodes) == 4, f'{name}: unbound or missing ends')
-    print('PASS bent crossing and 40 rotated junction layouts')
+    print('PASS bent crossing, near contacts and 56 rotated junction layouts')
 
 
 def drawn_connections(args):
