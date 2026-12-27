@@ -10,12 +10,27 @@ std::array<int,4> TreadCorners(int level,int slope);
 int TreadPattern(const std::array<int,4>& heights,int base);
 bool TraceRampTread(const CliffRules& rules,RampShape& shape);
 
+// Axial space between a native shoulder and the first ordinary pieces.
+template<class Accept>
+bool VisitRampExit(CliffPort port,Accept accept)
+{
+    const auto along=Direction[port.facing],across=Direction[CliffOutward(port)];
+    for (int row=1;row<=CliffPortApproach;++row) for (int column=-1;column<=1;++column)
+        if (!accept(port.cell+Point{row*along.x+column*across.x,row*along.y+column*across.y})) return false;
+    return true;
+}
+
 struct RampGrade {
     std::uint32_t seed{};
     double strength{};
     int crossingWidth{};
     int MaximumGap() const;
 };
+
+// Fit a continuous band of native treads to a directed portion of the
+// actual cliff. A full circuit uses no end caps.
+std::optional<RampShape> RimRamp(const CliffRules& rules,std::span<const RimEdge> rim,
+    std::array<CliffPort,2> ports,bool circuit,std::vector<int>& stations);
 
 // Finds a native grade along an ordered rim between two real cliff ports.
 // The returned coordinates are in the same frame as the input ports.

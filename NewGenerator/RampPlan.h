@@ -2,6 +2,7 @@
 
 #include "CurveConnections.h"
 
+#include <cmath>
 #include <deque>
 #include <optional>
 #include <span>
@@ -12,11 +13,22 @@ namespace NewGenerator
 inline constexpr int VeryWideRampWidth=15;
 inline constexpr int MaximumVeryWideRamps=2;
 
+// Subcell map coordinates. A short drag around a bend can start and
+// finish in one cell without closing the entire contour.
+struct SketchPoint {
+    double x,y;
+    Point Cell() const { return {int(std::floor(x+.5)),int(std::floor(y+.5))}; }
+    bool operator==(const SketchPoint&) const = default;
+};
+
 struct RampRequest {
     Point target;
     // Native middle tread columns, excluding the two wings. Zero is
     // the narrowest opening. An omitted width lets the survey choose.
     std::optional<int> lanes;
+    // Ordered samples disambiguate complementary arcs on a closed rim.
+    std::vector<SketchPoint> arc{};
+    bool Circuit() const { return arc.size()>=4 && arc.front()==arc.back(); }
 };
 
 struct RampPlacement {
@@ -29,6 +41,11 @@ struct RampPlacement {
 };
 
 int RampWidth(const RampPlacement& ramp);
+// Generated scenery has a distribution budget. Explicit brush strokes
+// are limited only by their actual cliff and physical clearances.
+inline bool AutomaticVeryWide(const RampPlacement& ramp) {
+    return ramp.shape->course==RampShape::Course::Standard && RampWidth(ramp)>VeryWideRampWidth;
+}
 CurveConnection RampConnection(const RampPlacement& ramp);
 
 struct PlannedRamp : RampPlacement {
@@ -45,7 +62,7 @@ struct MainCliffAccess {
 struct RampPlan {
     void DeclareRamps(MapDomain& map) const;
     void RebindStraightSeats(std::span<const Contour> relief);
-    std::deque<RampShape> gradedShapes;
+    std::deque<RampShape> gradedShapes, drawnShapes;
     std::vector<PlannedRamp> ramps;
     // Planning goals for the final report. Never reserve their endpoints.
     // FinalizeRampPlan may move an endpoint off a rock shadow cast by every

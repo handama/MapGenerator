@@ -495,7 +495,7 @@ std::optional<RampShape> SolveTrailGrade(const CliffRules& rules,const RampShape
         fitted.walk=std::move(crossing->walk);
         fitted.treadClearance=std::move(crossing->clearance);
     }
-    fitted.passage=std::move(crossing->passage);
+    fitted.passage=std::make_shared<const PathFixture>(std::move(crossing->passage));
     return fitted;
 }
 

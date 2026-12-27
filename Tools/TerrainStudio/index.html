@@ -32,7 +32,7 @@
   <nav aria-label="编辑工具">
     <button data-tool="select" data-icon="select" title="选择和移动区域 (V)">选择</button>
     <button data-tool="node" data-icon="node" title="拖动节点，双击线段插点 (N)">节点</button>
-    <button data-tool="pen" data-icon="pen" title="逐点绘制，回车完成 (P)">逐点</button>
+    <button data-tool="pen" data-icon="pen" title="钢笔工具，单击添加锚点，回车完成 (P)">钢笔</button>
     <button data-tool="brush" data-icon="brush" title="按住拖动，松开完成 (B)">手绘</button>
     <button data-tool="pan" data-icon="pan" title="平移画布 (H)，也可按住空格拖动">平移</button>
     <hr>
@@ -60,16 +60,27 @@
           <clipPath id="bounds"><rect id="clip"/></clipPath>
         </defs>
         <g id="scene">
-          <!-- The editable paths span the whole workspace. The paper and its
-               full-colour copy are visual only, so clicks reach the same path on either side. -->
-          <g opacity=".45"><g id="areas"></g><g id="roads"></g></g>
+          <!-- Editable paths extend beyond the paper. Their clipped, full-colour
+               copies pass clicks through to the originals. -->
+          <g opacity=".45"><g id="areas"></g></g>
           <rect id="paper" fill="#a6c99a" pointer-events="none"/>
           <g clip-path="url(#bounds)">
             <use href="#areas" pointer-events="none"/>
             <image id="reference" preserveAspectRatio="none"/>
             <rect id="gridOverlay" fill="url(#mesh)" pointer-events="none"/>
-            <use href="#roads" pointer-events="none"/>
-            <g id="features"></g>
+          </g>
+          <!-- Roads cross the slope surface. Keep the grips above both. -->
+          <g id="features">
+            <g clip-path="url(#bounds)">
+              <g id="slopesInk"></g><g id="slopePreview" pointer-events="none"></g>
+            </g>
+            <g opacity=".45"><g id="roads"></g></g>
+            <g clip-path="url(#bounds)">
+              <use href="#roads" pointer-events="none"/>
+              <g id="stamps"></g>
+            </g>
+          </g>
+          <g clip-path="url(#bounds)">
             <g id="flow" pointer-events="none"></g>
             <g id="marks"></g>
           </g>
@@ -94,9 +105,7 @@
         <h2>绘制地形 <small id="nShapes"></small></h2>
         <div id="swatches"></div>
         <div id="waterBrush" class="row" hidden><span>水位随起笔位置</span><strong id="strokeLevel"></strong></div>
-        <label class="row" id="rampWidthRow" hidden title="中间坡面宽度，不含两侧坡翼。自动会按崖边空间选择。">坡口宽度<select id="rampWidth">
-          <option value="">自动</option><option value="0">最窄</option>
-        </select></label>
+        <label class="row" id="rampWidthRow" hidden title="沿崖拖动确定两端，单击时可指定坡面宽度。留空为自动，0 为最窄。"><span id="rampWidthLabel">单击宽度</span><input id="rampWidth" type="number" step="1" min="0" placeholder="自动"></label>
         <div id="selection" hidden>
           <div class="row"><span id="selected"></span><button id="simplify">简化节点</button></div>
           <label class="row" id="waterLevelRow" hidden>水面高度<select id="waterLevel"></select></label>
@@ -171,11 +180,11 @@
 </dialog>
 <dialog id="helpDialog">
   <h2>画出你想要的地形</h2>
-  <p>选择水域、平原或高地，用逐点工具绘制，按回车或点击首点闭合。手绘工具会在松手时闭合轮廓。可以在地图框外起笔和收口，半透明部分也能编辑。保存 SVG 保留框外节点，生成时只取框内地形。后画的区域覆盖前面的区域，平原可以在水中画岛。</p>
+  <p>选择水域、平原或高地，用钢笔工具逐点绘制，按回车或点击首点闭合。手绘工具会在松手时闭合轮廓。可以在地图框外起笔和收口，半透明部分也能编辑。保存 SVG 保留框外节点，生成时只取框内地形。后画的区域覆盖前面的区域，平原可以在水中画岛。</p>
   <p>节点工具可拖动顶点，双击边线增加节点，选中后按 Delete 删除。长按空格移动画布，滚轮缩放，按 0 复位。按 Esc 取消当前绘制。</p>
   <p>高地最多三级，每级相差 4 层。请先画一级高地，再在内部画二级，给相邻崖线留出约 6 格。</p>
-  <p>选坡口，设好宽度后在陆崖边单击。按 V 选中已有坡口可改宽度或沿崖移动。宽度按两翼之间的坡面格数计算，选“自动”由生成器安排。</p>
-  <p>公路沿格线转直角，小路可画曲线。逐点画小路时，接近水平、竖直或斜向 45° 会自动对齐，按住 Shift 可锁定八方向。公路两端可吸附到公路，小路两端可吸附到小路或公路。出现绿圈时双击或按回车接入，继续画过路面可形成十字口。按 B 手绘，按 N 拖动节点。</p>
+  <p>选坡口，在陆崖上按下鼠标，沿崖线拖到另一端松开。沿崖线绕回起点可铺满整圈，原路拖回可缩短。按 V 可拖动端点改长度。单击时使用右侧宽度，留空为自动，填 0 为最窄。</p>
+  <p>公路沿格线转直角，小路可画曲线。用钢笔画小路时，接近水平、竖直或斜向 45° 会自动对齐，按住 Shift 可锁定八方向。公路两端可吸附到公路，小路两端可吸附到小路或公路。出现绿圈时双击或按回车接入，继续画过路面可形成十字口。按 B 手绘，按 N 拖动节点。</p>
   <p>两种路都可以从图外起笔或延伸到图外。图框外的浅色路段会保留在设计稿里，生成时只铺图内部分。跨水路段会自动规划桥梁并检查两岸通行。</p>
   <p>画完一块可直接画下一块。画水时，第一点所在区域决定整片水的高度。按 V 切回选择工具，点选水面可修改水位。编号圆点是可拖动的出生提示。</p>
   <p>从台地和低处分别起笔画水，让两片水沿一段边相接或略有重叠。水口两端有少量偏差会自动修整。同高的水面会连成一片。相差一级时，箭头指向下游，生成器会自动规划瀑布。水口够宽、两岸有空间时，还会随种子变化形成分流岛。</p>

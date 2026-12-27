@@ -55,7 +55,6 @@ export const roadType=k=>k==='highway'||k==='trail';
 const numberList=pts=>pts.map(p=>p.map(svgNumber).join(',')).join(' ');
 const rounded=pts=>pts.map(p=>p.map(svgNumber));
 const maxRoadPoints=8192;
-export const maxRampWidth=9;
 export const roadPoints=s=>s.type==='trail'&&!s.linear?roadCurve(s.rings[0]):s.rings[0];
 
 // Interpolating cubic segments keep the clicked nodes on the road. Use
@@ -336,23 +335,27 @@ export function moveHighway(points,from,to,doc) {
   return cells.map(v=>cellCenter(v,doc.w));
 }
 
-// Snap only to a visible, single-tier dry edge. A covered land boundary
-// or a clifftop meeting water is not an available ramp.
+// Only an exposed, single-tier dry face can carry a ramp. Compare the
+// two directed sides as well as the ring when joining nearby clicks.
+function dryFace(shapes,q,dx,dy) {
+  const length=Math.hypot(dx,dy);
+  if(!length) return null;
+  const side=k=>surfaceAt(shapes,[q[0]-k*dy/length,q[1]+k*dx/length]);
+  const l=side(.65),r=side(-.65);
+  return !l.water&&!r.water&&Math.abs(l.level-r.level)===1 ? (l.level>r.level?l.level:-r.level) : null;
+}
+
 export function cliffAt(shapes,p,limit) {
   let best=limit**2,match=null;
   for(const s of shapes) if(!s.type&&!s.water) for(const ring of s.rings) {
     let a=ring.at(-1);
-    for(const b of ring) {
-      const q=projectPoint(p,a,b),d=distance2(p,q);
+    for(let i=0;i<ring.length;i++) {
+      const b=ring[i],q=projectPoint(p,a,b),d=distance2(p,q);
       if(d<best) {
-        const dx=b[0]-a[0],dy=b[1]-a[1],length=Math.hypot(dx,dy);
-        if(length) {
-          const side=k=>surfaceAt(shapes,[q[0]-k*dy/length,q[1]+k*dx/length]);
-          const l=side(.65),r=side(-.65);
-          if(!l.water&&!r.water&&Math.abs(l.level-r.level)===1) {
-            const angle=Math.atan2(dy,dx)*180/Math.PI+(l.level>r.level?180:0);
-            best=d;match={point:q,angle};
-          }
+        const dx=b[0]-a[0],dy=b[1]-a[1],face=dryFace(shapes,q,dx,dy);
+        if(face) {
+          const angle=Math.atan2(dy,dx)*180/Math.PI+(face>0?180:0);
+          best=d;match={point:q,angle,ring,i,face};
         }
       }
       a=b;
@@ -361,10 +364,189 @@ export function cliffAt(shapes,p,limit) {
   return match;
 }
 
-function readPoints(data) {
+// The two native shoulders each take three cells. A circuit has no shoulders.
+const wings=6;
+export const rampSize=lanes=>(wings+(lanes??0))*Math.SQRT2;
+const rampShape=(point,lanes)=>({type:'ramp',rings:[[point]],lanes});
+const endpoints=line=>[line[0],line.at(-1)];
+export const rampLoop=s=>s?.arc?.length>=4&&distance2(...endpoints(s.arc))<1e-8;
+
+// In isometric coordinates the frontage max(|dx|,|dy|) of a segment is
+// (|du|+|dv|)/2. Keep the actual turns so a long arc and its short
+// complement remain distinguishable after save/open.
+const frontage=(a,b)=>(Math.abs(a[0]-b[0])+Math.abs(a[1]-b[1]))/2;
+function rampTrack(doc,anchor) {
+  const {ring,i,point,face}=anchor,parts=[];
+  function follow(sign) {
+    let a=point,start=0;
+    for(let k=0;k<=ring.length;k++) {
+      const j=(i+sign*k+ring.length)%ring.length;
+      const b=k===ring.length?point:ring[(j+(sign<0?-1:0)+ring.length)%ring.length];
+      const dx=(b[0]-a[0])*sign,dy=(b[1]-a[1])*sign,len=Math.hypot(dx,dy);
+      if(!len) continue;
+      const n=Math.ceil(len);
+      let m=0;
+      for(;m<n;m++) {
+        const q=lerpPoint(a,b,(m+.5)/n);
+        if(!onMap(mapCell(q,doc.w),doc)||dryFace(doc.shapes,q,dx,dy)!==face) break;
+      }
+      const end=m===n?b:lerpPoint(a,b,m/n),last=start+sign*frontage(a,end);
+      if(m) parts.push({a,b:end,start,last});
+      if(m<n) return null;
+      a=b;start=last;
+    }
+    return start;
+  }
+  const length=follow(1);
+  if(!length) follow(-1);
+  const perimeter=length||ring.reduce((total,b,i)=>total+frontage(ring.at(i-1),b),0);
+  const wrap=t=>length&&t<0?t+length:t;
+  function at(t) {
+    if(!t||length&&Math.abs(t)>=length-1e-7) return point;
+    t=wrap(t);
+    for(const {a,b,start,last} of parts)
+      if((start-t)*(last-t)<=1e-7) return lerpPoint(a,b,clamp((t-start)/(last-start),0,1));
+    return null;
+  }
+  function offset(p,limit=.001,previous=0) {
+    let t=null,best=limit**2;
+    for(const {a,b,start,last} of parts) {
+      const q=projectPoint(p,a,b),d=distance2(p,q);
+      if(d>best) continue;
+      let u=start+Math.sign(last-start)*frontage(a,q);
+      // Unwrap relative to the previous pointer event. Passing the
+      // far side keeps increasing the length, returning along it shrinks.
+      if(length) u+=Math.round((previous-u)/length)*length;
+      else if(Math.abs(previous-u)>perimeter/2) continue;
+      if(d<best||t==null||Math.abs(u-previous)<Math.abs(t-previous)) {best=d;t=u;}
+    }
+    return t;
+  }
+  function arc(t) {
+    const last=at(t);
+    if(!last) return null;
+    const nodes=[];
+    if(length&&t<0) {
+      for(let k=parts.length-1;k>=0;k--) if(parts[k].start>length+t+1e-7) nodes.push(parts[k].a);
+    } else for(const part of parts)
+      if(part.last*t>0&&Math.abs(part.last)<Math.abs(t)-1e-7) nodes.push(part.b);
+    // Pointer coordinates can land within a rounding unit of a knot.
+    return [point,...nodes.filter(p=>distance2(p,point)>=1e-8&&distance2(p,last)>=1e-8),last];
+  }
+  return {length,offset,arc,at};
+}
+
+const arcLength=arc=>arc.slice(1).reduce((s,p,i)=>s+frontage(arc[i],p),0);
+function measuredRamp(track,t) {
+  const arc=track.arc(t);
+  if(!arc) return null;
+  const width=Math.round(Math.abs(t))-(track.length&&Math.abs(t)===track.length?0:wings);
+  return {...rampShape(track.at(t/2),Math.max(0,width)),arc};
+}
+
+// Hold one end on this visible, continuous cliff. A prior arc seeds the
+// winding direction when the opposite handle is resized.
+export function rampDrag(doc,start,prior=[]) {
+  const anchor=cliffAt(doc.shapes,start,prior.length?1.5:.01);
+  if(!anchor) return null;
+  const track=rampTrack(doc,anchor);
+  const reopen=rampLoop({arc:prior});
+  let previous=0;
+  for(const p of prior.slice(1)) previous=track.offset(p,1.5,previous)??previous;
+  return (p,limit=Infinity,snap=0)=>{
+    let t=track.offset(p,limit,previous);
+    if(t==null) return null;
+    if(track.length) {
+      const length=track.length;
+      // The single handle of a closed loop can peel it back either way.
+      if(reopen&&Math.abs(t)>length) t-=2*Math.sign(t)*length;
+      if(Math.abs(t)>length||Math.abs(t)>length/2&&distance2(p,start)<=snap*snap)
+        t=Math.sign(t)*length;
+    }
+    previous=t;
+    if(Math.abs(t)<.5) return null;
+    const shape=measuredRamp(track,t);
+    if(!shape) return null;
+    // The measured ends take precedence over older marks in the interval.
+    const replace=doc.shapes.filter(s=>{
+      if(s.type!=='ramp') return false;
+      const u=track.offset(s.rings[0][0],.001,t/2);
+      const half=s.arc?arcLength(s.arc)/2:(s.sweep??0)/2;
+      return u!=null&&Math.abs(u-t/2)<=Math.abs(t)/2+half+.001;
+    });
+    return {shape,replace};
+  };
+}
+
+// Center a typed width or a moved span on the cliff without straightening
+// around bends. Keep the original direction for subsequent handle edits.
+export function centeredRamp(doc,center,lanes,prior=null) {
+  const anchor=cliffAt(doc.shapes,center,1.5);
+  if(!anchor) return null;
+  const track=rampTrack(doc,anchor);
+  let half=(lanes+wings)/2;
+  if(prior?.arc) half=arcLength(prior.arc)/2;
+  if(track.length&&half*2>=track.length) return measuredRamp(track,track.length);
+  const left=track.arc(-half),right=track.arc(half);
+  if(!left||!right) return null;
+  const arc=[...left.reverse(),...right.slice(1)];
+  if(prior?.arc&&distance2(prior.arc[0],arc[0])>distance2(prior.arc[0],arc.at(-1))) arc.reverse();
+  return {...rampShape(anchor.point,lanes),arc};
+}
+
+// Adjacent automatic single clicks in older drawings are one opening.
+// Do not let a hover or a stray click move a precisely dragged endpoint.
+export function rampStroke(doc,start,width=null) {
+  const near=doc.shapes.filter(s=>s.type==='ramp'&&distance2(s.rings[0][0],start)<=(2*wings+(s.lanes??0))**2);
+  const single=(p,lanes,replace=[])=>({shape:rampShape(p,lanes),replace});
+  if(width!=null) {
+    const old=near.find(s=>distance2(s.rings[0][0],start)<4);
+    const center=old?old.rings[0][0]:start;
+    if(old?.lanes===width) return {shape:old,replace:[old]};
+    if(width>wings) {
+      const shape=centeredRamp(doc,center,width);
+      if(shape) return {shape,replace:old?[old]:[]};
+    }
+    return single(center,width,old?[old]:[]);
+  }
+  if(!near.length) return single(start,null);
+  const anchor=cliffAt(doc.shapes,start,.01);
+  if(!anchor) return single(start,null);
+  const track=rampTrack(doc,anchor),replace=[];
+  let left=0,right=0;
+  for(const shape of near) {
+    const t=track.offset(shape.rings[0][0]);
+    if(t==null) continue;
+    const half=(shape.sweep??shape.lanes??0)/2;
+    if(Math.abs(t)>half+wings) continue;
+    if(shape.arc||shape.lanes!=null&&shape.sweep==null) {
+      if(Math.abs(t)<=half+wings/2) return {shape,replace:[shape]};
+      continue;
+    }
+    left=Math.min(left,t-half);right=Math.max(right,t+half);
+    replace.push(shape);
+  }
+  const sweep=right-left,lanes=Math.round(sweep);
+  if(replace.length===1&&Math.abs(sweep-(replace[0].sweep??0))<.001)
+    return {shape:replace[0],replace};
+  if(!lanes) return single(start,null,replace);
+  const result=single(track.at((left+right)/2),lanes,replace);
+  result.shape.sweep=sweep;
+  return result;
+}
+
+export function applyRamp(shapes,{shape,replace}) {
+  if(!replace.length) shapes.push(shape);
+  else {
+    shapes[shapes.indexOf(replace[0])]=shape;
+    for(const old of replace.slice(1)) shapes.splice(shapes.indexOf(old),1);
+  }
+}
+
+function readPoints(data,min=2,name='道路线条',max=maxRoadPoints) {
   const words=data.trim().split(/[\s,]+/);
-  if(words.length<4||words.length%2||words.length>2*maxRoadPoints||
-    !words.every(v=>Number.isFinite(+v)&&Math.abs(+v)<=100000)) throw Error('道路线条需要至少两个有效的坐标点。');
+  if(words.length<min*2||words.length%2||words.length>2*max||
+    !words.every(v=>Number.isFinite(+v)&&Math.abs(+v)<=100000)) throw Error(name+'的坐标点无效或数量超出范围。');
   const points=[];
   for(let i=0;i<words.length;i+=2) points.push([+words[i],+words[i+1]]);
   return points;
@@ -449,7 +631,10 @@ export function serialize({w,h,players,shapes,starts}) {
     if(s.type==='ramp') {
       const [u,v]=rounded(s.rings[0])[0],[x,y]=mapCell([u,v],w);
       const width=s.lanes==null?'':' data-lanes="'+s.lanes+'"';
-      lines.push('<circle data-type="ramp" data-x="'+x+'" data-y="'+y+'"'+width+' cx="'+u+'" cy="'+v+
+      const via=s.arc?.length>2?' data-via="'+numberList(s.arc.slice(1,-1))+'"':'';
+      const extent=s.arc?' data-ends="'+numberList(endpoints(s.arc))+'"'+via:
+        s.sweep==null?'':' data-sweep="'+svgNumber(s.sweep)+'"';
+      lines.push('<circle data-type="ramp" data-x="'+x+'" data-y="'+y+'"'+width+extent+' cx="'+u+'" cy="'+v+
         '" r="2" fill="#ffbc67" stroke="#664022"/>');
     } else if(roadType(s.type)) {
       const highway=s.type==='highway',nodes=rounded(s.rings[0]);
@@ -543,8 +728,20 @@ export function parseDesign(text) {
       const p=['cx','cy'].map(k=>+el.getAttribute(k));
       const point=mapCell(p,w).join() === [+x,+y].join()?p:cellCenter([+x,+y],w);
       const lanes=el.dataset.lanes;
-      if(lanes!=null&&(!/^\d+$/.test(lanes)||+lanes>maxRampWidth)) throw Error('坡口宽度超出范围。');
-      doc.shapes.push({type,rings:[[point]],lanes:lanes==null?null:+lanes});
+      if(lanes!=null&&(!/^\d+$/.test(lanes)||!Number.isSafeInteger(+lanes))) throw Error('坡口宽度超出范围。');
+      const ramp=rampShape(point,lanes==null?null:+lanes);
+      const sweep=+el.dataset.sweep;
+      if(sweep>0&&ramp.lanes===Math.round(sweep))
+        ramp.sweep=sweep;
+      if(el.hasAttribute('data-via')&&!el.hasAttribute('data-ends')) throw Error('沿崖路径缺少坡口两端。');
+      if(el.hasAttribute('data-ends')) {
+        const ends=readPoints(el.dataset.ends,2,'坡口两端');
+        const via=el.dataset.via?readPoints(el.dataset.via,1,'沿崖路径',Infinity):[];
+        if(ends.length!==2||lanes==null||![...ends,...via].every(p=>onMap(mapCell(p,w),doc)))
+          throw Error('坡口两端需要在图内，并指定坡面宽度。');
+        ramp.arc=[ends[0],...via,ends[1]];
+      }
+      doc.shapes.push(ramp);
     } else if(el.localName==='polyline'&&roadType(type)) {
       const linear=!el.dataset.nodes,points=readPoints(el.dataset.nodes||el.getAttribute('points')||'');
       if(type==='highway') {
@@ -564,6 +761,24 @@ export function parseDesign(text) {
     } else if(el.localName!=='rect'||type!=='background') throw Error('发现无法识别的地形元素。');
   }
   if(doc.starts.length&&doc.starts.length!==players) throw Error('出生位置和玩家人数不一致。');
+  // Older studio files saved a row of overlapping automatic stamps.
+  // Replay just those clicks on the finished terrain. Leave deliberately
+  // sized openings, unrelated objects and the source file untouched.
+  const automatic=doc.shapes.filter(s=>s.type==='ramp'&&s.lanes==null);
+  if(automatic.length>1) {
+    const shapes=doc.shapes.filter(s=>!s.type);
+    const count=shapes.length;
+    for(const old of automatic) {
+      const stroke=rampStroke({w,h,shapes},old.rings[0][0]);
+      if(stroke?.replace.length) applyRamp(shapes,stroke);
+      else shapes.push(old);
+    }
+    const merged=shapes.slice(count);
+    if(merged.length<automatic.length) {
+      doc.shapes=doc.shapes.filter(s=>s.type!=='ramp'||s.lanes!=null).concat(merged);
+      doc.joinedRamps=automatic.length-merged.length;
+    }
+  }
   return doc;
 }
 

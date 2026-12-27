@@ -69,6 +69,11 @@ int Integer(std::string_view value) {
     return i;
 }
 
+SketchPoint ReadProjectedPoint(Numbers& coords,int width) {
+    const auto u=coords.Read(),v=coords.Read()+.5;
+    return {(u+v)*.5,(v-u)*.5+width};
+}
+
 struct Layer {
     bool wet;
     int tier;
@@ -203,9 +208,20 @@ Document Load(const std::filesystem::path& file) {
                 RampRequest ramp{{Integer(attr(L"data-x")),Integer(attr(L"data-y"))},{}};
                 if (const auto lanes=attr(L"data-lanes"); !lanes.empty()) {
                     ramp.lanes=Integer(lanes);
-                    if (*ramp.lanes<0 || *ramp.lanes>MaximumStraightRampLanes) Fail("invalid drawn ramp width");
+                    if (*ramp.lanes<0) Fail("invalid drawn ramp width");
                 }
-                doc.ramps.push_back(ramp);
+                if (const auto ends=attr(L"data-ends"); !ends.empty()) {
+                    Numbers coords{ends};
+                    const auto first=ReadProjectedPoint(coords,doc.width);
+                    const auto last=ReadProjectedPoint(coords,doc.width);
+                    if (!coords.End() || !ramp.lanes) Fail("invalid drawn ramp endpoints");
+                    ramp.arc.push_back(first);
+                    const auto via=attr(L"data-via");
+                    Numbers points{via};
+                    while (!points.End()) ramp.arc.push_back(ReadProjectedPoint(points,doc.width));
+                    ramp.arc.push_back(last);
+                } else if (!attr(L"data-via").empty()) Fail("invalid drawn ramp endpoints");
+                doc.ramps.push_back(std::move(ramp));
             } else if (name==L"polyline") {
                 const auto kind=attr(L"data-type");
                 if (kind!="highway" && kind!="trail") Fail("unknown road material");
@@ -746,14 +762,15 @@ TerrainDesign ReadTerrainSvg(const std::filesystem::path& file,const std::filesy
     result.water=std::move(water);
     for (const auto& ramp : doc.ramps) {
         if (!map.Contains(ramp.target)) Fail("ramp outside map"+At(ramp.target));
+        for (auto p:ramp.arc)
+            if (!map.Contains(p.Cell())) Fail("ramp outside map"+At(p.Cell()));
         result.sketch.ramps.push_back(ramp);
     }
     const auto readGuide=[&](std::string_view points) {
         std::vector<Point> guide;
         Numbers coords{points};
         while (!coords.End()) {
-            const auto u=coords.Read(),v=coords.Read()+.5;
-            const Point p{int(std::floor((u+v)*.5+.5)),int(std::floor((v-u)*.5+.5))+map.Width()};
+            const auto p=ReadProjectedPoint(coords,map.Width()).Cell();
             if (guide.empty() || guide.back()!=p) guide.push_back(p);
             if (guide.size()>8192) Fail("road guide too long");
         }
@@ -827,10 +844,21 @@ void WriteTerrainSvg(const std::filesystem::path& file,const HeightField& map,
             for (const auto& [x,y]:road.guide) out<<x-y+w<<','<<x+y-w-.5<<' ';
             out<<"\"/>\n";
         }
-        for (const auto& [target,lanes]:sketch->ramps) {
+        out.precision(12);
+        for (const auto& [target,lanes,arc]:sketch->ramps) {
             const auto [x,y]=target;
             out<<"<circle data-type=\"ramp\" data-x=\""<<x<<"\" data-y=\""<<y<<"\"";
             if (lanes) out<<" data-lanes=\""<<*lanes<<"\"";
+            if (!arc.empty()) {
+                const auto write=[&](SketchPoint p) { out<<p.x-p.y+w<<','<<p.x+p.y-w-.5; };
+                out<<" data-ends=\"";
+                write(arc.front()); out<<' '; write(arc.back()); out<<'"';
+                if (arc.size()>2) {
+                    out<<" data-via=\"";
+                    for (std::size_t i=1;i+1<arc.size();++i) { if (i>1) out<<' '; write(arc[i]); }
+                    out<<'"';
+                }
+            }
             out<<" cx=\""<<x-y+w<<"\" cy=\""<<x+y-w-.5<<"\" r=\"2\" fill=\"#ffbc67\"/>\n";
         }
     }

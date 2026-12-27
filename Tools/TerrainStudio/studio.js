@@ -1,7 +1,7 @@
 import {
   colors, fillOf, materials, maxLevel, clamp, linkedImageSize, cellCenter, mapCell, snapEdge,
   waterFlows, roadType, roadPoints, spacedHighway, highwayStroke, trailStroke, trailContact, trailPenPoint, roadLinks,
-  followRoad, moveHighwayNode, moveHighway, maxRampWidth, cliffAt, pathData, layer, kindOf,
+  followRoad, moveHighwayNode, moveHighway, cliffAt, centeredRamp, rampLoop, rampSize, rampStroke, rampDrag, applyRamp, pathData, layer, kindOf,
   surfaceAt, serialize, parseDesign, distance2, segmentDistance2, simplify, paletteOf, vectorize, example
 } from './geometry.js';
 
@@ -21,7 +21,7 @@ const icons={
   layers:'M2 8L12 3L22 8L12 13Z M2 12L12 17L22 12 M2 16L12 21L22 16',
   play:'M6 4L20 12L6 20Z',select:'M5 3L20 13L13 14L10 21Z',
   node:'M6 5L17 8 M18 11L10 18 M4 8L7 17 M2 3H7V8H2Z M16 6H21V11H16Z M6 16H11V21H6Z',
-  pen:'M4 20L6 13L17 2L22 7L11 18Z M14 5L19 10 M6 13L11 18',
+  pen:'M3 21L6 8L15 5L19 9L16 18Z M14 4L17 1L23 7L20 10Z M3 21L10 14 M13.5 12.5A2 2 0 1 1 9.5 12.5A2 2 0 1 1 13.5 12.5Z',
   brush:'M9 14L19 3Q22 2 21 5L12 17 M9 14Q4 13 4 18L2 21Q12 22 12 17Z',
   pan:'M6 12V6A1.6 1.6 0 0 1 9.2 6V11V4A1.6 1.6 0 0 1 12.4 4V11V5A1.6 1.6 0 0 1 15.6 5V11V7A1.6 1.6 0 0 1 18.8 7V15Q19 22 13 22H11Q8 22 6 19L2 13Q2 10 6 12Z',
   undo:'M9 5L3 11L9 17M3 11H14Q21 11 21 19',
@@ -74,7 +74,6 @@ const levelName=n=>['海平面','一级','二级','三级'][n];
 for(let n=0;n<=maxLevel;n++) $('waterLevel').add(new Option(levelName(n),n));
 
 let doc=example(),ref=null,tool='select',kind=0,selected=-1,vertex=null,view='edit',preview=null;
-for(let n=1;n<=maxRampWidth;n++) $('rampWidth').add(new Option(n+' 格',n));
 let strokeLevel=0,rampWidth=null;
 let zoom=1,pan=[0,0],unit=1,draft=[],hover=null,drag=null,space=false,grid=false,working=false;
 let trace=null,pending=null,noticeTimer,problem=null,edgeTap=null;
@@ -91,11 +90,11 @@ const featureLabels={ramp:'坡口',highway:'公路',trail:'小路'};
 const drawing=()=>tool==='brush'||tool==='pen';
 function editHint() {
   if(!drawing()) return hints[tool];
-  if(kind==='ramp') return '选择宽度后在陆崖边单击。坡面格数不含两翼，按 V 可移动或调整宽度。';
+  if(kind==='ramp') return '沿陆崖拖动，松开定下另一端。绕回起点可铺满整圈。按 V 可调整两端。';
   if(kind==='highway') return tool==='brush'?'拖动画公路，松开保留主要直角。两端可吸附到公路，也可画出图框。':
     '沿格线画公路，可画出图框。吸附后双击或回车接入，继续画可穿过路口。';
   if(kind==='trail') return tool==='brush'?'拖动画小路，松开结束。两端可吸附到小路或公路，也可画出图框。':
-    '逐点画曲线，按住 Shift 锁定八方向。靠近小路或公路出现绿圈时，双击或回车接入。';
+    '钢笔单击添加锚点，按住 Shift 锁定八方向。靠近小路或公路出现绿圈时，双击或回车接入。';
   if(kind===0&&!draft.length) return '从台地和低处分别画水。相差一级的水面贴合或重叠时会自动规划瀑布。';
   return hints[tool];
 }
@@ -177,11 +176,12 @@ function controls() {
   $('lower').hidden=$('raise').hidden=$('copy').hidden=!!shape?.type;
   $('simplify').hidden=shape?.type==='ramp'||shape?.type==='highway';
   const ramp=shape?.type==='ramp';
-  $('rampWidthRow').hidden=!ramp&&!(drawing()&&kind==='ramp');
+  $('rampWidthRow').hidden=ramp?rampLoop(shape):!(drawing()&&kind==='ramp');
+  $('rampWidthLabel').textContent=ramp?'坡面宽度':'单击宽度';
   $('rampWidth').value=(ramp?shape.lanes:rampWidth)??'';
   $('waterBrush').hidden=kind!==0||!['pen','brush'].includes(tool);
   $('strokeLevel').textContent=draft.length?levelName(strokeLevel):'自动';
-  if(shape) $('selected').textContent=shape.type==='ramp'?'坡口 · 拖动可改位置':
+  if(shape) $('selected').textContent=shape.type==='ramp'?(rampLoop(shape)?'整圈坡面 · 拖动圆点可收短':shape.arc?'坡口 · 拖动两端改长度':'坡口 · 拖动可沿崖移动'):
     (featureLabels[shape.type]||materials[kindOf(shape)])+' · '+nodeCount(shape)+' 点';
   $('waterLevelRow').hidden=!shape?.water;
   if(shape?.water) $('waterLevel').value=shape.level;
@@ -243,7 +243,10 @@ function scaleAt(factor,event) {
   const next=clamp(zoom*factor,.25,16),rect=$('viewport').getBoundingClientRect();
   const p=event?[event.clientX-rect.left-rect.width/2,event.clientY-rect.top-rect.height/2]:[0,0];
   pan=pan.map((offset,i)=>p[i]-(p[i]-offset)*next/zoom);
-  zoom=next;transform();handles();
+  zoom=next;transform();
+  for(const g of $('features').querySelectorAll('[data-grip]'))
+    g.setAttribute('transform',g.dataset.grip+' scale('+1/unit+')');
+  handles();
 }
 function draw() {
   controls();transform();
@@ -257,9 +260,10 @@ function draw() {
   $('reference').setAttribute('opacity',+(trace?$('blend'):$('opacity')).value/100);
   $('areas').replaceChildren();
   $('roads').replaceChildren();
-  $('features').replaceChildren();
+  $('slopesInk').replaceChildren();
+  $('stamps').replaceChildren();
   for(const [i,shape] of doc.shapes.entries()) {
-    if(shape.type) {featureMark($(roadType(shape.type)?'roads':'features'),shape,i);continue;}
+    if(shape.type) {featureMark($(roadType(shape.type)?'roads':'stamps'),shape,i);continue;}
     svg('path',{d:pathData(shape.rings),fill:fillOf(shape),'fill-rule':'evenodd',
       'data-index':i,class:i===selected?'focus':''},$('areas'));
   }
@@ -280,6 +284,7 @@ function roadDraft(points) {
 }
 function handles() {
   const group=$('handles');group.replaceChildren();
+  $('slopePreview').replaceChildren();
   $('problem').replaceChildren();
   if(problem&&!trace) {
     for(const [color,width] of [['#fff',5],['#ce381f',3]])
@@ -305,7 +310,25 @@ function handles() {
       'data-contact':host},group);
   }
   if(drag?.contact) showContact(drag.contact.point,drag.contact.type);
-  if(drawing()&&kind==='ramp'&&hover) featureMark(group,{type:kind,rings:[[hover]],lanes:rampWidth});
+  const stamp=drawing()&&kind==='ramp'&&hover ? drag?.stamp??rampStroke(doc,hover,rampWidth) : null;
+  // Suppress the old stamps under the merged preview, including on a bend.
+  const covered=stamp?.replace??drag?.covered;
+  for(const g of $('features').querySelectorAll('[data-ramp],[data-course]'))
+    g.style.display=covered?.includes(doc.shapes[+(g.dataset.ramp??g.dataset.course)])?'none':'';
+  if(stamp?.shape) featureMark(group,stamp.shape);
+  const measured=stamp?.shape??(drag?.resize?doc.shapes[selected]:null);
+  if(measured) {
+    const {lanes,rings}=measured;
+    if(lanes!=null) {
+      const loop=rampLoop(measured);
+      const [x,y]=measured.arc?.at(drag?.reverse?0:-1)??rings[0][0];
+      const badge=svg('g',{transform:'translate('+x+' '+(y-5-18/unit)+') scale('+1/unit+')'},group);
+      const w=loop?64:lanes>99?86:68;
+      svg('rect',{x:-w/2,y:-11,width:w,height:22,rx:6,fill:'#142329',stroke:'#78debe'},badge);
+      svg('text',{y:4,fill:'#b4f4df','text-anchor':'middle','font-size':12,'font-weight':600},badge)
+        .textContent=loop?'整圈坡面':lanes===0?'最窄':(measured.arc?'约 ':'')+lanes+' 格';
+    }
+  }
   if(draft.length||drawing()&&roadType(kind)&&hover) {
     const path=hover&&(tool==='pen'||!draft.length)?[...draft,hover]:draft;
     const projected=roadDraft(path);
@@ -373,8 +396,24 @@ function featureMark(group,shape,index=-1) {
   const attrs={'data-index':index,'stroke-linecap':'round','stroke-linejoin':'round'};
   if(shape.type==='ramp') {
     const anchor=cliffAt(doc.shapes,points[0],3),[x,y]=points[0];
-    const g=svg('g',{transform:'translate('+x+' '+y+') rotate('+(anchor?.angle??0)+')'},group);
-    const width=(6+(shape.lanes??0))*Math.SQRT2,side=width/2-1.6;
+    const g=svg('g',{'data-ramp':index},group);
+    if(shape.arc) {
+      const ink=svg('g',{'data-course':index},index<0?$('slopePreview'):$('slopesInk'));
+      const points=shape.arc.map(p=>p.join(',')).join(' '),fill=anchor?'#b98147':'#a5453f';
+      const loop=rampLoop(shape);
+      for(const [width,stroke] of [[9.6,active?'white':'#583d27'],[8.4,fill],[5,'#ffefc7'],[3.5,fill],[.75,'#ffefc7']])
+        svg(loop?'polygon':'polyline',{...attrs,points,fill:'none',stroke,'stroke-width':width,'stroke-linecap':'butt'},ink);
+      for(const [end,[cx,cy]] of [shape.arc[0],shape.arc.at(-1)].entries()) {
+        if(loop&&!end) continue;
+        const grip='translate('+cx+' '+cy+')';
+        const handle=svg('g',{'data-grip':grip,transform:grip+' scale('+1/unit+')'},g);
+        svg('circle',{...attrs,r:active?5:3.5,fill:active?'#81f1cf':'#fff5d6',stroke:'#3c3024','stroke-width':1.25},handle);
+        if(index>=0) svg('circle',{...attrs,r:8,fill:'transparent','data-end':end},handle);
+      }
+      return;
+    }
+    g.setAttribute('transform','translate('+x+' '+y+') rotate('+(anchor?.angle??0)+')');
+    const width=rampSize(shape.lanes),side=width/2-1.6;
     svg('rect',{...attrs,x:-width/2,y:-4.5,width,height:9,rx:1,
       fill:anchor?'#b98147':'#a5453f',stroke:active?'white':'#583d27','stroke-width':active ? .85 : .55},g);
     svg('path',{...attrs,d:[-2,0,2].map(y=>'M'+(-side)+' '+y+'H'+side).join(' '),stroke:'#ffefc7','stroke-width':.75},g);
@@ -483,13 +522,10 @@ viewport.onpointerdown=e=>{
     if(kind==='ramp') {
       const q=rampPoint(p);
       if(!q) return notify('请点在相差一级的陆地崖线上，避开水岸。');
-      const existing=doc.shapes.find(s=>s.type==='ramp'&&distance2(q,s.rings[0][0])<4);
-      if(existing&&existing.lanes===rampWidth) return;
-      remember();
-      if(existing) existing.lanes=rampWidth;
-      else doc.shapes.push({type:kind,rings:[[q]],lanes:rampWidth});
-      hover=null;draw();
-      status('已标记坡口。生成时会在崖边确定坡面和上下落脚点。');return;
+      hover=q;
+      const click=rampStroke(doc,q,rampWidth);
+      drag={type:'ramp',start:p,measure:rampDrag(doc,q),click,stamp:click};
+      handles();return;
     }
     if(!draft.length&&kind===0) strokeLevel=surfaceAt(doc.shapes,p).level;
     if(tool==='brush') {draft=[p];hover=null;drag={type:'brush'};}
@@ -528,10 +564,22 @@ viewport.onpointerdown=e=>{
     if(vertex||tool==='select'||shape.type==='ramp') {
       drag={type:vertex?'node':'shape',start:p,before:checkpoint()};
       if(roadType(shape.type)) drag.links=roadLinks(doc,selected);
+      if(shape.type==='ramp'&&shape.arc&&e.target.dataset.end!=null) {
+        const end=+e.target.dataset.end;
+        const arc=end?shape.arc:shape.arc.slice().reverse();
+        drag.fixed=arc[0];drag.reverse=!end;
+        drag.resize=rampDrag(doc,arc[0],arc);
+      }
     }
   }
   draw();
 };
+function measureRamp(gesture,p) {
+  // A click stays a click no matter how long the pointer was held.
+  if(!gesture.moved&&distance2(gesture.start,p)*unit*unit<16) return gesture.click;
+  gesture.moved=true;
+  return gesture.measure?.(p,Infinity,8/unit)??gesture.click;
+}
 viewport.onpointermove=e=>{
   if(drag?.type==='pan') {pan=[e.clientX-drag.x,e.clientY-drag.y];transform();return;}
   if(view!=='edit'||trace||working) return;
@@ -545,6 +593,10 @@ viewport.onpointermove=e=>{
     }
     if(tool==='pen'&&draft.length||drawing()&&roadType(kind)) {hover=penPoint(p,e);handles();}
     return;
+  }
+  if(drag.type==='ramp') {
+    drag.stamp=measureRamp(drag,p);
+    handles();return;
   }
   if(drag.type==='brush') {
     if(distance2(draft.at(-1),p)*unit*unit>9) {draft.push(p);handles();}
@@ -560,8 +612,27 @@ viewport.onpointermove=e=>{
   }
   const shape=doc.shapes[selected];
   if(shape.type==='ramp') {
-    const q=rampPoint(p);
-    if(q) {shape.rings=[[q]];drag.changed=true;draw();}
+    if(drag.fixed) {
+      const result=drag.resize?.(p,Infinity,8/unit);
+      if(result) {
+        result.shape.arc[0]=drag.fixed;
+        if(drag.reverse) result.shape.arc.reverse();
+        drag.covered=result.replace.filter(s=>s!==shape);
+        doc.shapes[selected]=result.shape;drag.changed=true;draw();
+      }
+      return;
+    }
+    const source=drag.before.doc.shapes[selected];
+    const q=rampPoint(p.map((v,i)=>v-drag.start[i]+source.rings[0][0][i]));
+    if(q) {
+      if(source.arc) {
+        if(rampLoop(source)) return;
+        const moved=centeredRamp(doc,q,source.lanes,source);
+        if(!moved||rampLoop(moved)) return;
+        doc.shapes[selected]=moved;
+      } else {shape.rings=[[q]];delete shape.sweep;}
+      drag.changed=true;draw();
+    }
     return;
   }
   if(shape.type==='highway') {
@@ -592,10 +663,27 @@ viewport.onpointerup=e=>{
   if(!drag) return;
   const old=drag;drag=null;
   if(old.type==='pan') handles();
+  else if(old.type==='ramp') {
+    hover=null;
+    const stamp=measureRamp(old,pointer(e));
+    const {shape,replace}=stamp;
+    if(shape===replace[0]) {handles();return;}
+    remember();applyRamp(doc.shapes,stamp);draw();
+    status(rampLoop(shape)?'已沿整圈陆崖绘制坡面。':shape.lanes==null?'已放置自动坡口。沿崖拖动可指定坡口两端。':
+      shape.lanes===0?'已设置最窄坡口。':(shape.arc?'沿崖坡面约 ':'坡面宽 ')+shape.lanes+' 格，不含两侧坡翼。');
+  }
   else if(old.type==='brush') {
     if(roadType(kind)&&distance2(draft.at(-1),pointer(e))) draft.push(pointer(e));
     if(draft.length>=(roadType(kind)?2:3)) finish();else cancel();
-  } else if(old.changed) {remember(old.before);draw();}
+  } else if(old.changed) {
+    remember(old.before);
+    if(old.covered?.length) {
+      const current=doc.shapes[selected];
+      doc.shapes=doc.shapes.filter(s=>!old.covered.includes(s));
+      selected=doc.shapes.indexOf(current);
+    }
+    draw();
+  }
 };
 viewport.onpointercancel=cancel;
 viewport.onpointerleave=()=>{
@@ -624,7 +712,7 @@ for(const [i,text] of [...materials.entries(),...Object.entries(featureLabels)])
   const b=document.createElement('button'),swatch=document.createElement('i');
   swatch.className='swatch';
   if(typeof i==='number') swatch.style.background=colors[i];
-  else b.title=i==='ramp'?'设定宽度，在陆崖上单击放置坡口':i==='highway'?'沿格线画公路，靠近主路自动吸附':'小路两端可吸附到小路或公路，按回车或双击结束';
+  else b.title=i==='ramp'?'沿陆崖拖出坡口的起点和终点，单击按选定宽度放置':i==='highway'?'沿格线画公路，靠近主路自动吸附':'小路两端可吸附到小路或公路，按回车或双击结束';
   b.dataset.kind=i;b.append(swatch,text);
   b.onclick=()=>{
     if(view!=='edit') setView('edit');
@@ -655,10 +743,18 @@ $('help').onclick=()=>$('helpDialog').showModal();$('closeHelp').onclick=()=>$('
 for(const b of all('[data-tool]')) b.onclick=()=>setTool(b.dataset.tool);
 for(const b of all('[data-view]')) b.onclick=()=>setView(b.dataset.view);
 $('rampWidth').onchange=()=>{
-  const width=$('rampWidth').value,shape=doc.shapes[selected];
+  const input=$('rampWidth'),shape=doc.shapes[selected];
+  const width=input.value===''?null:+input.value;
+  if(!input.validity.valid||width!=null&&!Number.isSafeInteger(width)) {
+    controls();return notify('请填写非负整数，或留空自动选宽。');
+  }
   if(shape?.type==='ramp') {
-    remember();shape.lanes=width===''?null:+width;
-  } else rampWidth=width===''?null:+width;
+    if(shape.lanes===width) return;
+    const measured=width!=null&&(shape.arc||width>6)?centeredRamp(doc,shape.rings[0][0],width):null;
+    remember();
+    if(measured) doc.shapes[selected]=measured;
+    else {shape.lanes=width;delete shape.sweep;delete shape.arc;}
+  } else rampWidth=width;
   draw();
 };
 $('waterLevel').onchange=()=>{
@@ -673,7 +769,7 @@ $('roll').onclick=()=>{
   $('seed').value=crypto.getRandomValues(new Uint32Array(1))[0];invalidate();controls();
 };
 $('opacity').addEventListener('input',draw);
-for(const input of all('#editPanel input:not(#opacity):not(#stages):not(#highlightOre)')) input.addEventListener('input',invalidate);
+for(const input of all('#editPanel input:not(#opacity):not(#stages):not(#highlightOre):not(#rampWidth)')) input.addEventListener('input',invalidate);
 window.addEventListener('keydown',e=>{
   if(drag&&e.key==='Escape') {cancel();return;}
   if(working||trace||drag||document.querySelector('dialog[open]')||e.target.closest('input,select,textarea')) return;
@@ -713,7 +809,7 @@ async function api(action,body) {
 }
 function options() {
   const values={};
-  for(const input of all('#editPanel input[type=number],#basicSliders input,#extraSliders input')) {
+  for(const input of all('#editPanel input[type=number]:not(#rampWidth),#basicSliders input,#extraSliders input')) {
     if(!input.value||!input.reportValidity()) throw Error('请检查地图参数。');
     values[input.id]=Number(input.value);
   }
@@ -730,9 +826,16 @@ function explain(message) {
     ['water above adjacent land','高位水面超出了自动补岸范围，请把水边往台地内收，或按 V 选中水域调整水位。'],
     ['water covers the whole map','水域覆盖了整张地图，请用平原画出陆地或岛屿。'],
     ['invalid water step','两片水的落差超过一级，请补一片中间水面，或按 V 选中水域调整水位。'],
+    ['incompatible network heights','道路在这里没有足够的直段安放坡面或桥头。请把过崖处拉直，给两端留出落脚点。'],
+    ['no native grade for the requested interface','这段道路没有可接的坡面。请让过崖处沿地图格线延伸一小段。'],
     ['no dry cliff for drawn ramp','坡口附近没有可用的陆崖，请移到相差一级的陆地交界。'],
     ['drawn ramp width conflicts','这里已有不同宽度的通道，请改为自动宽度，或将坡口移开。'],
-    ['invalid drawn ramp width','坡口宽度超出范围。请选择自动、最窄或 1 至 9 格。'],
+    ['invalid drawn ramp width','坡口宽度必须是非负整数，留空可自动选宽。'],
+    ['invalid drawn ramp endpoints','坡口缺少完整的起点、终点或宽度。'],
+    ['no free shoulder for drawn ramp','坡口端点附近没有安放坡翼的空间，请将端点沿崖线移开几格。'],
+    ['drawn ramp overlaps','坡面与其他通道或岸边重叠，请把端点拖到空旷处。'],
+    ['drawn circuit requires','整圈坡面需要一条完整的陆崖，请让两端避开水岸和地图边界。'],
+    ['ramp outside map','坡口需要落在地图内的陆崖上。'],
     ['no landing space for drawn ramp','这个坡口缺少空间，请缩小宽度或沿崖线挪动，避开水面、弯角和路口。'],
     ['road outside map','这条路完全在图框外。道路可以出图，请让其中一段经过地图。'],
     ['unreachable bridge route','跨水道路的两端在可玩范围内无法连通。请检查标记处的道路及通往桥头的路段。'],
@@ -955,6 +1058,7 @@ async function load(file) {
       if(!design) throw Error('无法识别地形格式。');
       replace({...design,name});
       const message=design.limitedLevels?'高于三级的地形已按三级载入，原文件未改动。':
+        design.joinedRamps?'已将相邻的自动坡口合并为宽坡口，原文件未改动。':
         design.shapes.some(s=>roadType(s.type))?'道路可延伸到图框外，按 N 调整节点。':'按 N 调整轮廓节点。';
       status('已打开 '+file.name+'。'+message);
       if(design.limitedLevels) notify(message);

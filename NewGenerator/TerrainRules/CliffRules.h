@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <map>
 #include <span>
@@ -21,7 +22,8 @@ inline constexpr int CliffPortApproach=3;
 inline constexpr int MinimumDropChannel=2,MaximumDropChannel=20;
 // Outward rows measured from the high wing of the fixed ramp.
 inline constexpr std::array RampWingWidths{5,5,3};
-inline constexpr int MaximumStraightRampLanes=9;
+// Larger user strokes are constructed directly on the chosen rim.
+inline constexpr int CachedStraightRampLanes=9;
 
 enum class BoundaryFamily { Cliff, Shore, WaterCliff, Highway, Trail, Count };
 enum class GuideFit { Natural, Follow };
@@ -263,9 +265,18 @@ struct RampShape {
     std::vector<Point> reserve;
     std::vector<Point> walk;
     std::vector<Point> treadLine;
+    // A drawn course has its own ordered footprint. The seam of a
+    // complete circuit mates with itself and has no exposed cliff wings.
+    enum class Course { Standard, Arc, Circuit } course=Course::Standard;
+    bool Circuit() const { return course==Course::Circuit; }
+    // A grade spanning several road strips keeps the two outside
+    // shoulders. At internal partitions the adjacent tread is the mate.
+    std::array<bool,2> joined{};
     // Flat ground required by exposed edges of the native tread, in local coordinates.
     std::vector<std::pair<Point,int>> treadClearance{};
-    std::optional<PathFixture> passage; // view of the tread, owned and stamped by this ramp
+    // PathEnd identifies a mouth by the address of its immutable strip.
+    // Changing the surrounding shoulders must preserve that identity.
+    std::shared_ptr<const PathFixture> passage;
 };
 
 struct RampWing {

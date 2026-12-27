@@ -327,6 +327,11 @@ std::vector<Gate> FindGates(const MapDomain& ground, const Contour& contour,
         return connection->approach>CliffPortApproach;
     });
     const CurveConnection *initial=nullptr,*terminal=nullptr;
+    // Two through-cuts can meet without an ordinary edge between them.
+    // Their shared station is one fixed gate, even across the index seam.
+    std::map<int,CliffPort> entries;
+    for (const auto* link:connections) if (link->Through())
+        entries.emplace(link->cut.first,link->ports[0]);
     for (const auto* connection : connections) {
         ConfirmCurveConnection(ground,contour,*connection);
         const auto [entry,exit]=connection->ports;
@@ -334,7 +339,9 @@ std::vector<Gate> FindGates(const MapDomain& ground, const Contour& contour,
         const bool straight=connection->straightApproach>0;
         if (connection->Through()) {
             gates.push_back({first-1,Across(entry),true,straight,connection});
-            gates.push_back({last,exit,false,straight});
+            const auto next=entries.find(contour.closed ? (last+1)%count : last+1);
+            if (next==entries.end()) gates.push_back({last,exit,false,straight});
+            else if (Across(exit)!=next->second) throw std::logic_error("incompatible adjacent fixed ports");
         } else if (connection->Uses(1)) initial=connection;
         else terminal=connection;
         // Provisional joints leave enough space to reach both native seats.
@@ -4110,7 +4117,7 @@ TerrainDraft TerrainGeneration::StageKeyTerrain(const MapDomain& ground,const st
     std::span<const WaterBridgePlacement> bridges,std::span<const BoundaryJunction> junctions,const PathGraph* paths,
     std::span<const FixedBoundaryPiece> through,std::size_t firstSection,std::span<const FixedTerrainPiece> standalone)
 {
-    if (std::ranges::count_if(ramps,[](const PlannedRamp& ramp) { return RampWidth(ramp)>VeryWideRampWidth; })
+    if (std::ranges::count_if(ramps,AutomaticVeryWide)
         >MaximumVeryWideRamps) throw std::runtime_error("more than two ramps wider than 15 cells");
     const auto size=static_cast<std::size_t>(ground.Extent())*ground.Extent();
     TerrainDraft draft{std::vector<MapCell>(size),std::vector<bool>(size),RampLandings(ground,ramps),
@@ -5471,6 +5478,8 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
         });
     };
     auto gates=FindGates(ground,contour,ports_,seatsMeet,work.fixed);
+    // Confirmed reciprocal sockets already close a fully occupied ring.
+    if (contour.closed && !gates.empty() && std::ranges::all_of(gates,&Gate::fixedSpanAfter)) return;
     if (gates.empty()) {
         // A free ring has no prescribed start. A tight curve can have
         // no straight at all; use a real two-sided contact on any bend.
@@ -7752,7 +7761,7 @@ TerrainGeneration::NativePaving TerrainGeneration::SolveContours(HeightField& in
             recordRetry(attempt,"macro-reach-advisory","long native course",excess.contour,excess.center);
             if (!stages.empty()) SaveBlockedMacroReach(stages,excess,domain,rules,fixed,placements);
         }
-        if (std::ranges::count_if(ramps,[](const RampPlacement& ramp) { return RampWidth(ramp)>VeryWideRampWidth; })
+        if (std::ranges::count_if(ramps,AutomaticVeryWide)
             >MaximumVeryWideRamps) throw std::runtime_error("paved ramp widths exceed the map quota");
         for (const auto& [id,at] : projectedWindows)
             recordRetry(attempt,"project-native-window","native chain accepted with its derived surface",id,at);

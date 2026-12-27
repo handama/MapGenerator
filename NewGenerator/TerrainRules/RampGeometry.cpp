@@ -274,6 +274,96 @@ bool TraceRampTread(const CliffRules& rules,RampShape& shape)
     return turn && *turn*90==shape.turn;
 }
 
+std::optional<RampShape> RimRamp(const CliffRules& rules,std::span<const RimEdge> rim,
+    std::array<CliffPort,2> ports,bool circuit,std::vector<int>& stations)
+{
+    // Assign each shared corner once. Along a stair-stepped diagonal,
+    // an exposed high corner sits one rise below an inside corner. This
+    // gives a planar diagonal (two rises across opposite corners) rather
+    // than a strip of alternating single-corner bumps. Only the native
+    // footprint is sampled, never the map surface.
+    constexpr int wing=3;
+    const int size=int(rim.size());
+    if (size<2*wing+1 || (circuit && Across(ports[1])!=ports[0])) return {};
+    Frames frames;
+    std::map<Point,int> fixed;
+    if (!circuit) for (const auto& port:ports)
+        if (!InsertWing(rules.Wing(port),port,frames,fixed)) return {};
+    struct Corner {
+        int squared=INT_MAX,normal=0,low=0,high=4;
+    };
+    std::map<Point,Corner> vertices;
+    const auto level=[&](int i) {
+        if (!circuit && (i==0 || i==size)) return 2;
+        return (rim[(i+size-1)%size].outward+1)%4==rim[i%size].outward ? 1 : 2;
+    };
+    std::map<Point,std::pair<int,int>> cells;
+    for (int i=0;i<size;++i) {
+        const auto& e=rim[i];
+        const auto outward=Direction[e.outward];
+        for (int side=0;side<2;++side) {
+            const auto p=side ? e.End() : e.Start();
+            const int z=level(i+side);
+            for (int x=-2;x<=2;++x) for (int y=-2;y<=2;++y) {
+                const Point v{x,y};
+                const int d=x*x+y*y,normal=Dot(v,outward);
+                auto& sample=vertices[p+v];
+                if (d<sample.squared || (d==sample.squared && std::abs(normal)>std::abs(sample.normal))) {
+                    sample.squared=d;
+                    sample.normal=normal;
+                }
+                // Adjacent native vertices can differ by at most one.
+                const int steps=std::abs(x)+std::abs(y);
+                sample.low=std::max(sample.low,z-steps);
+                sample.high=std::min(sample.high,z+steps);
+                if (x==2 || y==2) continue;
+                // The nearest station separates the free tread from the
+                // two fixed end pieces, including on a winding course.
+                const auto delta=p+v-e.high;
+                const auto twice=delta+delta-outward;
+                const int distance=Dot(twice,twice);
+                auto [at,fresh]=cells.try_emplace(p+v,distance,i);
+                if (!fresh && at->second.first>distance) at->second={distance,i};
+            }
+        }
+    }
+    const auto height=[&](Point vertex) {
+        if (auto it=fixed.find(vertex);it!=fixed.end()) return it->second;
+        const auto& corner=vertices.at(vertex);
+        return corner.normal>0 ? corner.low : corner.high;
+    };
+    for (const auto& [at,seat]:cells) {
+        if (!circuit && (seat.second<wing || seat.second>=size-wing)) continue;
+        std::array<int,4> heights;
+        for (int k=0;k<4;++k) heights[k]=height(at+Vertex[k]);
+        const int z=*std::ranges::min_element(heights);
+        const int slope=Pattern(heights,z);
+        if (slope<0) return {};
+        if (!slope && (z==0 || z==4)) continue;
+        if (!frames.emplace(at,RampFrame{at,rules.TreadTile(slope),0,
+            static_cast<std::uint8_t>(z),static_cast<std::uint8_t>(slope)}).second) return {};
+    }
+    RampShape shape;
+    shape.ports=ports;
+    shape.course=circuit ? RampShape::Course::Circuit : RampShape::Course::Arc;
+    shape.lanes=circuit ? size : size-2*wing;
+    if (!circuit) {
+        const auto [a,b]=ports;
+        const auto turn=MeasuredTurn(frames,a.cell+rules.Wing(a).center,b.cell+rules.Wing(b).center,
+            a,b,&shape.treadLine);
+        if (!turn) return {};
+        shape.turn=90 * *turn;
+    }
+    for (const auto& [at,frame]:frames) {
+        shape.frames.push_back(frame);
+        if (frame.wing) {
+            const auto d=at-ports.front().cell,e=at-ports.back().cell;
+            stations.push_back(Dot(d,d)<=Dot(e,e) ? 0 : size-1);
+        } else stations.push_back(cells.at(at).second);
+    }
+    return shape;
+}
+
 int RampGrade::MaximumGap() const { return static_cast<int>(std::lround(3.*strength)); }
 
 std::optional<RampShape> GuidedRamp(const CliffRules& rules,CliffPort inlet,CliffPort outlet,
@@ -567,15 +657,13 @@ bool FitRampSurface(const HeightField& ground,const CliffBackRules& backs,int da
                 return false;
         }
     }
-    for (const auto port : shape.ports) {
-        const auto along=Direction[port.facing], across=Direction[CliffOutward(port)];
-        for (int row=1; row<=3; ++row) for (int column=-1; column<=1; ++column) {
-            const auto at=port.cell+Point{row*along.x+column*across.x,row*along.y+column*across.y};
+    if (!shape.Circuit()) for (const auto port : shape.ports)
+        if (!VisitRampExit(port,[&](Point at) {
             const int level=levelAt(at);
             if ((level!=datum && level!=datum+4) || frames.contains(at)) return false;
             reserve.insert(at);
-        }
-    }
+            return true;
+        })) return false;
 
     // Verify a traversable grade from low ground through compatible native
     // vertices to the same highland. The wall solver keeps both landings free.

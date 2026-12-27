@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {
   materials, maxLevel, linkedImageSize, surfaceAt, waterFlows, roadCurve, roadPoints, highwayStroke,
-  trailStroke, trailContact, trailPenPoint, roadLinks, followRoad, moveHighwayNode, moveHighway, spacedHighway, cliffAt,
+  trailStroke, trailContact, trailPenPoint, roadLinks, followRoad, moveHighwayNode, moveHighway, spacedHighway, cliffAt, centeredRamp, rampLoop, rampDrag, rampStroke, applyRamp,
   distance2, cellCenter, mapCell, snapEdge, separate, simplify, outlines, parsePath, pathData, paletteOf,
   vectorize, fillOf, layer, serialize, example
 } from './geometry.js';
@@ -147,6 +147,117 @@ test('road splines pass through all anchors and keep open ends through simplific
 });
 
 const blank={w:160,h:124,shapes:[],players:0,starts:[]};
+test('dragging along the cliff fixes both ends, follows its vertices and works in reverse',()=>{
+  const land=layer(2,[[[205.6,51],[189.9,76],[176.5,75.6],[167.6,77.8],[158,80.3],[146.5,83.3],[101.7,58],[110,20]]]);
+  const doc={...blank,shapes:[land]};
+  const a=cliffAt(doc.shapes,[152,81.5],3).point,b=[176.5,75.6];
+  const drag=rampDrag(doc,a),out=drag(b),back=rampDrag(doc,b)(a);
+  assert.equal(out.shape.lanes,9);
+  assert.deepEqual(out.shape.arc.slice(1,-1),[[158,80.3],[167.6,77.8]]);
+  for(const [i,p] of out.shape.arc.entries())
+    assert.ok(distance2(p,back.shape.arc.at(-1-i))<1e-10);
+  assert.deepEqual(mapCell(out.shape.rings[0][0],160),[122,117]);
+  assert.equal(drag([166,78]).shape.lanes,3);
+  assert.ok(drag([187,76]).shape.lanes>9);
+  assert.deepEqual(drag([187,76]).shape.arc[0],a);
+  assert.equal(drag(a),null);
+  assert.equal(doc.shapes.length,1);
+  applyRamp(doc.shapes,out);
+  const xml=serialize(doc);
+  assert.match(xml,/data-lanes="9" data-ends="152.0892,81.8419 176.5,75.6"/);
+  assert.equal((xml.match(/data-type="ramp"/g)??[]).length,1);
+});
+
+test('the ramp follows turns on the same dry rim and stops at water and occlusion',()=>{
+  const high=layer(2,[box(40,30,90,55)]);
+  const a=[55,85],b=[65,85],doc={...blank,shapes:[high]};
+  const track=rampDrag(doc,a);
+  assert.deepEqual(track([55,30],1).shape.arc,[[55,85],[40,85],[40,30],[55,30]]);
+  assert.deepEqual(rampDrag(doc,[42,85])([40,78],1).shape.arc,[[42,85],[40,85],[40,78]]);
+  assert.equal(track(b).shape.lanes,0);
+  const other=layer(2,[box(50,89,25,20)]);
+  for(const cover of [water(0,box(59,84,3,12)),layer(1,[box(59,71,3,20)])]) {
+    const drag=rampDrag({...doc,shapes:[high,cover,other]},a);
+    assert.equal(drag(b,1),null);
+    assert.ok(drag([65,89]).shape.arc.at(-1)[0]<60);
+  }
+  const ring=[[75,85],[40,85],[40,30],[130,30],[130,85]];
+  const wrap=rampDrag({...doc,shapes:[layer(2,[ring])]},[65,85])([83,85]);
+  assert.deepEqual(wrap.shape.arc,[[65,85],[75,85],[83,85]]);
+  assert.equal(wrap.shape.lanes,3);
+});
+
+test('a new interval replaces overlapping strokes on its own rim, including a closed loop',()=>{
+  const ring=box(45,30,150,110),doc={...blank,shapes:[layer(2,[ring])]};
+  const left=centeredRamp(doc,[100,30],24);
+  const right=centeredRamp(doc,[170,30],8);
+  doc.shapes.push(left,right);
+  const mark=rampDrag(doc,[123,30])([140,30]);
+  assert.deepEqual(mark.replace,[left]);
+  applyRamp(doc.shapes,mark);
+  const full=centeredRamp(doc,[45,70],300);
+  doc.shapes=[doc.shapes[0],full];
+  assert.deepEqual(rampDrag(doc,[154,30])([182,30]).replace,[full]);
+});
+
+test('dragging around a hill keeps the winding, the closure and the reverse side of the seam',()=>{
+  const ring=box(45,30,150,110),doc={...blank,shapes:[layer(2,[ring])]};
+  const a=[118,30];
+  for(const dir of [1,-1]) {
+    const drag=rampDrag(doc,a);
+    const winding=dir>0?[ring[1],ring[2],ring[3],ring[0]]:[ring[0],ring[3],ring[2],ring[1]];
+    let last=0;
+    for(const p of winding) {
+      const result=drag(p).shape;
+      assert.ok(result.lanes>last);
+      assert.deepEqual(result.arc[0],a);
+      last=result.lanes;
+    }
+    const result=drag(a).shape;
+    assert.ok(rampLoop(result));
+    assert.deepEqual(result.arc,[a,...winding,a]);
+    assert.equal(result.lanes,260);
+    assert.deepEqual(result.rings,[[[122,140]]]);
+    const xml=serialize({...doc,shapes:[...doc.shapes,result]});
+    assert.ok(xml.includes('data-ends="118,30 118,30" data-via='));
+    const back=drag(winding.at(-1)).shape;
+    assert.equal(back.lanes,last);
+    assert.ok(!rampLoop(back));
+    assert.equal(rampDrag(doc,a,result.arc)(winding.at(-1)).shape.lanes,last);
+    const opposite=rampDrag(doc,a,result.arc)(winding[0]).shape;
+    assert.deepEqual(opposite.arc,[a,...winding.slice().reverse()]);
+    assert.ok(!rampLoop(opposite));
+  }
+  const mark=centeredRamp(doc,a,45);
+  assert.equal(mark.lanes,45);
+  assert.deepEqual(mark.arc,[[67,30],a,[169,30]]);
+  assert.equal(rampStroke({...doc,shapes:[...doc.shapes,mark]},[160,30]).shape,mark);
+  assert.ok(rampLoop(centeredRamp(doc,a,300)));
+});
+
+test('a row of adjacent automatic clicks stays one opening, fixed widths stay explicit',()=>{
+  const doc={...blank,shapes:[layer(2,[box(20,30,160,55)])]};
+  for(const [i,x] of [50,56,62,68,74,80].entries()) {
+    const stamp=rampStroke(doc,[x,85]);
+    assert.equal(stamp.shape.lanes,[null,3,6,9,12,15][i]);
+    applyRamp(doc.shapes,stamp);
+    assert.equal(doc.shapes.length,2);
+  }
+  assert.deepEqual(doc.shapes[1].rings,[[[65,85]]]);
+  const same=rampStroke(doc,[65,85]);
+  assert.equal(same.shape,doc.shapes[1]);
+  for(const n of [0,4,9]) {
+    const p=[65,85],manual=rampStroke(doc,p,n);
+    assert.equal(manual.shape.lanes,n);
+    assert.equal(manual.replace.length,1);
+  }
+  const drag=rampDrag(doc,[61,85])([77,85]);
+  assert.deepEqual(drag.shape.arc,[[61,85],[77,85]]);
+  assert.equal(drag.shape.lanes,2);
+  assert.equal(drag.replace.length,1);
+  assert.equal(rampStroke(doc,[126,85]).replace.length,0);
+});
+
 const screen=cells=>cells.map(p=>cellCenter(p,blank.w));
 const highway=cells=>({type:'highway',rings:[screen(cells)]});
 test('snapped road corners survive jitter, brush sampling, preview and exact SVG save',()=>{

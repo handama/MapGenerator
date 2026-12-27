@@ -254,6 +254,154 @@ def drawn_connections(args):
     check_bridge_trip(d, 'planned-ground-travel')
 
 
+def verify_trail_grade(case, dragged):
+    d = case / 'stages'
+    svg.verify_mouths(case, 1)
+    verify_road_ports(d)
+    nodes = rows(d, 'confirmed-path-nodes')
+    junction, = [r for r in nodes if r['kind'] == 'junction']
+    mouths = rows(d, 'confirmed-path-mouths')
+    require(Counter(r['kind'] for r in mouths if r['node'] == junction['node']) ==
+            {'highway': 2, 'trail': 1}, f'{case}: trail did not terminate at the T')
+    require([svg.point(r) for r in nodes if r['kind'] == 'exit'] == [(279, 129)]
+            and sum(r['kind'] == 'bridge' for r in nodes) == 2, f'{case}: lost exit or bridge')
+    ramps = {r['node'] for r in nodes if r['kind'] == 'ramp'}
+    trail = [r for r in mouths if r['kind'] == 'trail' and r['node'] in ramps]
+    require(len(trail) == 2 and trail[0]['node'] == trail[1]['node'] and
+            {int(r['level']) for r in trail} == {0, 4}, f'{case}: no actual trail grade')
+    cells = svg.decoded(case / 'map.yrm')
+    pavement = [r for r in rows(d, 'confirmed-path-ramps') if r['node'] == trail[0]['node']]
+    require(len(pavement) == 8 and Counter(int(r['level']) for r in pavement) == {i: 2 for i in range(4)}
+            and all(cells[svg.point(r)][:3] == tuple(int(r[k]) for k in ('tile', 'subtile', 'level'))
+                    for r in pavement), f'{case}: missing or overwritten trail treads')
+    if dragged:
+        seats = (d / 'confirmed-ramps.txt').read_text(encoding='ascii').splitlines()[1:]
+        index, = [i for i, line in enumerate(seats) if line.split()[4] == '9']
+        body = {svg.point(r) for r in rows(d, 'confirmed-fixtures') if r['kind'] == 'ramp'
+                and r['role'] == 'body' and int(r['source']) == index}
+        stamps = state(d / 'ramp-stamps.state')
+        require(len(body) >= 20 + 4 * 9 and all(stamps[p][:3] == cells[p][:3] for p in body),
+                f'{case}: changed wide ramp cells')
+        require(all(min(max(abs(x-a), abs(y-b)) for x, y in body) <= 4
+                    for a, b in ((117, 125), (126, 110))), f'{case}: opening missed the selected arc')
+        print(f'PASS {case} dragged 9-wide ramp, {len(body)} locked cells in YRM')
+    print(f'PASS {case} 3-way junction, 2 bridges, open exit and {len(pavement)} trail tread cells')
+
+
+def verify_course(case, closed, crossings):
+    d = case / 'stages'
+    # Each passage keeps its own mouths. The two outer shoulders need
+    # ordinary seats on an open arc. All other interfaces mate directly.
+    nodes = {r['node'] for r in rows(d, 'confirmed-path-nodes')
+             if r['kind'] == 'ramp' and svg.point(r) in crossings}
+    pavement = [r for r in rows(d, 'confirmed-path-ramps') if r['node'] in nodes]
+    fixtures = rows(d, 'confirmed-fixtures')
+    occupied = {svg.point(r): r['source'] for r in fixtures if r['kind'] == 'ramp' and r['role'] == 'body'}
+    owners = {occupied[svg.point(r)] for r in pavement}
+    ports = [r for r in rows(d, 'confirmed-fixture-ports') if r['kind'] == 'ramp'
+             and r['family'] == 'boundary' and r['source'] in owners]
+    require(len(nodes) == len(owners) == len(crossings) and len(ports) == 2 * len(owners) and
+            sum(r['joined'] == '0' for r in ports) == (0 if closed else 2) and
+            all((r['reserved'] == '0') == (r['joined'] == '1') for r in ports),
+            f'{case}: lost a road mouth or reserved a rock wing inside the grade')
+    curve, = {p['curve'] for p in ports}
+    lines = (d / 'confirmed-contours.txt').read_text(encoding='ascii').splitlines()
+    head = next(i for i, line in enumerate(lines) if line.startswith(f'contour {curve} '))
+    count = int(lines[head].split()[-1])
+    cuts = [(int(r['first']), int(r['last'])) for r in ports if r['port'] == '0']
+    stations = [k % count for start, end in cuts for k in range(start, end + 1)]
+    require(len(set(stations)) == len(stations) and (len(stations) == count if closed else 50 * len(owners) < len(stations) < count),
+            f'{case}: shortened or overlapped the drawn course')
+    body = {p for p, index in occupied.items() if index in owners}
+    for i in stations:
+        x, y, face = map(int, lines[head+i+1].split())
+        dx, dy = ((0, -1), (1, 0), (0, 1), (-1, 0))[face]
+        require((x, y) in body or (x+dx, y+dy) in body, f'{case}: missing tread at {x, y}')
+    stamps, cells = state(d / 'ramp-stamps.state'), svg.decoded(case / 'map.yrm')
+    require(all(stamps[p][:3] == cells[p][:3] for p in body)
+            and any(13 <= stamps[p][3] <= 16 for p in body), f'{case}: changed or jagged tread')
+    require(all(cells[svg.point(r)][:3] == tuple(int(r[k]) for k in ('tile', 'subtile', 'level'))
+                for r in pavement), f'{case}: overwrote road grade')
+    preview = ET.parse(case / 'map.plan.svg').findall('.//{*}path[@data-ramp="course"]')
+    require(len(preview) == len(owners), f'{case}: missing course footprint in preview')
+    print(f'PASS {case} {len(stations)}/{count} edges, {len(body)} locked cells with {len(nodes)} intact crossings')
+
+
+def rim_points(rim):
+    return [p.replace(' ', ',') for p in rim.get('d')[1:-1].split('L')]
+
+
+def ramp_mark(x, y, lanes, path):
+    via = f' data-via="{" ".join(path[1:-1])}"' if len(path) > 2 else ''
+    return (f'<circle data-type="ramp" data-x="{x}" data-y="{y}" data-lanes="{lanes}" '
+            f'data-ends="{path[0]} {path[-1]}"{via}/>')
+
+
+def multiple_courses(args, raw):
+    # Three full rims exceed the automatic allocation of two very wide ramps.
+    # The inner hill has no road. The other two carry highway and trail grades.
+    rims = [p for p in ET.fromstring(raw).findall('{*}path[@data-type="land"]') if p.get('data-level') != '0']
+    marks = []
+    for rim, target in zip(rims[:3], [(74, 135, 178), (90, 119, 79), (162, 81, 174)], strict=True):
+        knots = rim_points(rim)
+        marks.append(ramp_mark(*target, knots + knots[:1]))
+    name = 'three-rings'
+    design = args.out / (name + '.terrain.svg')
+    original, = [line for line in raw.splitlines() if '<circle data-type="ramp"' in line]
+    design.write_text(raw.replace(original, '\n'.join(marks)), encoding='utf-8')
+    d = args.out / name / 'stages'
+    svg.generate(args, name, design, '--connectivity', '35', '--slopes', '50', '--hills', '0', '--ore', '40',
+                 '--stages', d, stop='--plan-only')
+    lines = (d / 'confirmed-contours.txt').read_text(encoding='ascii').splitlines()
+    sizes = {s[1]: int(s[-1]) for s in map(str.split, lines) if s and s[0] == 'contour' and s[3] == '1'}
+    ports = [r for r in rows(d, 'confirmed-fixture-ports') if r['kind'] == 'ramp'
+             and r['family'] == 'boundary' and r['joined'] == '1' and r['port'] == '0']
+    covered = Counter((r['curve'], k % sizes[r['curve']]) for r in ports
+                      for k in range(int(r['first']), int(r['last']) + 1))
+    curves = {r['curve'] for r in ports}
+    require(len(curves) == 3 and covered == Counter((c, k) for c in curves for k in range(sizes[c])),
+            f'{name}: missing or overlapping cliff spans')
+    print(f'PASS {name} three closed rims, {len(covered)} distinct edges')
+
+
+def trail_grade(args):
+    # A diagonal trail reaches a cliff after a series of turns. The western
+    # hill also crosses two separate grades of the same highway.
+    source = svg.ROOT / 'NewGenerator/Tests/Fixtures/TrailGrade.terrain.svg'
+    raw = source.read_text(encoding='utf-8')
+    knots = rim_points(ET.fromstring(raw).find('{*}path[@data-level="1"]'))
+    # Two distinct endpoints in one map cell must stay a short opening.
+    tiny = ['175.8489,50.6705', '175.7,51.2', '175.2964,51.5737']
+    shoulder = ['205.0436,66.9436', *knots[3:9], '146.2268,83.3268']
+    cases = [('trail-grade', None, None, None, []),
+             ('drag-ramp', 122, 117, 9, ['152.0892,81.8419', '176.5,75.6']),
+             ('corner-tap', 114, 98, 0, tiny),
+             ('grade-end', 126, 110, 32, shoulder),
+             ('cross-grades', 96, 138, 87, knots[4:20]),
+             ('circle-hill', 74, 135, 178, knots + knots[:1])]
+    for name, x, y, lanes, path in cases:
+        design = source
+        if path:
+            mark = ramp_mark(x, y, lanes, path)
+            design = args.out / (name + '.terrain.svg')
+            design.write_text(raw.replace('</svg>', mark + '\n</svg>'), encoding='utf-8')
+        case = svg.generate(args, name, design, '--connectivity', '35', '--slopes', '50', '--hills', '0', '--ore', '40')
+        svg.verify_case(args, case, None, None)
+        verify_trail_grade(case, name == 'drag-ramp')
+        if path:
+            drawn, = ET.parse(case / 'design.terrain.svg').findall('{*}circle[@data-ends]')
+            a, b = drawn.get('data-ends').split()
+            require([a, *drawn.get('data-via', '').split(), b] == path and int(drawn.get('data-lanes')) == lanes,
+                    f'{case}: changed the subcell endpoints, width or path')
+        if name == 'corner-tap':
+            seats = (case / 'stages/confirmed-ramps.txt').read_text(encoding='ascii').splitlines()[1:]
+            upper, = [list(map(int, row.split())) for row in seats if row.split()[1] == '4']
+            require(upper[3]-upper[2]+1 == 6 and upper[4] == 0, f'{case}: short opening turned into a circuit')
+        if name in {'grade-end', 'cross-grades', 'circle-hill'}:
+            verify_course(case, name == 'circle-hill', {(114, 129)} if name == 'grade-end' else {(71, 129), (114, 129)})
+    multiple_courses(args, raw)
+
+
 def check_bridge_trip(d, phase):
     trips = rows(d, phase)
     require(len(trips) == 1 and trips[0]['result'] == 'reachable' and
@@ -374,6 +522,7 @@ def run(args):
         verify_ramp(case, target, width)
     highway_junctions(args)
     drawn_connections(args)
+    trail_grade(args)
     curves = ('<polyline data-type="highway" points="48,120 106,81 162,70 213,112 267,165"/>',
               '<polyline data-type="trail" points="48,164 98,137 149,129 216,169 250,205"/>')
     for name, arms, shapes in [('curves', 0, curves), ('tee', 3, (HIGHWAY, BRANCH)),

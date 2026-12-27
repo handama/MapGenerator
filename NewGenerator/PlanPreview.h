@@ -72,8 +72,20 @@ inline auto MakePlanPreview(const std::filesystem::path& file,const MapCurves& c
     out<<"'/><g transform='translate(.5 .5)'>";
     static constexpr const char *ramp="#fff8e2", *falls=TerrainDropColor, *highway="#ff632c",
         *wood="#8b492c", *shallowBridge="#ffe476";
-    for (const auto& r : ramps.ramps)
-        line(r.origin+r.shape->upperLanding,r.origin+r.shape->lowerLanding,ramp,r.shape->lanes+1);
+    for (const auto& r : ramps.ramps) {
+        if (r.shape->course==RampShape::Course::Standard) {
+            line(r.origin+r.shape->upperLanding,r.origin+r.shape->lowerLanding,ramp,r.shape->lanes+1);
+            continue;
+        }
+        // A winding grade is a band of actual treads, not a large
+        // stroke through the two landing points.
+        out<<"<path data-ramp='course' fill='"<<ramp<<"' transform='translate(-.5 -.5)' d='";
+        for (const auto& f:r.shape->frames) {
+            const auto p=r.origin+f.offset;
+            out<<"M"<<p.x<<' '<<p.y<<"h1v1h-1Z";
+        }
+        out<<"'/>";
+    }
     // The guides preview may still have unbound drops. Both stages
     // must expose the same directed water-to-water edges on reimport.
     for (const auto& [edge,a,b,left,right] : domain.water.BoundarySeams())

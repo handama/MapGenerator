@@ -405,9 +405,13 @@ std::vector<Change> Changes(const PathCurve& path,const PathIntervals& plan,Curv
             const int dz=next.level>part.level ? 4 : -4;
             const auto step=dz>0 ? line[i-1]-line[i] : line[i]-line[i-1];
             const auto d=std::ranges::find(Direction,step);
-            if (d==Direction.end() || std::abs(next.level-part.level)<4)
+            if (std::abs(next.level-part.level)<4)
                 throw std::runtime_error("unaligned road level change");
-            const auto& grade=rules.PathRamp(path.Profile().family,int(d-Direction.begin()));
+            // A sampled crossing can lie on a diagonal. At this point we
+            // need only the run, identical for all four rotations. The
+            // projected seat below supplies the actual downhill direction.
+            const int side=d==Direction.end() ? 0 : int(d-Direction.begin());
+            const auto& grade=rules.PathRamp(path.Profile().family,side);
             const int n=grade.LandingDistance();
             push({PathRun::Land,part.level+dz},i-(n+1)/2,i+n/2);
         }
@@ -551,8 +555,9 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
             const auto stop=surveyed.NextLand(at,sign);
             if (!stop || surveyed.At(*stop)!=low || surveyed.At(at+sign)!=low) continue;
             const auto step=line[at+sign]-line[at];
-            const int side=int(std::ranges::find(Direction,step)-Direction.begin());
-            if (std::abs(*stop-at)>rules.PathRamp(path.Profile().family,side).LandingDistance()) continue;
+            const auto side=std::ranges::find(Direction,step);
+            if (side==Direction.end() ||
+                std::abs(*stop-at)>rules.PathRamp(path.Profile().family,int(side-Direction.begin())).LandingDistance()) continue;
             const auto guide=line.subspan(cut.first,cut.last-cut.first+1);
             if (std::ranges::none_of(guide,[&](Point p){return surface(p).waterOwner;})) continue;
             if (cut.last-cut.first+3>BridgeSpan::GroundRows(path.Profile().family==BoundaryFamily::Highway)) continue;
@@ -609,11 +614,16 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
             const auto firstBlock=std::ranges::lower_bound(blocked,begin);
             return firstBlock==blocked.end() || *firstBlock>end;
         };
-        // Every fixed interface is measured along one axis. A station
-        // interval crossing a turn does not seat a straight native piece.
+        // A straight diagonal is a valid stretch of trail but cannot
+        // carry a native grade or bridge. Check every step, since two
+        // opposite diagonal offsets can cancel in the endpoint delta.
         const auto straight=[&](int i,int j) {
             const auto u=line[a+i+1]-line[a+i];
-            return line[a+j]-line[a+i]==Point{u.x*(j-i),u.y*(j-i)};
+            if (u.x && u.y) return false;
+            if (line[a+j]-line[a+i]!=Point{u.x*(j-i),u.y*(j-i)}) return false;
+            if (path.Profile().directions>4)
+                for (int k=a+i+1;k<a+j;++k) if (line[k+1]-line[k]!=u) return false;
+            return true;
         };
         const auto fits=[&](const Change& step,CurveCut cut) {
             if (!straight(cut.first,cut.last)) return false;
