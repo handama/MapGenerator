@@ -991,7 +991,13 @@ function reportError(message) {
   const match=message.includes('no landing space for drawn ramp')?locations.at(-1):locations[0];
   const objects=new Map(doc.shapes.filter(s=>s.id).map(s=>[s.id,s]));
   const object=message.split(/[^\w.-]+/).map(token=>objects.get(token)).find(Boolean);
-  const reason=message.includes('on water')?' 位于水面，请移到陆地。':
+  const unreachable=message.match(/unreachable ore at .*?free cells=(\d+)/);
+  const shortage=message.match(/needs (\d+) connected, reachable free land cells; available (\d+)/);
+  const reason=unreachable?' 有 '+unreachable[1]+' 格空地，但出生点无法走到这里。请检查坡口或过水通道。':
+    shortage?' 需要 '+shortage[1]+' 格相连且可达的空地，当前可用 '+shortage[2]+' 格。':
+    message.includes('no walkable descent')?' 所在高地没有可通行的下坡通道。请检查坡口或连通性。':
+    message.includes('no visible buildable 6x6')?' 周围缺少连续可见的 6×6 可建造平地。':
+    message.includes('on water')?' 位于水面，请移到陆地。':
     message.includes('overlaps')?' 与其他指定对象重叠，请移开。':
     message.includes('empty area')?' 范围内没有可用格，请扩大范围。':' 无法放置，请检查位置和可用空间。';
   const title=object?gameNames[object.type]+' '+object.id+reason:explain(message);
@@ -1054,9 +1060,11 @@ function displayResult(result) {
     $('download').download=doc.name+'-'+result.seed+'.yrm';
   }
   const text=result.map?'YRM 回读通过 · 种子 '+result.seed:'规划完成，尚未铺装。';
+  const area=result.log?.match(/ADVISORY layout-start-area=(\d+) requested=(\d+)/);
   const minerals=result.log?.match(/ADVISORY layout-mineral-excess=(\d+)/);
   const tech=result.log?.match(/ADVISORY layout-tech-excess=(\d+)/);
   status(text+
+    (area?'\n出生区目标 '+area[2]+' 格，按可用空间统一为每家 '+area[1]+' 格。':'')+
     (minerals?'\n指定矿区超出对应预算 '+minerals[1]+'，已保留。':'')+
     (tech?'\n指定科技建筑超过自动配额 '+tech[1]+' 座，已全部保留。':'')+
     '\nRelease/TerrainStudio/'+result.id+

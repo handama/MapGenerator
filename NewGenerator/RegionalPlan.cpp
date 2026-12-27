@@ -4597,7 +4597,11 @@ void RegionalPlan::BindSurveyedSeats(const WaterPlan& water)
             seat.slot=slot;
             if (slot.preferredLevel>=0) seat.level=slot.preferredLevel;
         } else seats.push_back({slot,slot.island-1,std::max(0,slot.preferredLevel)});
-        DiskRows(plots,Position(slot.target),StartPlot::DiskSquared(water.startArea));
+        // A fixed centre cannot move away from a prospective landing.
+        // Protect its compulsory pad. The rest grows on the committed shelf.
+        if (slot.fixed) {
+            for (int y=-2;y<=3;++y) plots.push_back({slot.target.y+y,slot.target.x-2,slot.target.x+4});
+        } else DiskRows(plots,Position(slot.target),StartPlot::DiskSquared(water.startArea));
     }
     if (!moved.empty()) for (auto& trip:trips) for (auto p:{&trip.from,&trip.to})
         if (auto it=moved.find(*p);it!=moved.end()) *p=it->second;

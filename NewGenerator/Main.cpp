@@ -561,8 +561,11 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         drawing.arrangement="svg";
         if (design->starts.size()==water.settlement.slots.size())
             for (std::size_t i=0;i<design->starts.size();++i) water.settlement.slots[i].target=design->starts[i];
-        if (layout) for (const auto& item:layout->starts)
-            water.settlement.slots.at(item.player-1).target=item.sites.front();
+        if (layout) for (const auto& item:layout->starts) {
+            auto& slot=water.settlement.slots.at(item.player-1);
+            slot.target=item.sites.front();
+            slot.fixed=true;
+        }
     } else if (settings.land==WaterLayout::Inland) {
         auto settlement=PlanSettlements(ground,settings.land,settings.play.players,settings.play.area,
             settings.connectivity,settings.seed);
@@ -1173,10 +1176,16 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
             for (int lane=-1;lane<=1;++lane)
                 if (auto p=bridge.span.At(row,lane);ground.Contains(p)) rampReserve[ground.Index(p)]=true;
     }
+    std::vector<std::span<const Point>> accessParcels;
+    if (layout && settings.play.players) {
+        for (const auto& s:layout->starts) accessParcels.emplace_back(s.sites);
+        for (const auto& o:layout->ore) accessParcels.emplace_back(o.sites);
+        for (const auto& t:layout->tech) accessParcels.emplace_back(t.sites);
+    }
     if (settings.straightRamps.empty())
         plan=PlanRamps(ground,contours,rules,settings.connectivity,settings.slopes,settings.seed,rampReserve,wet,
             std::move(plan.ramps),density.Trails()>0,&pathBridges,bankSeats,
-            design ? std::span<const RampRequest>(design->sketch.ramps) : std::span<const RampRequest>{});
+            design ? std::span<const RampRequest>(design->sketch.ramps) : std::span<const RampRequest>{},accessParcels);
     if (snapshots && !plan.ramps.empty())
         SaveRamps(settings.stages/"planned-ramps.txt",{plan.ramps.begin(),plan.ramps.end()});
     if (!settings.rampMoves.empty()) ReadRampMoves(settings.rampMoves,ground.Extent(),contours,plan.ramps);
@@ -1771,6 +1780,11 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     record(stage);
     const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-started);
     const bool guiProtocol=settings.progress || !settings.label.empty();
+    if (layout && !layout->starts.empty() && !world.Objects().starts.empty()) {
+        const auto actual=world.Objects().starts.front().ground.size();
+        if (actual<std::size_t(settings.play.area))
+            std::cout<<"ADVISORY layout-start-area="<<actual<<" requested="<<settings.play.area<<'\n';
+    }
     if (layout && layout->oreFill && world.excessMineralValue)
         std::cout<<"ADVISORY layout-mineral-excess="<<world.excessMineralValue<<'\n';
     if (layout && layout->techFill && settings.play.technology && world.excessFacilities)

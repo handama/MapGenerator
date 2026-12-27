@@ -1458,7 +1458,31 @@ static bool KeepsLandingWalks(const HeightField& ground,const LandRegions& land,
 
 using AccessSeat=std::pair<std::pair<int,int>,std::size_t>;
 
+// Resolve each authored destination against the current dry faces. A parcel
+// spanning a cliff needs access to one usable shelf, not to every fringe.
+// Carry the request down through intermediate terraces as well.
+std::set<int> DestinationFloors(const HeightField& ground,const LandRegions& land,
+    const std::vector<Contour>& contours,std::span<const std::span<const Point>> parcels)
+{
+    std::set<int> result;
+    if (parcels.empty()) return result;
+    std::map<int,int> below;
+    for (const auto& [pair,id]:MainCliffPairs(ground,land,contours,1)) {
+        const auto [hi,lo]=pair;
+        if (!below.contains(hi) || land.area[lo]>land.area[below.at(hi)]) below[hi]=lo;
+    }
+    for (auto parcel:parcels) {
+        std::map<int,int> votes;
+        for (auto p:parcel) if (const int id=land.At(ground,p);id>=0) ++votes[id];
+        if (votes.empty()) continue;
+        int id=std::ranges::max_element(votes,{},[](auto entry){return entry.second;})->first;
+        while (below.contains(id) && result.insert(id).second) id=below.at(id);
+    }
+    return result;
+}
+
 struct EntranceRequests {
+    std::span<const std::span<const Point>> parcels;
     int fittedDescents=0;
     std::optional<AccessSeat> first;
     // An existing family identifies the two floors of each member and
@@ -2052,6 +2076,11 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
             return lo>=0 && r.datum<level && connected.Connected(id,lo);
         })) ++homes[id];
     }
+    const auto destinations=DestinationFloors(ground,land,contours,requests.parcels);
+    for (int id:destinations)
+        if (std::ranges::none_of(pinned,[&](const auto& ramp) {
+            return land.At(ground,ramp.origin+ramp.shape->upperLanding)==id && RampWalkInsideLocalSize(ground,ramp);
+        })) ++homes[id];
     if (requests.fittedDescents && !target && std::ranges::none_of(homes,[](int n){return n>0;})) return plan;
     if (ground.symmetry.Enabled()) {
         std::vector<const Candidate*> eligible;
@@ -2226,6 +2255,19 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
     }
     if (!journeys.empty()) for (const auto& seat:candidates)
         if (fits(seat.ramp)) observeLink(seat);
+    // Low connectivity limits optional entrances only. Apply the same
+    // broad-floor and landing checks to explicitly needed descents.
+    std::optional<LandInterior> interior;
+    std::optional<LandingWalks> walks;
+    if (!destinations.empty()) {
+        interior=SurveyLandInterior(ground,land,pinned);
+        rankApproaches(*interior);
+        walks.emplace(ground,land,*interior);
+        std::stable_sort(candidates.begin(),candidates.end(),[](const Candidate& a,const Candidate& b) {
+            return std::tuple{!a.sharesMainFloor,a.crowdsCut,a.changesNeighbour,a.ramp.shape->turn!=0}
+                <std::tuple{!b.sharesMainFloor,b.crowdsCut,b.changesNeighbour,b.ramp.shape->turn!=0};
+        });
+    }
     // A single asymmetric descent can serve several homes on the same
     // floor. Give the floor with the fewest distinct remaining mouths
     // first choice, before a large vacant shelf can claim its space.
@@ -2241,6 +2283,7 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
         for (const auto& seat:candidates) {
             const int hi=seat.upperRegion,lo=seat.lowerRegion;
             if (hi<0 || lo<0 || !homes[hi] || connected.Connected(hi,lo) || !fits(seat.ramp)) continue;
+            if (destinations.contains(hi) && !walks->KeepsWalks(seat.ramp,hi,lo)) continue;
             auto& offer=available[hi];
             const auto& r=seat.ramp;
             offer.mouths.emplace(r.origin+r.shape->upperLanding,r.origin+r.shape->lowerLanding);
@@ -2253,6 +2296,8 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
         });
         const auto& seat=*offer.seat;
         if (!take(seat.ramp)) throw std::logic_error("selected descent no longer available");
+        if (destinations.contains(floor))
+            plan.accessTargets.push_back({interior->landmarks[floor],interior->landmarks[seat.lowerRegion],seat.ramp.contour});
         const auto hi=connected.Root(floor),lo=connected.Root(seat.lowerRegion);
         connected.Join(hi,lo);
         area[connected.Root(lo)]=area[hi]+area[lo];
@@ -3987,7 +4032,8 @@ static void DeclareRampSpaces(MapDomain& map,std::span<const PlannedRamp> ramps)
 RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
     const CliffRules& rules,int connectivity,int slopes,std::uint32_t seed,const std::vector<bool>& waterReserve,
     const CurveRegionValues& wet,std::vector<PlannedRamp> fixed,bool preferTrail,const PathBridges* bridges,
-    const FixedSpace& bankSeats,std::span<const RampRequest> requested)
+    const FixedSpace& bankSeats,std::span<const RampRequest> requested,
+    std::span<const std::span<const Point>> accessParcels)
 {
     const auto occupiedSpace=[&] {
         auto space=ground.fixtures.GroundSpace();
@@ -4083,7 +4129,7 @@ RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
     const bool occupied=connectivity && std::ranges::any_of(ground.residences,[&](Point p) {
         return ground.Level(p)>ground.BaseLevel();
     });
-    if (allBanks || occupied) for (;;) {
+    if (allBanks || occupied || (connectivity && !accessParcels.empty())) for (;;) {
         const auto land=PlayableLand(ground,wet);
         // Moving one row across a socket approach changes the area of
         // its floor. Include that fringe in the same cut survey, after
@@ -4094,7 +4140,7 @@ RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
             // Survey a missing home descent in the same cut domain as
             // other essential entrances. One exit per inhabited floor
             // suffices, even when that floor touches several low pockets.
-            std::set<int> need;
+            auto need=DestinationFloors(ground,land,contours,accessParcels);
             for (auto p:ground.residences) if (ground.Level(p)>ground.BaseLevel())
                 need.insert(land.At(ground,p));
             for (const auto& ramp:fixed) if (RampWalkInsideLocalSize(ground,ramp))
@@ -4267,6 +4313,7 @@ RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
         if (!adjusted) break;
     }
     EntranceRequests requests;
+    requests.parcels=accessParcels;
     if (!allBanks) requests.fittedDescents=int(fixed.size()-alreadyFixed);
     RampPlan plan;
     {

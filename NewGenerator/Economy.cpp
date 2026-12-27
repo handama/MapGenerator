@@ -1673,7 +1673,7 @@ std::vector<PlayableMap::Field> PlayableMap::RequestedFields(const AccessCosts& 
         if (r.exact!=exact) continue;
         const auto origin=r.sites.front();
         const auto salt=StudioRandom(seed,r.id).state;
-        const auto eligible=[&](Point p) {
+        const auto eligible=[&](Point p,bool checkAccess=true) {
             if (!domain.Contains(p) || deposits.contains(p) || (anchors.contains(p) && p!=origin)) return false;
             const auto i=domain.Index(p);
             const auto& c=cells[i];
@@ -1685,6 +1685,7 @@ std::vector<PlayableMap::Field> PlayableMap::RequestedFields(const AccessCosts& 
                 if (owner[i]+1!=r.player || base.InDisk(p) ||
                     (d.x>=-m && d.x<=m+1 && d.y>=-m && d.y<=m+1)) return false;
             } else if (occupied[i]) return false;
+            if (!checkAccess) return true;
             if (r.player) return distance.at(r.player-1)[i]!=NoRoute;
             return distance.empty() || Nearest(distance,i)>=0;
         };
@@ -1718,6 +1719,11 @@ std::vector<PlayableMap::Field> PlayableMap::RequestedFields(const AccessCosts& 
                 cells[domain.Index(p)].elevation==cells[domain.Index(center)].elevation;
         });
         if (int(field.ore.size())>wanted) field.ore.resize(wanted);
+        if (field.ore.empty() && (exact || parcel.empty())) {
+            const auto free=std::ranges::count_if(r.sites,[&](Point p){return eligible(p,false);});
+            if (free) throw std::runtime_error(r.id+": unreachable ore at "+Where(origin)+
+                " free cells="+std::to_string(free));
+        }
         if (int(field.ore.size())<(r.cells ? wanted : 2))
             throw std::runtime_error(r.id+": ore at "+Where(center)+" needs "+
                 std::to_string(r.cells ? wanted : 2)+" connected, reachable free land cells; available "+

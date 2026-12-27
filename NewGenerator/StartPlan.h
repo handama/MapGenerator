@@ -24,7 +24,7 @@ struct Connectivity {
 // player may start on. A link identifies which coasts can share bridges.
 // In particular, free players on different islands have team zero.
 struct StartPlan {
-    struct Slot { Point target; int team,island; int preferredLevel=-1; };
+    struct Slot { Point target; int team,island; int preferredLevel=-1; bool fixed=false; };
     struct Coast { Point site; int population,team,link,preferredTeam=0; };
     MapGenControls::StartDistribution mode=MapGenControls::StartDistribution::Random;
     int roll=-1,connectivity=0;

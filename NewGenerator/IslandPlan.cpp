@@ -255,7 +255,14 @@ Spans PlayerClearings(const MapDomain& map,WaterPlan& plan,std::span<const Regio
     using Group=std::array<Point,MapGenControls::MaximumPlayers>;
     std::vector<Point> chosen;
     Spans clearings;
+    // Account for all pinned players before the first automatic choice.
+    for (const auto& slot:slots) if (slot.fixed) {
+        chosen.push_back(slot.target);
+        for (int y=-2;y<=3;++y)
+            clearings.push_back({slot.target.y+y,slot.target.x-2,slot.target.x+4});
+    }
     for (int m=0;m<formation.members;++m) {
+        if (slots[formation.Slot(m,0)].fixed) continue;
         Group best{};
         std::pair<int,int> rank{-1,0};
         for (auto p : candidates) {

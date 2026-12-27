@@ -4,7 +4,7 @@ import csv
 import re
 import subprocess
 
-from VerifyTerrainSvg import EXAMPLES, argument_parser, require
+from VerifyTerrainSvg import ROOT, EXAMPLES, argument_parser, require
 from CheckTerrain import overlays
 
 
@@ -15,6 +15,8 @@ def read_rows(case, name):
 
 def verify(args):
     source = (EXAMPLES / 'gameplay.terrain.svg').read_text(encoding='utf-8-sig')
+
+    terrace = (ROOT / 'NewGenerator/Tests/Fixtures/FixedTerraceAccess.terrain.svg').read_text(encoding='utf8')
 
     def run(name, design, *flags, error=None):
         case = args.out / name
@@ -35,7 +37,8 @@ def verify(args):
         require([s for s in stages if s in expected] == expected, name + ': schedule')
         ini = configparser.ConfigParser(interpolation=None, strict=False)
         ini.read(case / 'map.yrm', encoding='utf-8-sig')
-        require(len(ini['Waypoints']) == 8 and ini['Waypoints']['0'] == '100100', name + ': player 1')
+        if design != terrace:
+            require(len(ini['Waypoints']) == 8 and ini['Waypoints']['0'] == '100100', name + ': player 1')
         buildings = [row.split(',') for row in ini['Structures'].values()] if 'Structures' in ini else []
         deposits = {(i % 512, i // 512): v for i, v in enumerate(overlays(ini, 'OverlayPack'))
                     if 27 <= v <= 38 or 102 <= v <= 121}
@@ -45,6 +48,21 @@ def verify(args):
     def inside(x, y, left, top, right, bottom):
         return left <= x-y+160 < right and top <= x+y-160.5 < bottom
 
+    for area in (100, 200, 800):
+        case, _, deposits, starts = run('terrace' + str(area), terrace, '--start-area', str(area))
+        require([starts[str(i)] for i in range(4)] == ['56126', '108213', '185171', '108101'], 'fixed waypoint moved')
+        plots = read_rows(case, 'starting-areas')
+        require(all((p['x'], p['y']) == (p['goal-x'], p['goal-y']) for p in plots), 'survey moved a fixed start')
+        require(min(int(p['area']) for p in plots) >= min(area, 200), 'lost buildable starting space')
+        fields = read_rows(case, 'layout-economy')
+        require({f['id'] for f in fields} == {'ore1', 'ore2', 'ore3'} and
+                sum(int(f['cells']) for f in fields) == len(deposits) and
+                any(inside(x, y, 257, 59, 272, 73) for x, y in deposits), 'unserved plateau ore')
+        if area == 800:
+            require('layout-start-area=' + plots[0]['area'] in (case / 'run.log').read_text(), 'missing area notice')
+    run('no-descent', terrace, '--connectivity', '0', error='no walkable descent from starting shelf')
+    low = terrace.replace('cx="153" cy="48.5"', 'cx="165" cy="99.5"')
+    run('isolated-ore', low, '--connectivity', '0', error='ore3: unreachable ore at')
     pairs = []
     for seed in (101, 202):
         case, buildings, deposits, starts = run(str(seed), source, *([] if seed == 101 else ['--seed', '202']))

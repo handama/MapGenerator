@@ -1014,6 +1014,10 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
     for (int a=0;a<count;++a) if (pinned[a]) {
         const auto& start=*pinned[a];
         const auto p=start.sites.front();
+        const auto index=domain.Index(p);
+        const auto component=regions.label[index];
+        if (component && component!=mainland && floor[index]>=bottom+4 && lowest[component]>=floor[index])
+            throw std::runtime_error(ObjectLabel(start)+": no walkable descent from starting shelf");
         if (std::ranges::find(possible,p)==possible.end() || !belongs(a,p))
             throw std::runtime_error(ObjectLabel(start)+": no visible buildable 6x6 starting core on accessible ground");
         const auto region=regions.label[domain.Index(p)];
