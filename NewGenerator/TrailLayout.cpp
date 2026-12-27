@@ -1374,7 +1374,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
         const auto& span=site.bridge.span;
         for (const auto& port : span.Passage().ports)
             site.blocked+=!room.Straight(At(port.seam,span.first));
-        site.crowded=span.CrowdsApproachView(map,map.fixtures.All().room);
+        site.crowded=span.CrowdsApproachView(map,map.fixtures.All().room) || span.CrowdsBankTurn(map,surface);
     }
     std::ranges::sort(candidates,{},[&](const Site& site){
         const auto& span=site.bridge.span;

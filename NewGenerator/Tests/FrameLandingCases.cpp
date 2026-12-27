@@ -99,10 +99,62 @@ void Recess(int width,int offset,int half,int depth,bool held)
     }
     if (map.HasFilledLevels()) throw std::runtime_error("premature surface");
 }
+
+// A rotated summit or inlet just reaches three diamond sides.
+// The extra diagonal on the fourth side must not change its topology.
+// The closed and fully open controls must keep their original outlines.
+void OppositeContacts(int w,int count,int shift,int terminal,int clearance,bool invert)
+{
+    HeightField map(w,w);
+    const auto& a=map.symmetry={MapSymmetry::Transform::Rotate,count,2*w,{w,w}};
+    const int n=2*w;
+    const auto id=[&](Point p){return std::size_t(n*p.y+p.x);};
+    std::vector<std::uint8_t> outline(n*n,invert),free(n*n,1);
+    std::vector<std::size_t> station(n*n);
+    const auto clamp=[&](int v) {
+        const int hi=w-clearance-std::abs(v-(w-clearance))%2;
+        return std::clamp(v,-hi,hi);
+    };
+    for (int y=0;y<n;++y) for (int x=0;x<n;++x) {
+        const Point p{x,y};
+        const int u=clamp(x-y),v=clamp(x+y-2*w);
+        station[id(p)]=id(Point{w+(v+u)/2,w+(v-u)/2});
+        for (int k=0;k<count;++k) {
+            const auto q=a.Map(p,k);
+            const int s=3*w-q.x-q.y;
+            if (terminal<=s && s<=25 && std::abs(q.x-q.y-shift)<=12) outline[id(p)]=!invert;
+        }
+    }
+    const auto old=outline;
+    NoiseRegion region({0,0,n,n});
+    const bool moved=region.AlignFrameContacts(map,a,{},outline,free,station);
+    if (moved!=(terminal==1)) throw std::logic_error("misidentified a frame dispute");
+    for (int y=1;y<n;++y) for (int x=1;x<n;++x) {
+        const Point p{x,y};
+        const auto i=id(p);
+        if (old[i]==outline[i]) continue;
+        if (!map.Contains(p) || i==station[i] || outline[i]!=old[station[i]])
+            throw std::logic_error("left the projected lip");
+    }
+    const Point tip{(3*w+shift)/2,(3*w-shift)/2};
+    if (bool(outline[id(tip)])!=(terminal<=1 ? !invert : invert))
+        throw std::logic_error("wrong contact on the spare diagonal");
+    if (region.AlignFrameContacts(map,a,{},outline,free,station))
+        throw std::logic_error("a reconciled contact moved again");
+}
 }
 int main()
 {
     int ok=0,fail=0;
+    int contacts=0;
+    for (int w:{72,96,128}) for (int order:{2,4}) for (int offset:{-14,0,16})
+        for (int terminal:{0,1,2}) for (int depth:{CliffPortApproach,ShoreClearance}) for (bool invert:{true,false}) {
+            try { OppositeContacts(w,order,offset,terminal,depth,invert); ++contacts; }
+            catch (const std::exception& e) {
+                if (++fail<=6) std::cout<<"FAIL frame "<<w<<" "<<order<<" "<<terminal<<" "<<depth<<" "<<e.what()<<'\n';
+            }
+        }
+    std::cout<<"opposite frame contacts "<<contacts<<" passed\n";
     for (int n:{2,4}) for (int side=0;side<4;++side) for (int length:{16,24})
         for (int offset:{-16,0,14}) for (int depth:{12,15,30}) for (bool locked:{false,true}) {
             try { Lip(n,side,length,offset,depth,locked ? depth : 36); ++ok; }

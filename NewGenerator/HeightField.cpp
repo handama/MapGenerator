@@ -930,6 +930,8 @@ public:
                 CompleteFrameLandings(map,action,origin,shape,support,parts,labels,minimumFace,4*stats.tier,supportsUpper))
                 parts=partition();
         }
+        if (pitch_==1 && action.Exact() && action.Enabled() && !station.empty() &&
+            AlignFrameContacts(map,action,origin,shape,support,station)) parts=partition();
         stats.spaced=visibleArea();
         // Identify a face by the overlap of its entire projected interior.
         // A shared hub maps to itself only if its interior really does.
@@ -1140,6 +1142,65 @@ public:
         if (!main.empty()) rims.push_back(Outline(main,InteriorSide::Right));
         for (const auto& island : secondary) rims.push_back(Outline(island,InteriorSide::Right));
         return rims;
+    }
+
+    // The diamond has a spare diagonal on one side. A closed island or
+    // summit can meet the frame after rotation even when the two outlines
+    // overlap almost everywhere. Mark the exterior components on both
+    // sides of the proposal. Only at a disputed contact, extend the common
+    // interior section through the same end strip used to sample the noise.
+    bool AlignFrameContacts(const MapDomain& map,const MapSymmetry& action,Point origin,
+        Mask& shape,const Mask& support,std::span<const std::size_t> station) const
+    {
+        Mask exterior(count_);
+        std::vector<Point> queue;
+        const auto offer=[&](Point p) {
+            if (p.x<0 || p.x>=columns_ || p.y<0 || p.y>=rows_ || exterior[Index(p)]) return;
+            exterior[Index(p)]=1;
+            queue.push_back(p);
+        };
+        for (int y=1;y<map.Extent();++y) {
+            const auto [a,b]=map.AxisRange(y);
+            if (a>b) continue;
+            for (int x:{a,b}) offer(Point{x,y}-origin);
+        }
+        for (std::size_t i=0;i<queue.size();++i) {
+            const auto p=queue[i];
+            for (auto d:Direction) {
+                const auto q=p+d;
+                if (map.Contains(q+origin) && Has(shape,q)==Has(shape,p)) offer(q);
+            }
+        }
+        const auto at=[&](std::size_t i){return Point{int(i%columns_),int(i/columns_)};};
+        Mask disputed;
+        for (std::size_t i=0;i<count_;++i) if (station[i]!=i && support[i]) {
+            const auto p=at(station[i]);
+            if (!map.Contains(p+origin)) continue;
+            for (int k=1;k<action.order;++k) {
+                const auto q=action.Map(p+origin,k)-origin;
+                if (!map.Contains(q+origin) || !Has(support,q) || Has(shape,p)!=Has(shape,q) ||
+                    exterior[Index(p)]==exterior[Index(q)]) continue;
+                if (disputed.empty()) disputed.resize(count_);
+                for (int j=0;j<action.order;++j) {
+                    const auto image=action.Map(p+origin,j)-origin;
+                    constexpr int w=MinimumPlateauSection;
+                    for (int y=std::max(0,image.y-w);y<=std::min(rows_-1,image.y+w);++y)
+                        for (int x=std::max(0,image.x-w);x<=std::min(columns_-1,image.x+w);++x)
+                            disputed[Index({x,y})]=1;
+                }
+                break;
+            }
+        }
+        if (disputed.empty()) return false;
+        bool changed=false;
+        for (std::size_t i=0;i<count_;++i) if (station[i]!=i && support[i] && disputed[i]) {
+            const auto p=at(station[i]);
+            if (!map.Contains(at(i)+origin)) continue;
+            bool inside=shape[station[i]]!=0;
+            for (int k=1;k<action.order && inside;++k) inside=Has(shape,action.Map(p+origin,k)-origin);
+            if (bool(shape[i])!=inside) { shape[i]=inside; changed=true; }
+        }
+        return changed;
     }
 
 private:

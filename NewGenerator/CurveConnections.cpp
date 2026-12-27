@@ -737,6 +737,14 @@ bool FixedSpace::CrowdsApron(const FixedSpace& proposal) const
 bool FixedSpace::BesideLanding(const FixedSpace& proposal) const
 {
     if (CrowdsApron(proposal)) return true;
+    // A turn under the deck may be clear on the tile plane yet open
+    // onto the wrong side of a pier. Price its first mate and both
+    // shoulders before comparing the lengths of the incident guides.
+    if (!overhead.empty()) for (const auto& [port,area] : proposal.portSpace) {
+        const auto mate=Across(port).cell;
+        for (int y=-1;y<=1;++y) for (int x=-1;x<=1;++x)
+            if (overhead.contains(mate+Point{x,y})) return true;
+    }
     for (const auto& [port,area] : proposal.portSpace) if (port.side) {
         // A contact with a flat apron must also turn beside the actual
         // bodies. A visible corner can touch the first frame even if

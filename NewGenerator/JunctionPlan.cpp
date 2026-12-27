@@ -2632,17 +2632,7 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
         if (!axis.elevated) banks.push_back(BankSocketRoom::Project(axis));
     const auto takesBank=[&](Point before,Point after) {
         return std::ranges::any_of(banks,[&](const auto& bank) {
-            if (bank.Contains(after)) return true;
-            if (!bank.Contains(before)) return false;
-            // Keep an incident junction on the same side of the
-            // crossing. Sliding through the axis swaps the high and
-            // low banks even if the new socket is outside both seats.
-            // A slide into the channel can still take the deck itself.
-            const auto side=[&](Point p) {
-                return bank.first.x==bank.last.x ? p.x-bank.first.x : p.y-bank.first.y;
-            };
-            return side(before)*side(after)<0 ||
-                BankApproach::Separation(bank.first,bank.last,after,after)<=BankApproach::HalfWidth;
+            return bank.CrowdsReturn(before,after);
         });
     };
     // An island's contacts occupy a contiguous range in the record,

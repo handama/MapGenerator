@@ -1066,6 +1066,22 @@ static void VisitBridgeView(const BridgeSpan& span,const MapDomain& domain,const
     }
 }
 
+// On the row where a ground span meets land, a bend on either
+// flank can sweep into a clear outer lane without covering it with
+// a tile. Prefer a dry shoulder, but keep narrow crossings eligible.
+bool BridgeSpan::CrowdsBankTurn(const MapDomain& domain,const PathSurface& surface) const
+{
+    if (elevated) return false;
+    for (int row:{-1,Length()+1}) for (int lane=2;lane<=CliffPortApproach;++lane)
+        for (int side:{-1,1}) {
+            const auto at=At(row,side*lane);
+            if (!domain.InsideLocalSize(at,level)) return true;
+            const auto cell=surface(at);
+            if (cell.waterOwner || cell.level!=level) return true;
+        }
+    return false;
+}
+
 bool BridgeSpan::CrowdsApproachView(const MapDomain& domain,const SocketRoom& room) const
 {
     if (room.upper.empty()) return false;

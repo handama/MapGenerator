@@ -21,6 +21,15 @@ struct BankSocketRoom {
             for (int y=d.y-Room;y<=d.y+Room;++y) spans.push_back({y,d.x-Room,d.x+Room+1});
         }
     }
+    // Only a lateral move away from a surveyed return releases its
+    // shoulder. Sliding up the bank axis can stretch a crossing past
+    // its reach even when the new vertex misses both endpoint boxes.
+    bool CrowdsReturn(Point before,Point after) const {
+        if (Contains(after)) return true;
+        if (!Contains(before)) return false;
+        const auto side=[&](Point p) { return first.x==last.x ? p.x-first.x : p.y-first.y; };
+        return std::abs(side(after))<=Room || side(before)*side(after)<0;
+    }
     bool Contains(Point vertex) const {
         return BankApproach::Separation(first,first,vertex,vertex)<=Room ||
             BankApproach::Separation(last,last,vertex,vertex)<=Room;
