@@ -176,7 +176,7 @@ static int DeckClosures()
 {
     MapDomain ground(88,88);
     const auto size=ground.Extent()*ground.Extent();
-    int checked=0;
+    int checked=0,blocked=0;
     for (int n:{32,43}) for (bool closed:{false,true}) for (int turn=0;turn<4;++turn)
         for (int shift:{0,1,6,13}) {
             const Point corners[4]={{65,65},{64+n,65},{64+n,64+n},{65,64+n}};
@@ -195,6 +195,24 @@ static int DeckClosures()
             const auto original=gates();
             const auto ends=closed ? 0u : 2u;
             if (original.size()<=ends) throw std::logic_error("missing provisional gate");
+            if (closed) {
+                std::vector<std::size_t> owners(size,NoBoundaryPiece);
+                const auto clear=[&](CliffPort port){return FreeClosingApproaches(ground,owners,port);};
+                const auto gate=original[shift%original.size()].exit;
+                for (auto end : {gate,Across(gate)}) {
+                    auto at=end.cell;
+                    for (int step=1;step<=CliffPortApproach;++step) {
+                        at=at-GridStep(end.facing);
+                        owners[ground.Index(at)]=0;
+                        const auto moved=FindGates(ground,contour,{},clear,fixed);
+                        if (moved.empty() || std::ranges::any_of(moved,[&](const auto& g){return !clear(g.exit);}) ||
+                            clear(gate)!=(step==CliffPortApproach)) throw std::runtime_error("wrong provisional closing approach");
+                        owners[ground.Index(at)]=NoBoundaryPiece;
+                        if (!clear(gate)) throw std::runtime_error("withdrew chain but kept blocked gate");
+                        ++blocked;
+                    }
+                }
+            }
             const auto first=closed ? 0 : 1+shift%(original.size()-ends);
             for (int run:{1,2,3,int(original.size())}) for (int half:{1,2,3}) {
                 fixed.overhead.assign(size,0);
@@ -217,6 +235,7 @@ static int DeckClosures()
                 ++checked;
             }
         }
+    std::cout<<"free closing approaches "<<blocked<<" passed\n";
     return checked;
 }
 
@@ -224,7 +243,8 @@ int wmain(int argc,wchar_t** argv)
 {
     if (argc!=4) return 2;
     const auto rules=CliffRules::Load(argv[1],argv[2],true,true,true,{true,true});
-    std::cout<<"provisional closures under decks "<<DeckClosures()<<" passed\n";
+    const auto decks=DeckClosures();
+    std::cout<<"provisional closures under decks "<<decks<<" passed\n";
     int passed=0,failed=0;
     for (int turn=0;turn<4;++turn) for (int hand:{-1,1}) for (int z:{0,4})
         for (int length:{53,61}) for (int station:{19,32,40}) {

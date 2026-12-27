@@ -613,7 +613,7 @@ struct ApproachIntervals {
     }
 };
 
-bool DisjointCuts(const PlannedRamp& a,const PlannedRamp& b,const Contour& contour)
+bool DisjointCuts(const RampPlacement& a,const RampPlacement& b,const Contour& contour)
 {
     const auto* first=&a;
     const auto* next=&b;
@@ -3653,11 +3653,47 @@ static void CheckForcedLandings(const HeightField& ground,const std::vector<Cont
     }
 }
 
-std::map<std::size_t,std::vector<RampPlacement>> SurveyGradeFrontage(const HeightField& map,
+// A reflected open arm can be its own peer. In that case keeping
+// one seat anywhere on the bank can still lose the entire family.
+// Test the same landings, cuts and approach room as the access survey.
+// These alternatives assign neither a fixture nor a path.
+static std::vector<GradeOpening> GradeOpenings(const MapSymmetry& action,const Contour& rim,
+    std::span<const RampPlacement> seats,bool shared)
+{
+    std::vector<GradeOpening> openings;
+    if (shared) {
+        const auto top=[](const RampPlacement& r){return r.origin+r.shape->upperLanding;};
+        const auto foot=[](const RampPlacement& r){return r.origin+r.shape->lowerLanding;};
+        const auto gap=[](Point a,Point b){return std::max(std::abs(a.x-b.x),std::abs(a.y-b.y));};
+        std::vector<FixedSpace> rooms;
+        for (const auto& r:seats) rooms.push_back(r.Space());
+        for (std::size_t i=0;i<seats.size();++i) {
+            const auto& a=seats[i];
+            const auto hi=action.Map(top(a)),lo=action.Map(foot(a));
+            const int steps=RampSteps(*a.shape),reach=steps+CliffPortApproach;
+            for (std::size_t j=i+1;j<seats.size();++j) {
+                const auto& b=seats[j];
+                if (!DisjointCuts(a,b,rim) || a.shape->lanes!=b.shape->lanes || steps!=RampSteps(*b.shape) ||
+                    std::max(gap(hi,top(b)),gap(lo,foot(b)))>reach ||
+                    !action.SameApproach(foot(a)-top(a),foot(b)-top(b)) ||
+                    !rooms[i].Fits(rooms[j]) || !rooms[i].AllowsApproaches(rooms[j])) continue;
+                auto& pair=openings.emplace_back(GradeOpening{a,b,rooms[i]});
+                pair.room.Add(rooms[j]);
+            }
+        }
+    }
+    // A moving endpoint can expose a peer not yet on the original
+    // arm. Keep its remaining leads if no full family exists yet.
+    if (openings.empty()) for (const auto& r:seats) openings.push_back({r,{},r.Space()});
+    return openings;
+}
+
+std::map<std::size_t,std::vector<GradeOpening>> SurveyGradeFrontage(const HeightField& map,
     const std::vector<Contour>& contours,const CliffRules& rules,const CurveRegionValues& wet,
     const std::vector<bool>& reserve,const FixedSpace& held,const std::set<std::size_t>& exposed)
 {
-    std::map<std::size_t,std::vector<RampPlacement>> result;
+    std::map<std::size_t,std::vector<GradeOpening>> result;
+    const auto peers=map.symmetry.Reflection() ? map.symmetry.RimPeers(contours) : std::vector<std::size_t>{};
     const auto land=PlayableLand(map,wet);
     RampClaims claims(land.labels.size(),contours.size());
     const auto fronts=map.symmetry.Fronts(contours);
@@ -3671,7 +3707,7 @@ std::map<std::size_t,std::vector<RampPlacement>> SurveyGradeFrontage(const Heigh
             nullptr,0,fronts,playable,free,false,0,false);
         std::ranges::stable_sort(options,{},[](const AccessCut& cut){return std::tuple{cut.clipped,cut.reversals,cut.score};});
         std::set<std::pair<Point,Point>> seen;
-        auto& domain=result[id];
+        std::vector<RampPlacement> domain;
         for (const auto& cut : options) {
             const auto& r=cut.ramp;
             const auto top=r.origin+r.shape->upperLanding,foot=r.origin+r.shape->lowerLanding;
@@ -3680,6 +3716,9 @@ std::map<std::size_t,std::vector<RampPlacement>> SurveyGradeFrontage(const Heigh
             seen.insert({top,foot});
             domain.push_back(r);
         }
+        const bool shared=!peers.empty() && peers[id]==id && !contours[id].closed && map.symmetry.AccessOrder(fronts[id])==2;
+        auto& all=result[id];
+        for (auto& opening:GradeOpenings(map.symmetry,contours[id],domain,shared)) all.push_back(std::move(opening));
     }
     return result;
 }

@@ -141,7 +141,7 @@ int main()
         if (count) Require(length-prev>=2*ShoreClearance+1 && length-prev<=SingleWaterGap,"final interval");
     }
     std::cout<<"station limits 790 passed\n";
-    for (int width:{26,27,30,33,34,37,40,43}) for (int distance:{24,33,41})
+    for (int width:{21,22,23,24,26,27,30,33,34,37,40,43}) for (int distance:{24,33,41})
         for (int drift:{-1,0,1}) for (bool vertical:{false,true}) for (bool join:{false,true}) {
             try {Paired(width,distance,drift,vertical,join);++passed;}
             catch (const std::exception& e) {

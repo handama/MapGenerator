@@ -2599,7 +2599,7 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                 const auto far=arm.first ? edges.back().End() : edges.front().Start();
                 if (faces.OnPerimeter(far) || moving.contains(far)) exposed.insert(arm.curve);
             }
-    std::map<std::size_t,std::vector<RampPlacement>> grades;
+    std::map<std::size_t,std::vector<GradeOpening>> grades;
     if (!exposed.empty())
         grades=SurveyGradeFrontage(map,original,rules,DescribeWaterOwners(map,water),water.GuideLocks(map),required,exposed);
     // The intersection forbids only those translations which take the
@@ -2612,7 +2612,7 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
             Spans common;
             bool first=true;
             for (const auto& r : list->second) {
-                auto blocked=FixedSpaceProjection(r.Space()).Offsets(space,true);
+                auto blocked=FixedSpaceProjection(r.room).Offsets(space,true);
                 // Keep an alternative projection clear of the least displaced
                 // grade. A far-side landing may be swept away by the return.
                 if (first) preferred.insert(preferred.end(),blocked.begin(),blocked.end());
@@ -2670,7 +2670,7 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                 const auto seats=grades.find(arm.curve);
                 return seats!=grades.end() && !seats->second.empty() &&
                     std::ranges::all_of(seats->second,[&](const auto& r) {
-                        return bool(space.ApproachConflict(r.Space()));
+                        return !r.Allows(space);
                     });
             })) continue;
             options[i-base].push_back(std::move(space));
@@ -2701,6 +2701,9 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                 return 2*step(r.origin+p-position)+toward.x+toward.y>0;
             };
             return ahead(r.shape->upperLanding) && ahead(r.shape->lowerLanding);
+        };
+        const auto keepsGrade=[&](const GradeOpening& grade,Point position) {
+            return keepsLandings(grade.lead,position) && (!grade.peer || keepsLandings(*grade.peer,position));
         };
         Spans bankOffsets;
         for (const auto& bank : banks) bank.ExcludeOffsets(turn.vertex,bankOffsets);
@@ -2735,7 +2738,9 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                 const auto a=Across(socket.port).cell-initial.vertex;
                 const auto b=Across(other->port).cell-frame.vertex;
                 const auto d=b-a;
-                turnLength+=std::max(std::abs(d.x),std::abs(d.y));
+                // An incident curve uses cardinal edges. Moving a
+                // socket diagonally consumes one step on each axis.
+                turnLength+=std::abs(d.x)+std::abs(d.y);
             }
             const auto along=Direction[(frame.direction+1)%4];
             // Each projection reads the same immutable graph and
@@ -2768,10 +2773,10 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                         const auto it=grades.find(arm.curve);
                         if (it==grades.end() || it->second.empty()) continue;
                         if (std::ranges::none_of(it->second,[&](const auto& grade) {
-                            return keepsLandings(grade,entry.position) && !space.ApproachConflict(grade.Space());
+                            return keepsGrade(grade,entry.position) && grade.Allows(space);
                         })) return;
-                        if (space.ApproachConflict(it->second.front().Space()) ||
-                            !keepsLandings(it->second.front(),entry.position)) entry.touches=true;
+                        if (!it->second.front().Allows(space) ||
+                            !keepsGrade(it->second.front(),entry.position)) entry.touches=true;
                     }
                     entry.touches=entry.touches || takesBank(turn.vertex,entry.position) || required.BesideLanding(space) || space.CrowdsContacts(faces.Landmarks()) ||
                         std::ranges::any_of(pending,[&](auto peer) {
@@ -2815,9 +2820,8 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                             [&](auto peer){return id==peer.curve;})) continue;
                         for (auto edge : path) { beside.insert(edge.high); beside.insert(edge.Low()); }
                     }
-                    if (std::ranges::none_of(it->second,[&](const RampPlacement& r) {
-                        const auto grade=r.Space();
-                        return keepsLandings(r,entry.position) && !fixture.ApproachConflict(grade) && std::ranges::none_of(grade.body,
+                    if (std::ranges::none_of(it->second,[&](const GradeOpening& r) {
+                        return keepsGrade(r,entry.position) && r.Allows(fixture) && std::ranges::none_of(r.room.body,
                             [&](Point p){return beside.contains(p);});
                     })) ++entry.fit->separated;
                 }
@@ -2844,7 +2848,9 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
             std::erase_if(options[peer-water.junctions.data()-base],
                 [&](const auto& space){return !occupied.Fits(space);});
         for (auto& [id,seats] : grades)
-            std::erase_if(seats,[&](const auto& r){return !keepsLandings(r,best.origin+best.shape->vertex) || bool(occupied.ApproachConflict(r.Space()));});
+            std::erase_if(seats,[&](const auto& r){
+                return !keepsGrade(r,best.origin+best.shape->vertex) || !r.Allows(occupied);
+            });
         ExtendContacts(map,original,faces,changes,best,index,at,std::move(occupied));
         water.junctions[index]=std::move(best);
         prior=std::move(*accepted);

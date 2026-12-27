@@ -59,7 +59,16 @@ struct HighwayGrade {
 
 std::vector<HighwayGrade> HighwayGrades(const HeightField& map,std::span<const Contour> rims,
     const CurveRegionValues& wet,const CliffRules& rules);
-std::map<std::size_t,std::vector<RampPlacement>> SurveyGradeFrontage(const HeightField& map,
+
+struct GradeOpening {
+    RampPlacement lead;
+    std::optional<RampPlacement> peer;
+    FixedSpace room;
+    bool Allows(const FixedSpace& contact) const {
+        return contact.Fits(room) && contact.AllowsApproaches(room);
+    }
+};
+std::map<std::size_t,std::vector<GradeOpening>> SurveyGradeFrontage(const HeightField& map,
     const std::vector<Contour>& contours,const CliffRules& rules,const CurveRegionValues& wet,
     const std::vector<bool>& reserve,const FixedSpace& held,const std::set<std::size_t>& exposed);
 struct PathBridges;

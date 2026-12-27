@@ -212,6 +212,14 @@ using Labels=std::vector<int>;
 // Carry the same dry setback used when the three deck lanes are bound.
 constexpr int SingleWaterGap=BridgeSpan::MaximumWoodRows-1-2*BankApproach::Setback;
 
+// The centre line is only a sufficient length test if both outer
+// lanes can still shift by one full shoulder. The same shortfall
+// determines both orbit membership and the size of the dry caps.
+constexpr int LandingShortfall(int length)
+{
+    return std::max(0,length+2*BankApproach::HalfWidth-SingleWaterGap);
+}
+
 struct CrossingForest {
     std::vector<BankApproach> sites;
     int exposed=0,totalSpan=0;
@@ -220,7 +228,7 @@ struct CrossingForest {
         using Axis=std::pair<Point,Point>;
         std::map<Axis,const BankApproach*> projected;
         if (action && action->Enabled() && action->Exact())
-            for (const auto& c:choices) if (c.length>SingleWaterGap) projected.emplace(Axis{c.a,c.b},&c);
+            for (const auto& c:choices) if (LandingShortfall(c.length)) projected.emplace(Axis{c.a,c.b},&c);
         Labels parent(link.size());
         std::iota(parent.begin(),parent.end(),0);
         const auto root=[&](int n){while (parent[n]!=n) n=parent[n]; return n;};
@@ -243,7 +251,7 @@ struct CrossingForest {
                 exposed+=BankApproach::HalfWidth-c.slack;
                 totalSpan+=c.length;
             };
-            if (projected.empty() || site.length<=SingleWaterGap) { add(site); continue; }
+            if (projected.empty() || !LandingShortfall(site.length)) { add(site); continue; }
             std::vector<const BankApproach*> orbit{&site};
             bool complete=true;
             for (int k=1;k<action->order;++k) {
@@ -1058,13 +1066,14 @@ static void ProjectLandings(std::span<BankApproach> sites,bool strait,
     constexpr int shoulder=BankApproach::HalfWidth;
     const auto narrow=std::ranges::min_element(sites,{},&BankApproach::length);
     for (auto& axis : sites) {
-        // Allow one shoulder at each end for the difference between a
-        // nominal endpoint and the final three parallel native banks.
-        const int need=axis.length>SingleWaterGap ? axis.length-(SingleWaterGap-2*shoulder) : 0;
+        // Count both shoulders even if the centre line alone fits.
+        // A later bank adjustment may otherwise take away an outer
+        // lane before the physical three-row crossing can be selected.
+        const int need=LandingShortfall(axis.length);
         int left=need/2,right=need-left;
-        // A direct crossing can be reversed by the group. Project
-        // equal caps even when the requested shortening is odd.
-        if (originalBanks && axis.from<=originalBanks && axis.to<=originalBanks) left=right;
+        // A direct crossing or an interior leg between two relays can
+        // reverse under symmetry. Neither end has priority for an odd row.
+        if (originalBanks && (axis.from<=originalBanks)==(axis.to<=originalBanks)) left=right;
         // A turn can reverse the axis. Assign an odd row by the role
         // of the endpoint so every image keeps the same dry approach.
         if (originalBanks && axis.from>originalBanks && axis.to<=originalBanks) std::swap(left,right);

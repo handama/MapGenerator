@@ -4065,7 +4065,14 @@ WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t,std::span<con
 #endif
     WaterPlan checked;
     checked.target=original.area;
+#ifdef FROZEN_RIVER_BANKS
+    // The divider fixture specifies a ten-cell wet cross-section.
+    // Retain the authored banks. The companion survey fixture also
+    // runs the ordinary macro-shaping step on the very same input.
+    checked=std::move(original);
+#else
     Require(PlanBody(map,checked,std::move(original.regions.front()))>0,"invalid frozen bank");
+#endif
 #ifdef FROZEN_TIERS_LAKE
     WaterBody lake{};
     lake.kind=WaterKind::Lake;

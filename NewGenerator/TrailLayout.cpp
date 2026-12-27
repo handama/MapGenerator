@@ -1005,7 +1005,12 @@ PathGraph::WoodSurvey PathGraph::SurveyWood(const TerrainPlan& terrain,const std
         const auto owner=surface(p).waterOwner;
         if (!owner) return false;
         if (Covers(lakes[owner-1],p)) return joinInland;
-        return sea(p) ? joinIslands : !terrain.water.regions[owner-1].bankWidths.empty();
+        // A river can separate two mainland components even when its
+        // directed banks carry no width samples for shoreline styling.
+        // Use its actual reach for the same wooden crossing survey.
+        const auto& reach=terrain.water.regions[owner-1];
+        if (sea(p)) return joinIslands;
+        return (joinInland && reach.kind==WaterKind::River) || !reach.bankWidths.empty();
     };
     result.joinIslands=joinIslands;
     if (joinIslands && !directory.empty()) {
@@ -1896,9 +1901,10 @@ void PathGraph::PlanTrails(TerrainPlan& terrain,RampPlan& ramps,std::span<const 
         const auto& ramp=ramps.ramps[index];
         if (ramp.pathNode) { record(index,{},"bound"); continue; }
         TrailGradeSpace room;
-        // Match structural access across the family, leaving the native
-        // road free to cross another pair of rows on this same tread.
-        room.preserveRampAccess=map.symmetry.Enabled();
+        // A turning ramp can touch separate low floors on adjacent
+        // sides, including on an asymmetric map. The trail may use a
+        // different row, but the structural descent must still work.
+        room.preserveRampAccess=true;
         room.bankHeight=[&](Point p) {
             const auto z=map.Level(p+ramp.origin);
             return z==MapDomain::Outside ? z : z-ramp.datum;

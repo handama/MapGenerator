@@ -906,6 +906,21 @@ bool StraightNativeMate(const CliffShape& shape)
 
 constexpr auto NoBoundaryPiece=static_cast<std::size_t>(-1);
 
+// A free ring can move its start. A single mate can turn out of a
+// pocket that the closing approach cannot enter. Leave the whole bend
+// movable when either lead already meets a settled chain.
+bool FreeClosingApproaches(const MapDomain& ground,std::span<const std::size_t> owners,CliffPort port)
+{
+    for (auto end : {port,Across(port)}) {
+        auto p=end.cell;
+        for (int j=1;j<CliffPortApproach;++j) {
+            p=p-GridStep(end.facing);
+            if (ground.Contains(p) && owners[ground.Index(p)]!=NoBoundaryPiece) return false;
+        }
+    }
+    return true;
+}
+
 BendRate ThroughRate(const PathCurve&,const PathIncidence&,const std::map<std::size_t,int>&,const MapDomain&);
 // Valid for one immutable paving window. A cut records only positions
 // whose loss was actually tested in a failed port search.
@@ -5523,7 +5538,7 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
     const auto& contour=*course_;
     if (contour.Edges().empty()) return;
     const auto seatsMeet=[&](CliffPort port) {
-        // A provisional split must not freeze one of the two sides
+        if (ports_.empty() && contour.closed && !FreeClosingApproaches(ground,owners,port)) return false;        // A provisional split must not freeze one of the two sides
         // against an occupied frame. Leave that bend to the whole arc.
         // A temporary joint binds both native lips. If either one
         // faces the outside of the diamond, a compulsory straight

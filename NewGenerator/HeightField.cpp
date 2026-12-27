@@ -927,8 +927,10 @@ public:
             // existing lip clearance through the last approach as well.
             // Nested shelves already have an inset from their parent.
             // Transferring the lower lip there would split short upper arcs.
-            if (open && action.Exact() && action.order>1 && !station.empty()) {
-                if (!parent) for (std::size_t i=0;i<count_;++i)
+            if (open && action.Exact() && !station.empty()) {
+                // Only symmetry needs a common station. An isolated
+                // point contact splits a face even on a single sector.
+                if (action.Enabled() && !parent) for (std::size_t i=0;i<count_;++i)
                     if (!shape[station[i]]) shape[i]=0;
                 if (pitch_==1) {
                     const auto high=[&](Point p){return Has(shape,p-origin);};
