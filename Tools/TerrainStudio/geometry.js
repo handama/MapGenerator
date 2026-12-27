@@ -1,5 +1,5 @@
 // Projected SVG units, viewBox = 0 0 2w 2h. Only vector geometry and
-// start hints cross the generator boundary. Palette processing stays local.
+// gameplay settings cross the generator boundary. Palette processing stays local.
 export const colors=['#25678e','#a6c99a','#ded6a7','#dcae78','#bf805e'];
 const waterColors=[colors[0],'#2887ae','#38a4bc','#52bece'];
 export const fillOf=shape=>shape.water ? waterColors[shape.level] : colors[1+shape.level];
@@ -623,11 +623,100 @@ export function waterFlows({shapes,w,h}) {
   return flows;
 }
 
-export function serialize({w,h,players,shapes,starts}) {
-  const lines=['<svg xmlns="http://www.w3.org/2000/svg" data-terrain-version="1" data-width="'+w+
+// Gameplay shares the editor's vector operations. Points have one snapped
+// vertex, while an area (including any holes) remains one request.
+export const buildings={CAOILD:'油井',CAPOWR:'发电厂',CAAIRP:'机场',CAMACH:'机器商店',
+  CAOUTP:'前哨站',CATHOSP:'医院',CASLAB:'秘密实验室'};
+export const gameplay=k=>['start','ore','tech'].includes(k);
+export const gameColor=s=>s.type==='start'?'#193955':s.type==='tech'?'#a74825':
+  s.resource==='gems'?'#923490':'#bd8418';
+export const snapSite=(p,doc)=>onMap(mapCell(p,doc.w),doc)?cellCenter(mapCell(p,doc.w),doc.w):null;
+export const freePlayers=doc=>Array.from({length:doc.players},(_,i)=>i+1)
+  .filter(n=>!doc.shapes.some(s=>s.type==='start'&&s.player===n));
+export function nextId(doc,type) {
+  const ids=new Set(doc.shapes.map(s=>s.id));
+  let n=1;
+  while(ids.has(type+n)) n++;
+  return type+n;
+}
+export const baseOptions={seed:101,'start-area':800,'terrain-wave':50,connectivity:35,ore:40,
+  highways:0,roads:0,slopes:50,veg:50,'surface-density':45,wetness:50,tech:0};
+const limits={seed:[0,4294967295],'start-area':[36,4000],tech:[0,1]};
+function parseOptions(el,doc) {
+  if(doc.options) throw Error('地图参数重复。');
+  doc.options={};
+  for(const name of el.getAttributeNames()) {
+    if(!name.startsWith('data-')||name==='data-type') continue;
+    const key=name.slice(5),value=el.getAttribute(name);
+    if(['start-fill','ore-fill','tech-fill'].includes(key)) {
+      if(!['auto','none'].includes(value)) throw Error('无法识别补齐方式 '+key);
+      doc.fill[key.slice(0,-5)]=value==='auto';
+      continue;
+    }
+    if(!Object.hasOwn(baseOptions,key)) throw Error('无法识别地图参数 '+key);
+    const [lo,hi]=limits[key]??[0,100];
+    if(!/^\d+$/.test(value)||+value<lo||+value>hi) throw Error('地图参数超出范围 '+key);
+    doc.options[key]=+value;
+  }
+}
+function readGameplay(el,doc) {
+  const {type,player,building,resource,placement,count,cells}=el.dataset,id=el.id;
+  if(!/^[\w.-]{1,80}$/.test(id)||doc.shapes.some(s=>s.id===id))
+    throw Error('玩法对象编号缺失、无效或重复。'+id);
+  const exact=el.localName==='circle',s={type,id,exact};
+  const fields=['type','placement'];
+  if(exact&&(!placement||placement==='exact')) {
+    const pos=['cx','cy'].map(k=>el.getAttribute(k));
+    const p=pos.every(v=>v?.trim()&&Number.isFinite(+v))&&snapSite(pos.map(Number),doc);
+    if(!p) throw Error(id+' 的位置无效或超出地图。');
+    s.rings=[[p]];
+  } else if(el.localName==='path'&&type!=='start'&&(!placement||placement==='area')) {
+    s.rings=parsePath(el.getAttribute('d')||'');
+  } else throw Error(id+' 的图形或定位方式无效。');
+  if(type==='start') {
+    if(!/^[1-8]$/.test(player)||+player>doc.players||!freePlayers(doc).includes(+player))
+      throw Error(id+' 的玩家编号重复或超出范围。');
+    s.player=+player;fields.push('player');
+  } else if(type==='tech') {
+    if(!Object.hasOwn(buildings,building)) throw Error(id+' 的科技建筑类型无效。');
+    if(!/^\d+$/.test(count??1)||+count<1||+count>(exact?1:64)) throw Error(id+' 的建筑数量无效。');
+    s.building=building;s.count=+(count??1);fields.push('building','count');
+  } else {
+    if(!['ore','gems'].includes(resource)) throw Error(id+' 的矿种无效。');
+    if(cells!=null&&(!/^\d+$/.test(cells)||+cells<2||+cells>65535)) throw Error(id+' 的矿格数无效。');
+    s.resource=resource;s.cells=cells==null?null:+cells;
+    fields.push('resource','cells');
+  }
+  if(type!=='start') {
+    s.owner=el.dataset.for??'';fields.push('for');
+  }
+  for(const key of Object.keys(el.dataset)) if(!fields.includes(key)) throw Error(id+' 的属性不受支持 '+key);
+  return s;
+}
+function gameElement(s) {
+  let attrs='id="'+s.id+'" data-type="'+s.type+'"';
+  if(s.type==='start') attrs+=' data-player="'+s.player+'"';
+  if(s.type==='tech') attrs+=' data-building="'+s.building+'"'+(s.exact?'':' data-count="'+s.count+'"');
+  if(s.type==='ore') attrs+=' data-resource="'+s.resource+'"'+(s.cells?' data-cells="'+s.cells+'"':'');
+  if(s.owner) attrs+=' data-for="'+s.owner+'"';
+  if(s.exact) {
+    const [x,y]=s.rings[0][0];
+    return '<circle '+attrs+' data-placement="exact" cx="'+x+'" cy="'+y+'" r="3" fill="'+gameColor(s)+'" stroke="white"/>';
+  }
+  return '<path '+attrs+' fill="'+gameColor(s)+'" fill-opacity=".4" fill-rule="evenodd" stroke="'+gameColor(s)+'" d="'+pathData(s.rings)+'"/>';
+}
+export function serialize({w,h,players,shapes,starts,fill={},options}) {
+  const lines=['<svg xmlns="http://www.w3.org/2000/svg" data-terrain-version="2" data-width="'+w+
     '" data-height="'+h+'" data-players="'+players+'" viewBox="0 0 '+2*w+' '+2*h+'">',
     '<rect data-type="background" width="100%" height="100%" fill="'+colors[1]+'"/>'];
+  const params=Object.entries(options??{}).map(([key,v])=>'data-'+key+'="'+v+'"');
+  for(const type of ['start','ore','tech']) {
+    const enabled=fill[type]??(type!=='tech'||!!options?.tech);
+    params.push('data-'+type+'-fill="'+(enabled?'auto':'none')+'"');
+  }
+  lines.push('<metadata data-type="options" '+params.join(' ')+'/>');
   for(const s of shapes) {
+    if(gameplay(s.type)) continue;
     if(s.type==='ramp') {
       const [u,v]=rounded(s.rings[0])[0],[x,y]=mapCell([u,v],w);
       const width=s.lanes==null?'':' data-lanes="'+s.lanes+'"';
@@ -652,6 +741,7 @@ export function serialize({w,h,players,shapes,starts}) {
     lines.push('<circle data-type="start" data-x="'+p[0]+'" data-y="'+p[1]+'" cx="'+u+'" cy="'+v+
       '" r="2" fill="white" stroke="#142739"/>');
   }
+  for(const s of shapes) if(gameplay(s.type)) lines.push(gameElement(s));
   return lines.join('\n')+'\n</svg>\n';
 }
 
@@ -707,16 +797,23 @@ export function parseDesign(text) {
   const xml=new DOMParser().parseFromString(text,'image/svg+xml'),root=xml.documentElement;
   if(root.localName!=='svg'||xml.querySelector('parsererror')) throw Error('无法读取 SVG 文件。');
   if(!root.hasAttribute('data-terrain-version')) return null;
-  if(root.dataset.terrainVersion!=='1'||root.hasAttribute('transform')) throw Error('不支持该版本或坐标变换。');
+  const v2=root.dataset.terrainVersion==='2';
+  if((!v2&&root.dataset.terrainVersion!=='1')||root.hasAttribute('transform')) throw Error('不支持该版本或坐标变换。');
   const w=+root.dataset.width,h=+root.dataset.height,players=+root.dataset.players;
   const doc={w,h,players,shapes:[],starts:[]};
   if(![w,h,players].every(Number.isInteger)||w<12||h<12||w+h>511||players<0||players>8||
      root.getAttribute('viewBox')?.trim().split(/[\s,]+/).map(Number).join()!==[0,0,2*w,2*h].join())
     throw Error('地图尺寸、人数或 viewBox 无效。');
+  if(v2) doc.fill={};
   for(const el of root.children) {
     if(el.hasAttribute('transform')||el.children.length) throw Error('请先展开分组和变换。');
     const {type,level,x,y}=el.dataset;
-    if(el.localName==='path'&&['land','water'].includes(type)&&/^[0-4]$/.test(level)) {
+    if(!v2&&type==='start'&&(el.hasAttribute('data-player')||el.hasAttribute('data-placement')))
+      throw Error('固定出生点需要 SVG 地形版本 2。');
+    if(v2&&el.localName==='metadata'&&type==='options') parseOptions(el,doc);
+    else if(v2&&gameplay(type)&&(type!=='start'||el.hasAttribute('data-player')||el.hasAttribute('data-placement')))
+      doc.shapes.push(readGameplay(el,doc));
+    else if(el.localName==='path'&&['land','water'].includes(type)&&/^[0-4]$/.test(level)) {
       // Older SVGs may include a level above the workbench palette.
       if(+level>maxLevel) doc.limitedLevels=true;
       for(const rings of separate(parsePath(el.getAttribute('d')||'')))
@@ -760,6 +857,9 @@ export function parseDesign(text) {
       doc.starts.push([+x,+y]);
     } else if(el.localName!=='rect'||type!=='background') throw Error('发现无法识别的地形元素。');
   }
+  if(doc.shapes.filter(s=>gameplay(s.type)).length>512) throw Error('玩法对象超过 512 个。');
+  for(const shape of doc.shapes) if(shape.owner&&!doc.shapes.some(s=>s.type==='start'&&s.id===shape.owner))
+    throw Error(shape.id+' 引用了不存在的出生点 '+shape.owner);
   if(doc.starts.length&&doc.starts.length!==players) throw Error('出生位置和玩家人数不一致。');
   // Older studio files saved a row of overlapping automatic stamps.
   // Replay just those clicks on the finished terrain. Leave deliberately

@@ -62,6 +62,13 @@ h2 small{font-size:12px;color:var(--muted);font-weight:400}
 #swatches [data-kind="trail"] i{background:#c79362;border-block:1px solid #8d5d3e}
 #swatches button.active{border-color:var(--accent);color:var(--accent);background:var(--tint)}
 #swatches button:hover{background:#34414c}
+#gameTools{display:grid;grid-template-columns:1fr 1fr 1.2fr;gap:6px}
+#gameTools button{font-size:13px;padding:6px 2px;border-color:#43525e}
+#gameTools button.active{border-color:var(--accent)}
+#fills,#properties{margin-top:12px}
+#fills,#fills label{font-size:12px;gap:3px}
+#objectName{color:var(--accent);overflow-wrap:anywhere}
+#properties .row+.row{margin-top:8px}
 #rampWidthRow{margin-top:12px}
 #waterBrush{margin-top:12px;font-size:12px;color:var(--muted)}
 #strokeLevel{color:var(--accent);font-weight:500}

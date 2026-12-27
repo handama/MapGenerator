@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" data-terrain-version="2" data-width="160" data-height="124" data-players="8" viewBox="0 0 320 248">
+<metadata data-type="options" data-seed="101" data-start-area="500" data-ore="40" data-tech="0" data-roads="0" data-highways="0" data-terrain-wave="50" data-wetness="50" data-surface-density="45" data-veg="50" data-connectivity="35" data-slopes="35" data-start-fill="auto" data-ore-fill="none" data-tech-fill="none"/>
+<rect data-type="background" width="100%" height="100%" fill="#abcfa0"/>
+<path data-type="water" data-level="0" fill="#236a95" d="M-12 68 L30 84 L54 118 L38 153 L-16 188 Z"/>
+<path data-type="water" data-level="0" fill="#236a95" d="M330 60 L280 80 L266 110 L286 146 L335 161 Z"/>
+<path data-type="land" data-level="1" fill="#dfd7af" d="M98 12 L160 8 L213 22 L206 53 L157 76 L109 54 Z"/>
+<circle id="p1" data-type="start" data-placement="exact" data-player="1" cx="160" cy="39.5" r="3" fill="white"/>
+<path id="gems" data-type="ore" data-resource="gems" data-cells="24" fill="#923490" d="M133 104 L187 104 L187 145 L133 145 Z"/>
+<path id="wells" data-type="tech" data-building="CAOILD" data-count="2" fill="#a74825" d="M116 153 L204 153 L204 182 L116 182 Z"/>
+</svg>

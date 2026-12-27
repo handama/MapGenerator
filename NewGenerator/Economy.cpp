@@ -698,16 +698,39 @@ PlayableMap::GrowthPlan PlayableMap::GrowthLimit(const AccessCosts& costs,std::s
 
 void PlayableMap::AllocateEconomy(const PlayOptions& options,AccessCosts vacant)
 {
-    if (options.ore && options.technology && !hydrology.islands.empty()) ReserveLakeTechnology(vacant);
-    if (options.ore) PlaceFields(options.ore,vacant);
+    const bool ore=options.ore && (!layout || layout->oreFill);
+    const bool tech=options.technology && (!layout || layout->techFill);
+    const bool specifiedOre=layout && !layout->ore.empty();
+    const bool specifiedTech=layout && !layout->tech.empty();
+    if ((specifiedOre || specifiedTech) && vacant.size()!=objects.starts.size()) vacant=PlayerDistances();
+    if (specifiedTech) {
+        PlaceRequestedFacilities(vacant);
+        if (ore || specifiedOre || tech) vacant=PlayerDistances();
+    }
+    if (ore && tech && !hydrology.islands.empty()) ReserveLakeTechnology(vacant);
+    if (ore || specifiedOre) {
+        auto requested=specifiedOre ? RequestedFields(vacant) : std::vector<Field>{};
+        if (ore) PlaceFields(options.ore,vacant,std::move(requested));
+        else {
+            fields=std::move(requested);
+            WriteFields({});
+        }
+    }
     potentialLots.clear();
     potentialMines.clear();
-    if (options.ore) vacant.clear();
-    // Resource pillars have physical collision. Rank the doors against
-    // the new walk graph, not a preceding search trace.
-    if (options.technology) {
-        if (options.ore) vacant=PlayerDistances();
+    if (tech) {
+        if (ore) vacant=PlayerDistances();
         PlaceFacilities(vacant);
+    }
+    if (tech || specifiedTech) {
+        auto log=Open(stages,"technology.tsv","type\tplayers\tscore\tx\ty\twidth\theight\tentry-x\tentry-y\tisland");
+        for (std::size_t k=0;k<facilities.size();++k) {
+            const auto& site=facilities[k];
+            const auto& type=TechTypes[site.type];
+            const auto p=objects.structures[k].at;
+            log<<type.name<<'\t'<<site.players<<'\t'<<type.score<<'\t'<<p.x<<'\t'<<p.y<<'\t'
+                <<type.width<<'\t'<<type.height<<'\t'<<site.door.x<<'\t'<<site.door.y<<'\t'<<site.island<<'\n';
+        }
     }
     ProtectStartingViews();
 }
@@ -1641,7 +1664,124 @@ std::vector<int> PlayableMap::UnownedIslands() const
     return offshore;
 }
 
-void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& distance)
+std::vector<PlayableMap::Field> PlayableMap::RequestedFields(const AccessCosts& distance)
+{
+    std::vector<Field> result;
+    std::set<Point> deposits,anchors;
+    for (const auto& r:layout->ore) if (r.exact) anchors.insert(r.sites.front());
+    for (bool exact:{true,false}) for (const auto& r:layout->ore) {
+        if (r.exact!=exact) continue;
+        const auto origin=r.sites.front();
+        const auto salt=StudioRandom(seed,r.id).state;
+        const auto eligible=[&](Point p) {
+            if (!domain.Contains(p) || deposits.contains(p) || (anchors.contains(p) && p!=origin)) return false;
+            const auto i=domain.Index(p);
+            const auto& c=cells[i];
+            if (c.tile || c.overlay!=255 || !MineralGround(p,i)) return false;
+            if (owner[i]>=0) {
+                const auto& base=objects.starts[owner[i]];
+                const auto d=p-base.at;
+                const int m=base.ground.size()>=70 ? 2 : 0;
+                if (owner[i]+1!=r.player || base.InDisk(p) ||
+                    (d.x>=-m && d.x<=m+1 && d.y>=-m && d.y<=m+1)) return false;
+            } else if (occupied[i]) return false;
+            if (r.player) return distance.at(r.player-1)[i]!=NoRoute;
+            return distance.empty() || Nearest(distance,i)>=0;
+        };
+        const int wanted=r.cells ? r.cells : 12+int(salt%13);
+        // Choose a connected shelf before growing the ordinary seeded front.
+        Point center=origin;
+        std::set<Point> parcel;
+        if (!exact) {
+            for (Point p:r.sites) if (eligible(p)) parcel.insert(p);
+            auto remaining=parcel;
+            std::vector<Point> largest;
+            while (!remaining.empty()) {
+                std::vector<Point> group{*remaining.begin()};
+                remaining.erase(remaining.begin());
+                for (std::size_t i=0;i<group.size();++i) for (auto d:Direction) {
+                    const auto q=group[i]+d;
+                    if (remaining.contains(q) && cells[domain.Index(q)].elevation==cells[domain.Index(group[i])].elevation) {
+                        remaining.erase(q);
+                        group.push_back(q);
+                    }
+                }
+                if (group.size()>largest.size()) largest=std::move(group);
+            }
+            if (!largest.empty()) center=largest[salt%largest.size()];
+        }
+        Field field{r.player ? 1u<<(r.player-1) : 0u,r.player!=0,r.gems,{},{},0};
+        field.request=&r;
+        field.center=center;
+        GrowMinerals(field.ore,{center,{1,0},{0,1}},FieldRadius(wanted),0,wanted,NoRoute,salt,[&](Point p) {
+            return (exact ? eligible(p) : parcel.contains(p)) &&
+                cells[domain.Index(p)].elevation==cells[domain.Index(center)].elevation;
+        });
+        if (int(field.ore.size())>wanted) field.ore.resize(wanted);
+        if (int(field.ore.size())<(r.cells ? wanted : 2))
+            throw std::runtime_error(r.id+": ore at "+Where(center)+" needs "+
+                std::to_string(r.cells ? wanted : 2)+" connected, reachable free land cells; available "+
+                std::to_string(field.ore.size()));
+        deposits.insert(field.ore.begin(),field.ore.end());
+        result.push_back(std::move(field));
+    }
+    // Neighbouring parcels share smoothing. Leave a one-cell gap to
+    // automatic offers so that their separate price books stay valid.
+    for (auto& f:result) for (Point p:f.ore) {
+        f.value+=MineralPrice(f.gems)*MineralFrame(p,[&](Point q){return deposits.contains(q);});
+        potentialLots.push_back(p);
+        for (int d=0;d<8;++d) if (domain.Contains(p+GridStep(d))) potentialLots.push_back(p+GridStep(d));
+    }
+    return result;
+}
+
+void PlayableMap::CreditFields(std::span<const Field> requested)
+{
+    // Settle priced offers before committing overlays. A private grant
+    // can only replace that player's starting minerals.
+    std::map<unsigned,int> credits;
+    for (const auto& f:requested) credits[f.players]+=f.value;
+    auto report=Open(stages,"layout-mineral-budget.tsv","players\ttarget\trequested\tautomatic\texcess");
+    auto changes=Open(stages,"layout-mineral-offers.tsv","original\tfield\tprice\tdeposits\tpillars");
+    for (auto [mask,cash]:credits) {
+        const auto applies=[&](const Field& f){return mask ? f.home && f.players==mask : !f.home;};
+        // Share a public debit across the original exterior grants.
+        // Taking it from a single tail lot penalizes the last player.
+        int target=0;
+        std::map<unsigned,int> balances;
+        for (const auto& f:fields) if (applies(f)) {
+            target+=f.value;
+            balances[f.players]+=f.value;
+        }
+        excessMineralValue+=std::max(0,cash-target);
+        const int available=std::max(0,target-cash);
+        int spent=0;
+        for (auto& [owners,amount]:balances)
+            amount=target ? int(std::int64_t(amount)*available/target) : 0;
+        for (auto& f:fields) if (applies(f)) {
+            auto& balance=balances.at(f.players);
+            if (f.value>balance) {
+                const auto prior=f.pillars;
+                f.value=balance && !f.growth.empty() ? BalanceFields(std::span(&f,1),int(f.ore.size()),
+                    int(prior.size()),balance,!f.home && !f.gems && f.players,[&](const Field&,Point p) {
+                        return std::ranges::find(prior,p)!=prior.end();
+                    }) : 0;
+            }
+            balance-=f.value;
+            spent+=f.value;
+        }
+        report<<mask<<'\t'<<target<<'\t'<<cash<<'\t'<<spent<<'\t'<<std::max(0,cash-target)<<'\n';
+    }
+    int original=0,published=0;
+    for (const auto& f:fields) {
+        changes<<original++<<'\t'<<(f.value ? published++ : -1)<<'\t'<<f.value<<'\t'
+               <<f.ore.size()<<'\t'<<f.pillars.size()<<'\n';
+    }
+    std::erase_if(fields,[](const auto& f){return !f.value;});
+    if (credits.contains(0)) for (auto& f:fields) f.sharing=0;
+}
+
+void PlayableMap::PlaceFields(int budget,const AccessCosts& distance,std::vector<Field> prescribed)
 {
     const int players=int(objects.starts.size()),copies=std::max(1,players);
     const PlayerOrbits formation(domain,players);
@@ -2700,6 +2840,7 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
             fields.push_back(std::move(field));
         }
     }
+    if (!prescribed.empty()) CreditFields(prescribed);
     // Relax the provisional pillars over the whole priced field. A move
     // may not alter the price, a mandatory landing or an existing passage.
     std::vector<Point> moved;
@@ -2730,6 +2871,12 @@ void PlayableMap::PlaceFields(int budget,const std::vector<std::vector<int>>& di
             distance[a][i]!=NoRoute;
     },contacts);
     shelves.Save(stages);
+    for (auto& f:prescribed) fields.push_back(std::move(f));
+    WriteFields(publicGold);
+}
+
+void PlayableMap::WriteFields(const std::set<Point>& publicGold)
+{
     auto file=Open(stages,"minerals.tsv","field\tplayers\thome\tkind\tvalue\tx\ty\toverlay\tframe\tisland");
     auto groups=Open(domain.symmetry.Enabled() ? stages : std::filesystem::path{},"mineral-groups.tsv",
         "field\treference\tturn\tx\ty\tisland\tplayers");
@@ -2780,6 +2927,23 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
     CheckRegionalAccess(slopes);
     const auto distance=PlayerDistances(slopes);
     const auto players=distance.size();
+    const bool manualOre=layout && !layout->ore.empty();
+    const bool manualTech=layout && !layout->tech.empty();
+    std::map<const GameplayObject*,int> fulfilled;
+    auto requests=Open(manualOre || manualTech ? stages : std::filesystem::path{},"layout-economy.tsv",
+        "id\tkind\tplayer\tx\ty\tcells\tvalue");
+    const auto verifyRequest=[&](const GameplayObject& r,Point p,std::span<const Point> footprint,
+        std::string_view kind,int value) {
+        if (r.exact) {
+            if (p!=r.sites.front()) throw std::runtime_error(r.id+": displaced anchor at "+Where(p));
+        } else {
+            const std::set<Point> allowed(r.sites.begin(),r.sites.end());
+            for (auto q:footprint) if (!allowed.contains(q))
+                throw std::runtime_error(r.id+": outside parcel at "+Where(q));
+        }
+        ++fulfilled[&r];
+        requests<<r.id<<'\t'<<kind<<'\t'<<r.player<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<footprint.size()<<'\t'<<value<<'\n';
+    };
     const PlayerOrbits formation(domain,int(players));
     if (formation.order>1) {
         // Use the same walk graph as the resource audit, after bridge
@@ -2860,7 +3024,7 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
     for (std::size_t k=0;k<fields.size();++k) {
         const auto& f=fields[k];
         const unsigned members=rights[k];
-        if (!f.turn && !f.publicGems) for (int t=1;t<formation.order;++t) {
+        if (!f.request && !f.turn && !f.publicGems) for (int t=1;t<formation.order;++t) {
             const auto j=k+t*f.stride;
             const auto& peer=fields.at(j);
             if (peer.center!=domain.symmetry.Map(f.center,t) || peer.turn!=t || formation.Rotate(members,t)!=rights[j] ||
@@ -2896,6 +3060,15 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
             if (gem && f.publicGems) publicRich+=cash;
         }
         if (price!=f.value) throw std::runtime_error("mineral value mismatch "+Where(f.ore.front()));
+        if (f.request) {
+            const auto& r=*f.request;
+            if ((r.cells && int(f.ore.size())!=r.cells) || f.gems!=r.gems)
+                throw std::runtime_error(r.id+": wrong mineral kind or quantity at "+Where(f.center));
+            if (!r.player && players) for (Point q:f.ore) if (Nearest(distance,domain.Index(q))<0)
+                throw std::runtime_error(r.id+": unreachable mineral at "+Where(q));
+            verifyRequest(r,f.center,f.ore,r.gems ? "gems" : "ore",price);
+            if (!r.player) publicValue+=price;
+        }
         if (f.island) offshoreValue+=price;
         for (auto p : f.pillars) {
             verifySite(p);
@@ -2921,7 +3094,7 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
             if (f.home && !f.gems && !primary[a]) primary[a]=price;
             if (!f.home) {
                 ++nWild[a];
-                if (!f.gems && (f.pillars.empty() || 5*price<2*primary[a]))
+                if (!f.gems && (f.pillars.empty() || (!manualOre && 5*price<2*primary[a])))
                     throw std::runtime_error("small unproductive wild mine "+Where(f.ore.front()));
             }
         }
@@ -2968,11 +3141,11 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
             }
         }
         const int level=decoded[domain.Index(p)].elevation;
-        if ((players && !facility.players) ||
+        if (!facility.request && ((players && !facility.players) ||
             (type.unique && ((granted[facility.type]&facility.players) ||
-                (!facility.island && std::popcount(facility.players)>1 && !commonTypes.insert(facility.type).second))))
+                (!facility.island && std::popcount(facility.players)>1 && !commonTypes.insert(facility.type).second)))))
             throw std::runtime_error("invalid technology award "+Where(p));
-        granted[facility.type]|=facility.players;
+        if (!facility.request) granted[facility.type]|=facility.players;
         const int land=islands[domain.Index(p)];
         for (auto q : type.Foundation(p)) {
             const auto i=domain.Index(q);
@@ -2984,6 +3157,15 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
         if (std::ranges::find(entrances,facility.door)==entrances.end() ||
             islands[domain.Index(facility.door)]!=land ||
             walkable[domain.Index(facility.door)]!=level) throw std::runtime_error("missing entrance "+Where(p));
+        if (facility.request) {
+            const auto& r=*facility.request;
+            if (actual.structures[k].name!=r.building ||
+                (!r.player && players && Nearest(distance,domain.Index(facility.door))<0))
+                throw std::runtime_error(r.id+": invalid or unreachable technology at "+Where(p));
+            verifyRequest(r,p,type.Foundation(p),type.name,type.score);
+            audit(facility.players,r.id,std::array{facility.door},type.score);
+            continue;
+        }
         if (facility.island) {
             if (facility.island!=land || !offshoreSites.insert(land).second ||
                 std::ranges::any_of(distance,[&](const auto& trip){return trip[domain.Index(facility.door)]!=NoRoute;}))
@@ -3012,33 +3194,40 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
                 throw std::runtime_error("double counted team "+Where(p));
         }
     }
+    if (layout) {
+        for (const auto& r:layout->tech) if (fulfilled[&r]!=r.count)
+            throw std::runtime_error(r.id+": wrong technology count at "+Where(r.sites.front()));
+        for (const auto& r:layout->ore) if (fulfilled[&r]!=1)
+            throw std::runtime_error(r.id+": missing mineral field at "+Where(r.sites.front()));
+    }
     if (!offshoreSites.empty()) Each([&](Point p,std::size_t i) {
         if (islands[i] && offshoreSites.contains(islands[i]) && IslandLanding(i,decoded,walkable,distance,NoRoute))
             throw std::runtime_error("land access to offshore technology island "+Where(p));
     });
     if (formation.order>1 && matched.size()!=facilities.size())
         throw std::runtime_error("unmatched technology foundation");
-    for (auto [team,count] : teamCounts) if (count!=teamCounts.begin()->second)
+    for (auto [team,count] : teamCounts) if (!manualTech && count!=teamCounts.begin()->second)
         throw std::runtime_error("unequal building quotas between teams");
     const int homeTotal=std::accumulate(base.begin(),base.end(),0);
     const int personal=std::accumulate(wild.begin(),wild.end(),0);
     const int outside=personal+publicValue+offshoreValue;
-    if (publicValue && (10*publicValue<outside || 2*publicRich<publicValue))
+    if (!manualOre && publicValue && (10*publicValue<outside || 2*publicRich<publicValue))
         throw std::runtime_error("insufficient public mineral value or gem share");
     auto mix=Open(stages,"mineral-mix.tsv","gold\tgems\tgem-limit");
     mix<<gold<<'\t'<<gems<<'\t'<<MineralBudget::GemLimit(gold)<<'\n';
-    if (gems>MineralBudget::GemLimit(gold))
+    if (!manualOre && gems>MineralBudget::GemLimit(gold))
         throw std::runtime_error("gem value exceeds 7:4 against gold after YRM readback");
     auto physical=Open(stages,"mineral-map.tsv","players\thome\tassigned\tpublic\toffshore\toutside\tminimum\tmaximum");
     physical<<players<<'\t'<<homeTotal<<'\t'<<personal<<'\t'<<publicValue<<'\t'<<offshoreValue<<'\t'
         <<outside<<'\t'<<MineralBudget::OutsideFloor(homeTotal)<<'\t'<<2*homeTotal<<'\n';
-    if (players && (outside<MineralBudget::OutsideFloor(homeTotal) || outside>2*homeTotal))
+    if (!manualOre && players && (outside<MineralBudget::OutsideFloor(homeTotal) || outside>2*homeTotal))
         throw std::runtime_error("published exterior mineral total outside the players' combined budget");
     auto summary=Open(stages,"resource-totals.tsv","player\tbase\tprimary\twild\tfields\ttech-score-840");
     for (std::size_t a=0;a<players;++a) {
         summary<<a<<'\t'<<base[a]<<'\t'<<primary[a]<<'\t'<<wild[a]<<'\t'<<nWild[a]<<'\t'<<score[a]<<'\n';
-        if (base[a]!=base.front() || wild[a]!=wild.front() || wild[a]<MineralBudget::OutsideFloor(base[a]) ||
-            wild[a]>2*base[a] || nWild[a]>MaximumWildFields || score[a]!=score.front())
+        if ((!manualOre && (base[a]!=base.front() || wild[a]!=wild.front() ||
+                wild[a]<MineralBudget::OutsideFloor(base[a]) || wild[a]>2*base[a])) ||
+            nWild[a]>MaximumWildFields || (!manualTech && score[a]!=score.front()))
             throw std::runtime_error("imbalanced starting resources for player "+std::to_string(a));
     }
 }

@@ -1,4 +1,5 @@
 #include "Gameplay.h"
+#include "StudioRandom.h"
 #include "GameplaySymmetry.h"
 #include "ResourceIslands.h"
 #include "TerrainRules/ScenarioRules.h"
@@ -596,6 +597,72 @@ void PlayableMap::ReserveLakeTechnology(const AccessCosts& distance)
     }
 }
 
+void PlayableMap::CommitFacility(Point at,Facility facility)
+{
+    const auto& type=TechTypes[facility.type];
+    for (Point q : type.Foundation(at)) {
+        Block(q);
+        ProtectView(q,cells[domain.Index(q)].elevation);
+    }
+    Reserve(facility.door);
+    objects.structures.push_back({at,std::string(type.name)});
+    facilities.push_back(facility);
+}
+
+void PlayableMap::PlaceRequestedFacilities(const AccessCosts& distance)
+{
+    const auto islands=UnownedIslands();
+    TechnologyGround ground(domain,cells,walkable,islands,hydrology,space.floorGoals,distance,false,
+        [&](Point p,int z){return FreeFlat(p,z) && Visible(p,z);});
+    auto traffic=Walking();
+    // Exact anchors have priority over flexible parcels. Preserve each
+    // anchor while selecting the other parcels' foundations and doors.
+    std::set<Point> anchors;
+    for (const auto& mine:layout->ore) if (mine.exact && domain.Contains(mine.sites.front())) {
+        ground.clear[domain.Index(mine.sites.front())]=false;
+        anchors.insert(mine.sites.front());
+    }
+    for (const auto& item:layout->tech) if (item.exact) {
+        const auto type=std::ranges::find(TechTypes,item.building,&TechType::name);
+        if (type!=TechTypes.end()) for (auto p:type->Foundation(item.sites.front())) anchors.insert(p);
+    }
+    for (bool exact:{true,false}) for (const auto& request:layout->tech) {
+        if (request.exact!=exact) continue;
+        const auto type=std::ranges::find(TechTypes,request.building,&TechType::name);
+        if (type==TechTypes.end()) throw std::runtime_error(request.id+": unsupported technology "+request.building);
+        auto sites=request.sites;
+        const auto salt=StudioRandom(seed,request.id).state;
+        std::ranges::sort(sites,{},[&](Point p){return std::pair{CoordinateHash(p.x,p.y,salt),p};});
+        const std::set<Point> parcel(sites.begin(),sites.end());
+        int placed=0;
+        for (Point p:sites) {
+            if (!domain.Contains(p) || !ground.Fits(p,domain.Index(p),*type)) continue;
+            const auto floor=type->Foundation(p);
+            if (!exact && !std::ranges::all_of(floor,[&](Point q){return parcel.contains(q);})) continue;
+            const auto entrances=type->Entrances(p);
+            const auto door=std::ranges::find_if(entrances,[&](Point q) {
+                if (anchors.contains(q) || !ground.Entry(q,domain.Index(p))) return false;
+                const auto j=domain.Index(q);
+                if (request.player) return distance.at(request.player-1)[j]!=Unreachable;
+                return distance.empty() || std::ranges::any_of(distance,[&](const auto& trip){return trip[j]!=Unreachable;});
+            });
+            if (door==entrances.end() || !KeepsApproaches(traffic,floor) || !traffic.TryRemove(floor)) continue;
+            CommitFacility(p,{std::size_t(type-TechTypes.begin()),request.player ? 1u<<(request.player-1) : 0u,
+                *door,0,&request});
+            for (Point q:floor) ground.clear[domain.Index(q)]=false;
+            ground.clear[domain.Index(*door)]=false;
+            if (++placed==request.count) break;
+        }
+        if (placed!=request.count) {
+            const Point p=request.sites.front();
+            throw std::runtime_error(request.id+": "+request.building+" at ("+std::to_string(p.x)+","+
+                std::to_string(p.y)+") needs a clear level "+std::to_string(type->width)+"x"+
+                std::to_string(type->height)+" foundation and reachable entrance on land; placed "+
+                std::to_string(placed)+" of "+std::to_string(request.count));
+        }
+    }
+}
+
 void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
 {
     const int n=int(distance.size());
@@ -683,13 +750,10 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
         }
     });
 
-    std::ofstream log,catalog;
+    std::ofstream catalog;
     if (!stages.empty()) {
-        log.exceptions(std::ios::failbit|std::ios::badbit);
         catalog.exceptions(std::ios::failbit|std::ios::badbit);
-        log.open(stages/"technology.tsv");
         catalog.open(stages/"technology-sites.tsv");
-        log<<"type\tplayers\tscore\tx\ty\twidth\theight\tentry-x\tentry-y\tisland\n";
         catalog<<"players\ttype\tcandidates\tlots\n";
     }
     // Secure one foundation per independent lot before admitting any
@@ -851,6 +915,20 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
     }
     for (auto& group : offshoreGroups) contests.push_back(std::move(group));
     Grant grant;
+    // The existing quota prices physical buildings. Redeem mandatory
+    // foundations before checking access with the actual set of blockers.
+    std::size_t target=0;
+    const auto redeem=[&](Grant& offer) {
+        target=offer.jobs.size();
+        for (const auto& fixedSite:facilities) {
+            if (offer.jobs.empty()) break;
+            const auto replacement=std::ranges::max_element(offer.jobs,{},[&](const Site* site) {
+                return std::tuple{fixedSite.players ? (site->players&fixedSite.players)!=0 :
+                    std::popcount(site->players)>1,site->type==fixedSite.type,site->cost};
+            });
+            offer.jobs.erase(replacement);
+        }
+    };
     if (n) {
         for (int a=0;a<n;++a) budget.players.push_back(Combinations(lots[1u<<a]));
         // The initial distance field can pass straight through the
@@ -863,7 +941,8 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
             routes<<"type\tplayers\tx\ty\tbefore-spread\tblocked-spread\teligible\n";
         }
         std::set<int> approachRoutes;
-        grant=budget.Allocate(contests,salt,[&](const Grant& offer) {
+        grant=budget.Allocate(contests,salt,[&](Grant& offer) {
+            redeem(offer);
             // Equal credit can be split into different numbers of
             // buildings inside a team. Require complete private orbits
             // before choosing among the already enumerated bids.
@@ -925,6 +1004,16 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
         for (const auto& [state,offer] : Combinations(plots))
             if (offer.jobs.size()>grant.jobs.size() || (offer.jobs.size()==grant.jobs.size() && offer.cost<grant.cost))
                 grant=offer;
+        redeem(grant);
+    }
+    if (grant.jobs.empty() && target>facilities.size()) target=0;
+    excessFacilities=facilities.size()-std::min(target,facilities.size());
+    if (!stages.empty() && !facilities.empty()) {
+        std::ofstream report;
+        report.exceptions(std::ios::failbit|std::ios::badbit);
+        report.open(stages/"layout-technology-budget.tsv");
+        report<<"target\trequested\tautomatic\texcess\n"<<target<<'\t'<<facilities.size()<<'\t'
+            <<grant.jobs.size()<<'\t'<<excessFacilities<<'\n';
     }
     if (n && !stages.empty()) {
         std::ofstream ledger;
@@ -949,18 +1038,7 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
     }
     if (formation.order>1 && grant.jobs.empty())
         throw std::runtime_error("no symmetric technology grant for the required team quota");
-    for (const auto site : grant.jobs) {
-        const auto& type=TechTypes[site->type];
-        const auto p=site->at;
-        for (Point q : type.Foundation(p)) {
-            Block(q);
-            ProtectView(q,cells[domain.Index(q)].elevation);
-        }
-        Reserve(site->door);
-        objects.structures.push_back({p,std::string(type.name)});
-        facilities.push_back({site->type,site->players,site->door,site->island});
-        log<<type.name<<'\t'<<site->players<<'\t'<<type.score<<'\t'<<p.x<<'\t'<<p.y<<'\t'
-            <<type.width<<'\t'<<type.height<<'\t'<<site->door.x<<'\t'<<site->door.y<<'\t'<<site->island<<'\n';
-    }
+    for (const auto site : grant.jobs)
+        CommitFacility(site->at,{site->type,site->players,site->door,site->island});
 }
 }

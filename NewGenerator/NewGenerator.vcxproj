@@ -151,6 +151,7 @@
     <ClInclude Include="RiverCourse.h" />
     <ClInclude Include="WaterPlan.h" />
     <ClInclude Include="TerrainSvg.h" />
+    <ClInclude Include="GameplayLayout.h" />
     <ClInclude Include="WaterBridgePlan.h" />
     <ClInclude Include="TerrainRules\BoundaryRules.h" />
     <ClInclude Include="TerrainRules\CliffRules.h" />

@@ -4,6 +4,7 @@
 #include "BridgeService.h"
 #include "WaterPlan.h"
 #include "MapObjects.h"
+#include "GameplayLayout.h"
 
 namespace NewGenerator
 {
@@ -16,6 +17,9 @@ public:
         std::span<const RepairHut> huts,std::vector<MapCell>& surface,std::vector<int>& access,
         std::uint32_t random,const std::filesystem::path& directory);
 
+    const GameplayLayout* layout=nullptr;
+    int excessMineralValue=0;
+    std::size_t excessFacilities=0;
     void FinishSurface();
     std::string_view SetLighting(const PlayOptions& options);
     void ApplyBridgeWear(std::span<const RepairHut> huts,std::span<const std::uint8_t> slopes);
@@ -62,8 +66,9 @@ private:
         Point center{};
         int turn=0,stride=1;
         bool publicGems=false;
+        const GameplayObject* request=nullptr;
     };
-    struct Facility { std::size_t type; unsigned players; Point door; int island; };
+    struct Facility { std::size_t type; unsigned players; Point door; int island; const GameplayObject* request=nullptr; };
     std::vector<Field> fields;
     struct BankContest {
         std::array<std::vector<Point>,2> sides;
@@ -84,7 +89,12 @@ private:
     struct HomeRoom { int cells=0,margin=0,anchors=0; };
     HomeRoom HomeMineralRoom(int budget) const;
     bool MineralGround(Point p,std::size_t i) const;
-    void PlaceFields(int budget,const std::vector<std::vector<int>>& distance);
+    void CommitFacility(Point at,Facility facility);
+    void PlaceRequestedFacilities(const AccessCosts& distance);
+    std::vector<Field> RequestedFields(const AccessCosts& distance);
+    void CreditFields(std::span<const Field> requested);
+    void WriteFields(const std::set<Point>& publicGold);
+    void PlaceFields(int budget,const AccessCosts& distance,std::vector<Field> requested);
     void ReserveLakeTechnology(const AccessCosts& distance);
     void PlaceFacilities(const std::vector<std::vector<int>>& distance);
     bool KeepsApproaches(LocalWalkGraph& graph,std::span<const Point> removed={},

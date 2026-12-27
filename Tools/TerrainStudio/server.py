@@ -16,6 +16,7 @@ ROOT = HERE.parents[1]
 OUTPUT = ROOT / "Release" / "TerrainStudio"
 STATIC = {"index.html": "text/html", "studio.css": "text/css",
           "studio.js": "text/javascript", "geometry.js": "text/javascript",
+          "examples/gameplay.terrain.svg": "image/svg+xml",
           "examples/waterfall.terrain.svg": "image/svg+xml", "examples/valley.terrain.svg": "image/svg+xml",
           "examples/river.terrain.svg": "image/svg+xml", "examples/islands.terrain.svg": "image/svg+xml"}
 ARTIFACTS = {"map.yrm": "application/octet-stream", "map.plan.svg": "image/svg+xml",

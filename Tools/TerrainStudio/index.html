@@ -112,6 +112,30 @@
           <div class="row"><button id="lower" data-icon="down">下移</button><button id="raise" data-icon="up">上移</button><button id="copy">复制</button></div>
         </div>
       </section>
+      <section id="gameplay">
+        <h2>玩法 <small id="remaining"></small></h2>
+        <div id="gameTools">
+          <button data-kind="start">出生点</button>
+          <button data-kind="ore">矿区</button>
+          <button data-kind="tech">科技建筑</button>
+        </div>
+        <div class="row" id="fills" title="开启后，生成器按参数补足剩余目标。关闭后只保留指定对象。">
+          <span>自动补齐</span>
+          <label class="check"><input id="startFill" type="checkbox" checked>出生点</label>
+          <label class="check"><input id="oreFill" type="checkbox" checked>矿区</label>
+          <label class="check"><input id="tech" type="checkbox">科技</label>
+        </div>
+        <div id="properties" hidden>
+          <div class="row" id="objectName"></div>
+          <label class="row">玩家编号<select id="player"></select></label>
+          <label class="row">放置方式<select id="placement"><option value="exact">定点</option><option value="area">圈选</option></select></label>
+          <label class="row">建筑类型<select id="building"></select></label>
+          <label class="row">数量<input id="count" type="number" min="1" max="64" required value="1"></label>
+          <label class="row">矿种<select id="resource"><option value="ore">普通矿</option><option value="gems">宝石</option></select></label>
+          <label class="row">矿格数<input id="cells" type="number" min="2" max="65535" placeholder="自动"></label>
+          <label class="row">计入<select id="owner"></select></label>
+        </div>
+      </section>
       <section id="referencePanel" hidden>
         <h2>图片底稿<button id="retrace">重新提取</button></h2>
         <label class="slider">不透明度<input type="range" min="0" max="100" value="0" id="opacity"><output></output></label>
@@ -124,7 +148,6 @@
         <label class="row">出生区<input type="number" min="36" max="4000" step="1" id="start-area" value="800"></label>
         <div id="basicSliders"></div>
         <details><summary>道路和地表</summary><div id="extraSliders"></div>
-          <label class="check"><input id="tech" type="checkbox">科技建筑</label>
         </details>
       </section>
       <section class="outputPanel">
@@ -163,6 +186,7 @@
     <h2 id="newTitle">新建地图</h2>
     <label class="row" id="templateRow">起始地形<select id="template">
       <option value="">空白地图</option>
+      <option value="gameplay">1 对 7 守城 · 8 人</option>
       <option value="west">西湾丘陵 · 4 人</option>
       <option value="waterfall">台地与上下游水面 · 4 人</option>
       <option value="valley">河谷弯道与坡口 · 4 人</option>
@@ -187,10 +211,12 @@
   <p>选坡口，在陆崖上按下鼠标，沿崖线拖到另一端松开。沿崖线绕回起点可铺满整圈，原路拖回可缩短。按 V 可拖动端点改长度。单击时使用右侧宽度，留空为自动，填 0 为最窄。</p>
   <p>公路沿格线转直角，小路可画曲线。用钢笔画小路时，接近水平、竖直或斜向 45° 会自动对齐，按住 Shift 可锁定八方向。公路两端可吸附到公路，小路两端可吸附到小路或公路。出现绿圈时双击或按回车接入，继续画过路面可形成十字口。按 B 手绘，按 N 拖动节点。</p>
   <p>两种路都可以从图外起笔或延伸到图外。图框外的浅色路段会保留在设计稿里，生成时只铺图内部分。跨水路段会自动规划桥梁并检查两岸通行。</p>
-  <p>画完一块可直接画下一块。画水时，第一点所在区域决定整片水的高度。按 V 切回选择工具，点选水面可修改水位。编号圆点是可拖动的出生提示。</p>
+  <p>画完一块可直接画下一块。画水时，第一点所在区域决定整片水的高度。按 V 切回选择工具，点选水面可修改水位。旧稿的深色圆点是可拖动的出生提示。</p>
+  <p>在「玩法」中单击放置固定出生点或科技建筑。矿区和科技建筑也可用钢笔或手绘圈选范围。按 V 移动或修改属性，按 Delete 删除。选中出生点可改号，选已占用的编号会交换两人。矿区可计入指定玩家的起始矿。</p>
+  <p>自动补齐按类别单独设置，关闭后仅保留指定对象。关闭出生点补齐时，生成前须指定所有玩家。固定点优先于旧稿的出生提示。</p>
   <p>从台地和低处分别起笔画水，让两片水沿一段边相接或略有重叠。水口两端有少量偏差会自动修整。同高的水面会连成一片。相差一级时，箭头指向下游，生成器会自动规划瀑布。水口够宽、两岸有空间时，还会随种子变化形成分流岛。</p>
   <p>同一张设计稿只改种子，连续生成两张地图后，可在画布左上切换最近两次成图。切换时保留缩放和位置，种子、下载文件和结果目录同步更新。</p>
-  <p>支持 NewGenerator 的 plan.svg、guides.svg 和 terrain.svg。保存 SVG 保留地形、坡口、道路和出生提示。种子和道路密度等参数独立保存在每次生成目录的 options.json。图片底稿只在当前页面使用。文件和输出留在本机。</p>
+  <p>支持 NewGenerator 的 plan.svg、guides.svg 和 terrain.svg。保存 SVG 会保留地形、坡口、道路、玩法布局、种子和地图参数。生成目录另存 options.json。图片底稿只在当前页面使用。文件和输出留在本机。</p>
   <div class="actions"><button id="closeHelp" class="primary">开始编辑</button></div>
 </dialog>
 <div id="notice" role="alert" hidden></div>

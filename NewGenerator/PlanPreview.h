@@ -13,7 +13,7 @@ namespace NewGenerator
 // be handed to the solver. No native frame selection or map writes.
 inline auto MakePlanPreview(const std::filesystem::path& file,const MapCurves& curves,
     const RegionalPlan& drawing,const RampPlan& ramps,const PathBridges& spans,
-    std::span<const WaterBridgePlacement> shallow,std::uint32_t seed,bool guidesOnly=false)
+    std::span<const WaterBridgePlacement> shallow,std::uint32_t seed,bool guidesOnly=false,const GameplayLayout* layout=nullptr)
 {
     const auto& domain=curves.terrain;
     const auto& map=domain.levels;
@@ -125,6 +125,19 @@ inline auto MakePlanPreview(const std::filesystem::path& file,const MapCurves& c
     for (const auto& b : shallow)
         line(b.banks[0].ports[0].cell,b.banks[1].ports[0].cell,shallowBridge,4.);
     out<<"</g></g>";
+    if (layout) {
+        out<<"<g transform='translate(20 64) scale("<<scale<<")' stroke-width='.7'>";
+        for (const auto* group:{&layout->ore,&layout->tech}) for (const auto& item:*group) {
+            const auto color=!item.building.empty() ? "#fa8765" : item.gems ? "#cb78ef" : "#f3ca38";
+            out<<"<g fill='"<<color<<"' stroke='#203445'><title>"<<item.id<<"</title>";
+            if (item.exact) {
+                const auto [x,y]=item.sites.front();
+                out<<"<circle cx='"<<x-y+w<<"' cy='"<<x+y-w-.5<<"' r='3'/>";
+            } else out<<"<path d='"<<item.path<<"' fill-rule='evenodd' fill-opacity='.65'/>";
+            out<<"</g>";
+        }
+        out<<"</g>";
+    }
     out<<"<g transform='translate(20 "<<height+94<<")' font-size='18'>";
     const auto key=[&](int x,const char* color,const char* label) {
         out<<"<rect x='"<<x<<"' y='-9' width='24' height='18' rx='3' fill='"<<color

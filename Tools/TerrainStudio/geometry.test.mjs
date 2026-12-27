@@ -5,7 +5,7 @@ import {
   materials, maxLevel, linkedImageSize, surfaceAt, waterFlows, roadCurve, roadPoints, highwayStroke,
   trailStroke, trailContact, trailPenPoint, roadLinks, followRoad, moveHighwayNode, moveHighway, spacedHighway, cliffAt, centeredRamp, rampLoop, rampDrag, rampStroke, applyRamp,
   distance2, cellCenter, mapCell, snapEdge, separate, simplify, outlines, parsePath, pathData, paletteOf,
-  vectorize, fillOf, layer, serialize, example
+  vectorize, fillOf, layer, serialize, example, freePlayers, nextId, snapSite, baseOptions
 } from './geometry.js';
 
 test('linked import dimensions use either axis of the original image',()=>{
@@ -484,4 +484,42 @@ test('remove only small fragments and keep a tier setback at the shore',()=>{
   assert.deepEqual(shapes.map(s=>s.level),[0,1,2]);
   assert.equal(Math.min(...shapes[1].rings[0].map(p=>p[0])),14);
   assert.equal(Math.min(...shapes[2].rings[0].map(p=>p[0])),18);
+});
+
+test('a fixed assignment shares the map with old hints but reserves only its own number',()=>{
+  const doc={w:160,h:124,players:4,starts:[[105,100],[111,112],[120,90],[99,130]],shapes:[]};
+  assert.deepEqual(freePlayers(doc),[1,2,3,4]);
+  const p=snapSite([166.2,90.45],doc);
+  assert.deepEqual(p,cellCenter(mapCell([166.2,90.45],doc.w),doc.w));
+  assert.equal(snapSite([0,-5],doc),null);
+  doc.shapes.push({id:'start1',type:'start',player:3,exact:true,rings:[[p]]});
+  assert.deepEqual(freePlayers(doc),[1,2,4]);
+  const xml=serialize(doc);
+  assert.equal(xml.match(/data-type="start" data-x=/g).length,4);
+  assert.match(xml,/id="start1" data-type="start" data-player="3" data-placement="exact" cx="167" cy="90\.5"/);
+  assert.equal(nextId(doc,'start'),'start2');
+  doc.shapes.pop();
+  assert.deepEqual(freePlayers(doc),[1,2,3,4]);
+});
+
+test('v2 saves seed, independent fill choices, attributed ore and both technology placements',()=>{
+  const ring=[[30,40],[62,40],[62,80],[30,80]];
+  const doc={w:100,h:100,players:8,starts:[],options:{...baseOptions,seed:202,ore:0},
+    fill:{start:true,ore:false,tech:false},shapes:[
+      {id:'p1',type:'start',player:1,exact:true,rings:[[[100,99.5]]]},
+      {id:'patch',type:'ore',resource:'gems',owner:'p1',cells:20,rings:[ring]},
+      {id:'ore1',type:'ore',resource:'ore',exact:true,rings:[[[111,122.5]]]},
+      {id:'tech1',type:'tech',building:'CAOILD',count:2,rings:[ring]},
+      {id:'generator',type:'tech',building:'CAPOWR',exact:true,rings:[[[144,133.5]]]}
+    ]};
+  assert.equal(nextId(doc,'tech'),'tech2');
+  const xml=serialize(doc);
+  assert.match(xml,/data-terrain-version="2"/);
+  assert.match(xml,/data-seed="202".*data-ore="0".*data-start-fill="auto" data-ore-fill="none" data-tech-fill="none"/);
+  assert.match(xml,/<path id="patch" data-type="ore" data-resource="gems" data-cells="20" data-for="p1"/);
+  assert.match(xml,/<circle id="ore1" data-type="ore" data-resource="ore" data-placement="exact"/);
+  assert.match(xml,/<path id="tech1" data-type="tech" data-building="CAOILD" data-count="2"/);
+  assert.match(xml,/<circle id="generator" data-type="tech" data-building="CAPOWR" data-placement="exact"/);
+  assert.deepEqual(surfaceAt(doc.shapes,[51,60]),{water:false,level:0});
+  assert.equal(serialize({...doc,options:{...doc.options,seed:101}}),xml.replace('data-seed="202"','data-seed="101"'));
 });

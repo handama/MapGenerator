@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PathCurve.h"
+#include "GameplayLayout.h"
 #include "RampPlan.h"
 
 namespace NewGenerator
@@ -14,6 +15,7 @@ inline constexpr auto TerrainDropColor="#73ffff";
 struct TerrainSketch {
     std::vector<RampRequest> ramps;
     std::vector<DrawnRoad> roads;
+    std::optional<GameplayLayout> gameplay;
 };
 
 // The import boundary owns the source geometry. No pixels or palette

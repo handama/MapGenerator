@@ -1,0 +1,106 @@
+"""Run the SVG gameplay contract against the production CLI and the published YRM."""
+import configparser
+import csv
+import re
+import subprocess
+
+from VerifyTerrainSvg import EXAMPLES, argument_parser, require
+from CheckTerrain import overlays
+
+
+def read_rows(case, name):
+    with (case / 'stages' / (name + '.tsv')).open(encoding='utf-8-sig') as f:
+        return list(csv.DictReader(f, delimiter='\t'))
+
+
+def verify(args):
+    source = (EXAMPLES / 'gameplay.terrain.svg').read_text(encoding='utf-8-sig')
+
+    def run(name, design, *flags, error=None):
+        case = args.out / name
+        case.mkdir(parents=True)
+        svg = case / 'layout.terrain.svg'
+        svg.write_text(design, encoding='utf8')
+        cmd = [args.cli, '--design', svg, '--ini', args.ini, '--tiles', args.tiles,
+               '--out', case / 'map.yrm', '--stages', case / 'stages', '--export-design', case / 'export.svg', *flags]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        (case / 'run.log').write_bytes(proc.stdout)
+        log = proc.stdout.decode(errors='replace')
+        if error:
+            require(proc.returncode and error in log and not (case / 'map.yrm').exists(), name + log)
+            return
+        require(not proc.returncode, name + log)
+        stages = [r['stage'] for r in read_rows(case, 'pipeline') if r['status'] == 'done']
+        expected = ['confirm-structure', 'commit-structure', 'plan-starts', 'export-yrm', 'readback-yrm', 'publish-yrm']
+        require([s for s in stages if s in expected] == expected, name + ': schedule')
+        ini = configparser.ConfigParser(interpolation=None, strict=False)
+        ini.read(case / 'map.yrm', encoding='utf-8-sig')
+        require(len(ini['Waypoints']) == 8 and ini['Waypoints']['0'] == '100100', name + ': player 1')
+        buildings = [row.split(',') for row in ini['Structures'].values()] if 'Structures' in ini else []
+        deposits = {(i % 512, i // 512): v for i, v in enumerate(overlays(ini, 'OverlayPack'))
+                    if 27 <= v <= 38 or 102 <= v <= 121}
+        print('PASS', name, len(buildings), 'structures', len(deposits), 'mineral cells', flush=True)
+        return case, buildings, deposits, dict(ini['Waypoints'])
+
+    def inside(x, y, left, top, right, bottom):
+        return left <= x-y+160 < right and top <= x+y-160.5 < bottom
+
+    pairs = []
+    for seed in (101, 202):
+        case, buildings, deposits, starts = run(str(seed), source, *([] if seed == 101 else ['--seed', '202']))
+        if seed == 101:
+            original = buildings, deposits, starts
+        require(len(buildings) == 2, 'two oil wells only')
+        for house, kind, _, x, y, *_ in buildings:
+            require(house == 'Neutral' and kind == 'CAOILD' and
+                    all(inside(int(x)+a, int(y)+b, 116, 153, 204, 182) for a in (0, 1) for b in (0, 1)),
+                    'neutral oil well foundation outside parcel')
+        require(len(deposits) == 24 and all(27 <= v <= 38 and inside(x, y, 133, 104, 187, 145)
+                                             for (x, y), v in deposits.items()), 'gem kind, bounds or count')
+        require(f'MapSeed={seed} ' in (case / 'map.yrm').read_text(encoding='utf8'), 'option precedence')
+        pairs.append((starts, set(deposits)))
+    require(all(a != b for a, b in zip(*pairs)), 'automatic seats or gem pattern frozen')
+    export = (args.out / '101/export.svg').read_text(encoding='utf8')
+    require(run('roundtrip', export)[1:] == original, 'lost authored layout on export')
+    empty = re.sub(r'<path id="(?:gems|wells)"[^>]*/>', '', source)
+    _, buildings, deposits, _ = run('none', empty)
+    require(not buildings and not deposits, 'disabled autofill')
+    inherited = empty.replace(' data-tech="0"', '').replace(' data-tech-fill="none"', '')
+    case, buildings, _, _ = run('inherited', inherited)
+    require(not buildings and 'data-tech-fill="auto"' not in (case / 'export.svg').read_text(encoding='utf8'),
+            'export enabled implicit technology')
+    auto = source.replace('data-tech="0"', 'data-tech="1"').replace('-fill="none"', '-fill="auto"')
+    for label, design, mask in [('mixed', auto, 0), ('private', auto.replace('id="gems"', 'id="gems" data-for="p1"'), 1)]:
+        case, buildings, deposits, _ = run(label, design)
+        budget, = read_rows(case, 'layout-mineral-budget')
+        target, requested, added = (int(budget[k]) for k in ('target', 'requested', 'automatic'))
+        require(int(budget['players']) == mask and len(deposits) > 24 and requested > 0 and
+                0 < added <= target - requested, 'incorrect mineral credit')
+        if not mask:
+            totals = read_rows(case, 'resource-totals')
+            require(len(totals) == 8 and len({row['wild'] for row in totals}) == 1, 'unequal public debit')
+        tech, = read_rows(case, 'layout-technology-budget')
+        require(int(tech['requested']) == 2 and len(buildings) == max(2, int(tech['target'])) and
+                len(buildings) == 2 + int(tech['automatic']), 'incorrect tech credit')
+    case, buildings, _, _ = run('overflow', auto.replace('data-count="2"', 'data-count="18"'))
+    tech, = read_rows(case, 'layout-technology-budget')
+    require(len(buildings) == 18 and int(tech['automatic']) == 0 and int(tech['excess']) > 0 and
+            'layout-tech-excess=' + tech['excess'] in (case / 'run.log').read_text(), 'lost excess facilities')
+    point = re.sub(r'<path id="gems"[^>]*/>', '<circle id="spot" data-type="ore" data-resource="ore" '
+                   'data-cells="16" cx="160" cy="119.5" r="2"/>', source)
+    _, _, deposits, _ = run('pointore', point)
+    require(len(deposits) == 16 and (140, 140) in deposits, 'ore anchor or size changed')
+    fixed = re.sub(r'<path id="wells"[^>]*/>', '<circle id="well" data-type="tech" data-building="CAOILD" '
+                   'cx="125" cy="164.5" r="2"/>', source)
+    _, buildings, _, _ = run('point', fixed)
+    require(len(buildings) == 1 and buildings[0][3:5] == ['145', '180'], 'well moved')
+    run('water', fixed.replace('cx="125" cy="164.5"', 'cx="20" cy="120.5"'), error='well on water at')
+    run('missing', source.replace('start-fill="auto"', 'start-fill="none"'), error='missing fixed players: 2 3 4 5 6 7 8')
+    run('duplicate', source.replace('id="wells"', 'id="p1"'), error='duplicate object p1')
+    run('unknown', source.replace('data-cells=', 'data-unknown='), error='unsupported attribute')
+    run('version', source.replace('version="2"', 'version="3"'), error='unknown terrain version')
+    print('PASS layout contracts and invalid inputs')
+
+
+if __name__ == '__main__':
+    verify(argument_parser(__doc__).parse_args())

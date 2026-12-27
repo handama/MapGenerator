@@ -40,6 +40,7 @@ struct NewGenerator::GenerationOptions {
     bool progress=false, randomSize=false, geometryOnly=false, planOnly=false, networkOnly=false, regionsOnly=false;
     fs::path ini, tiles, out, stages, heights, rampMoves, straightRamps, editor, game, basinPlan, design, exportDesign;
     bool playersSpecified=false;
+    std::set<std::wstring> provided;
     std::vector<PathDemand> demands;
     PathDensity traffic;
     WaterLayout land=WaterLayout::Inland;
@@ -120,6 +121,7 @@ void ReadOptions(int argc,wchar_t** argv,GenerationOptions& settings)
         if (std::ranges::find(ignoredFlags,option)!=ignoredFlags.end()) continue;
         if (++i==argc) throw std::runtime_error("missing option value");
         const std::wstring value=argv[i];
+        settings.provided.emplace(option);
         settings.playersSpecified|=option==L"--players";
         geographySpecified|=option==L"--width" || option==L"--height" || option==L"--water";
         vegetationSpecified|=option==L"--veg" || option==L"--vegetation";
@@ -210,6 +212,40 @@ void ReadOptions(int argc,wchar_t** argv,GenerationOptions& settings)
     }
     // Do not reshape a supplied terrain fixture implicitly.
     settings.hills=relief.value_or(slopesSpecified && settings.heights.empty() ? settings.slopes : 0);
+}
+
+// SVG metadata supplies defaults. Command line arguments always take
+// precedence, including explicit zeroes and alternate spellings.
+void ApplyGameplayOptions(GenerationOptions& s,const NewGenerator::GameplayLayout& layout)
+{
+    for (const auto& [key,n]:layout.options) {
+        if (s.provided.contains(L"--"+std::wstring(key.begin(),key.end()))) continue;
+        if (key=="seed" && !s.provided.contains(L"--user-seed")) { s.seed=n; s.userSeed=true; }
+        if (key=="start-area") s.play.area=n;
+        if (key=="terrain-wave") s.wave=n;
+        if (key=="connectivity") s.connectivity=n;
+        if (key=="slopes") {
+            s.slopes=n;
+            if (!s.provided.contains(L"--hills")) s.hills=n;
+        }
+        if (key=="ore") { s.orePercent=n; s.play.ore=n*55/2; }
+        if (key=="tech") s.play.technology=n!=0;
+        if (key=="veg" && !s.provided.contains(L"--vegetation")) s.play.vegetation=n;
+        if (key=="wetness") s.play.wetness=n;
+        if (key=="surface-density") s.play.surface=n;
+        if (key=="highways") s.traffic.highways=n;
+        if (key=="roads") s.traffic.trails=n;
+    }
+    std::set<int> pinned;
+    for (const auto& item:layout.starts) {
+        if (item.player>s.play.players) throw std::runtime_error("SVG: "+item.id+" exceeds player count");
+        pinned.insert(item.player);
+    }
+    if (!layout.startFill) {
+        std::string missing;
+        for (int i=1;i<=s.play.players;++i) if (!pinned.contains(i)) missing+=" "+std::to_string(i);
+        if (!missing.empty()) throw std::runtime_error("SVG: missing fixed players:"+missing);
+    }
 }
 
 bool IsFile(const fs::path& path)
@@ -452,6 +488,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
 
     record("parameters");
     std::optional<TerrainDesign> design;
+    const GameplayLayout* layout=nullptr;
     if (!settings.design.empty()) {
         stage="read-design";
         design=ReadTerrainSvg(settings.design,settings.stages);
@@ -461,13 +498,19 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         settings.width=design->domain.Width();
         settings.height=design->domain.Height();
         if (!settings.playersSpecified) settings.play.players=settings.traffic.players=design->players;
+        if (design->sketch.gameplay) {
+            layout=&*design->sketch.gameplay;
+            ApplyGameplayOptions(settings,*layout);
+        }
         if (settings.orePercent<0) {
             settings.orePercent=settings.play.players ? 40 : 0;
             settings.play.ore=settings.orePercent*55/2;
         }
+        if (layout && !layout->oreFill) settings.play.ore=settings.orePercent=0;
+        if (layout && !layout->techFill) settings.play.technology=false;
         if (settings.play.players) settings.play.area=std::max(settings.play.area,MapGenControls::MinimumStartingArea);
         recordTime(stage);
-        std::cout<<"DESIGN source="<<(design->preview ? "preview" : "terrain-v1")
+        std::cout<<"DESIGN source="<<(design->preview ? "preview" : layout ? "terrain-v2" : "terrain-v1")
                  <<" width="<<settings.width<<" height="<<settings.height<<" players="<<settings.play.players<<'\n';
     }
     const bool generateGuides=!design && settings.heights.empty();
@@ -518,6 +561,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         drawing.arrangement="svg";
         if (design->starts.size()==water.settlement.slots.size())
             for (std::size_t i=0;i<design->starts.size();++i) water.settlement.slots[i].target=design->starts[i];
+        if (layout) for (const auto& item:layout->starts)
+            water.settlement.slots.at(item.player-1).target=item.sites.front();
     } else if (settings.land==WaterLayout::Inland) {
         auto settlement=PlanSettlements(ground,settings.land,settings.play.players,settings.play.area,
             settings.connectivity,settings.seed);
@@ -953,7 +998,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         requireUnfilled();
         auto preview=settings.out;
         preview.replace_extension(L".guides.svg");
-        MakePlanPreview(preview,curves,drawing,plan,pathBridges,{},settings.seed,true);
+        MakePlanPreview(preview,curves,drawing,plan,pathBridges,{},settings.seed,true,layout);
         // Count the clipped faces themselves. A coastal stroke can be
         // inland after spacing; a river mouth alone is not an open lake.
         int area=0,coastal=0,coastArea=0,coastEdges=0,shore=0,shared=0;
@@ -1303,7 +1348,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     if (design || compose || (settings.planOnly && generateGuides)) {
         auto preview=settings.out;
         preview.replace_extension(L".plan.svg");
-        updatePreview=MakePlanPreview(preview,curves,drawing,plan,pathBridges,bridges,settings.seed);
+        updatePreview=MakePlanPreview(preview,curves,drawing,plan,pathBridges,bridges,settings.seed,false,layout);
     }
     stage="stage-key-terrain";
     const bool hasPathFixtures=path && path->HasFixtures();
@@ -1605,6 +1650,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         record(stage);
     }
     PlayableMap world(ground,rules,terrain,paving,pathBridges,water,space,huts,mapCells,walkable,settings.seed,settings.stages);
+    world.layout=layout;
     if (snapshots && !drawing.composition.divides.empty())
         CheckDividerBypasses(world.Walking({}),drawing.composition,settings.stages,"divider-paved.tsv");
     stage="plan-starts";
@@ -1613,7 +1659,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     stage="plan-economy";
     world.AllocateEconomy(settings.play,std::move(vacant));
     if (snapshots) SaveMapState(settings.stages/"economy.state",ground,mapCells);
-    record(stage,settings.play.ore || settings.play.technology ? "done" : "skipped");
+    record(stage,settings.play.ore || settings.play.technology ||
+        (layout && (!layout->ore.empty() || !layout->tech.empty())) ? "done" : "skipped");
     stage="decorate-landforms";
     if (generateGuides && settings.density) {
         DecorateLandforms(world,settings.wave);
@@ -1724,6 +1771,10 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     record(stage);
     const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-started);
     const bool guiProtocol=settings.progress || !settings.label.empty();
+    if (layout && layout->oreFill && world.excessMineralValue)
+        std::cout<<"ADVISORY layout-mineral-excess="<<world.excessMineralValue<<'\n';
+    if (layout && layout->techFill && settings.play.technology && world.excessFacilities)
+        std::cout<<"ADVISORY layout-tech-excess="<<world.excessFacilities<<'\n';
     if (guiProtocol) std::cout << "OUT " << Utf8(fs::absolute(settings.out)) << '\n';
     progress(100);
     if (guiProtocol) std::cout<<"RESULT ok terrain="<<LayoutName(settings.land)<<" time="<<timeOfDay<<' ';

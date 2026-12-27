@@ -1,4 +1,5 @@
 #include "TerrainSvg.h"
+#include "TerrainRules/ScenarioRules.h"
 #include "TerrainRules/CliffRules.h"
 
 #define NOMINMAX
@@ -81,6 +82,7 @@ struct Layer {
 };
 struct Document {
     bool preview=true;
+    std::optional<GameplayLayout> gameplay;
     int width=0,height=0,players=0;
     std::vector<Layer> layers;
     std::vector<RimEdge> lips;
@@ -118,7 +120,8 @@ Document Load(const std::filesystem::path& file) {
     };
     Document doc;
     std::string group;
-    bool root=false,previewGroup=false;
+    bool root=false,previewGroup=false,hasOptions=false;
+    std::set<std::string> ids;
     std::array<bool,6> bands{};
     XmlNodeType type;
     HRESULT hr;
@@ -143,7 +146,8 @@ Document Load(const std::filesystem::path& file) {
             root=true;
             const auto version=attr(L"data-terrain-version");
             if (!version.empty()) {
-                if (version!="1") Fail("unknown terrain version");
+                if (version=="2") doc.gameplay.emplace();
+                else if (version!="1") Fail("unknown terrain version");
                 doc.preview=false;
                 doc.width=Integer(attr(L"data-width"));
                 doc.height=Integer(attr(L"data-height"));
@@ -197,7 +201,91 @@ Document Load(const std::filesystem::path& file) {
             }
         } else {
             if (depth!=1 || !attr(L"transform").empty()) Fail("expected flat terrain elements");
-            if (name==L"path") {
+            const auto role=attr(L"data-type");
+            if (name==L"metadata" && role=="options" && doc.gameplay) {
+                if (hasOptions) Fail("duplicate options");
+                hasOptions=true;
+                auto& layout=*doc.gameplay;
+                for (auto status=xml->MoveToFirstAttribute();status==S_OK;status=xml->MoveToNextAttribute()) {
+                    const wchar_t* key=nullptr;
+                    if (FAILED(xml->GetLocalName(&key,nullptr))) Fail("invalid option");
+                    auto field=Ascii(key);
+                    if (!field.starts_with("data-") || field=="data-type") continue;
+                    field.erase(0,5);
+                    const auto raw=value();
+                    if (field=="start-fill" || field=="ore-fill" || field=="tech-fill") {
+                        if (raw!="none" && raw!="auto") Fail("expected auto or none for "+field);
+                        if (field=="tech-fill" && raw=="auto") layout.options.try_emplace("tech",1);
+                        (field=="start-fill" ? layout.startFill : field=="ore-fill" ? layout.oreFill : layout.techFill)=raw=="auto";
+                        continue;
+                    }
+                    static const std::set<std::string> parameters{"seed","start-area","terrain-wave","connectivity",
+                        "ore","highways","roads","slopes","veg","surface-density","wetness","tech"};
+                    if (!parameters.contains(field)) Fail("unknown gameplay option "+field);
+                    unsigned n=0;
+                    const auto [end,ec]=std::from_chars(raw.data(),raw.data()+raw.size(),n);
+                    if (ec!=std::errc{} || end!=raw.data()+raw.size() ||
+                        (field=="start-area" ? n<36 || n>4000 : field!="seed" && n>(field=="tech"?1u:100u)))
+                        Fail("invalid option "+field);
+                    layout.options[field]=n;
+                }
+                xml->MoveToElement();
+            } else if (doc.gameplay && (role=="ore" || role=="tech" ||
+                       (role=="start" && (!attr(L"data-player").empty() || !attr(L"data-placement").empty())))) {
+                auto& layout=*doc.gameplay;
+                GameplayObject obj;
+                obj.id=attr(L"id");
+                const auto& id=obj.id;
+                if (id.empty() || id.size()>80 || id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.")!=std::string::npos)
+                    Fail("invalid or missing gameplay id");
+                if (!ids.insert(id).second) Fail("duplicate object "+id);
+                if (ids.size()>512) Fail("too many gameplay objects");
+                for (auto status=xml->MoveToFirstAttribute();status==S_OK;status=xml->MoveToNextAttribute()) {
+                    const wchar_t* key=nullptr;
+                    if (FAILED(xml->GetLocalName(&key,nullptr))) Fail(id+" invalid attribute");
+                    const auto field=Ascii(key);
+                    if (!field.starts_with("data-") || field=="data-type" || field=="data-placement") continue;
+                    if (role=="start" && field=="data-player") continue;
+                    if (role!="start" && field=="data-for") continue;
+                    if (role=="tech" && (field=="data-building" || field=="data-count")) continue;
+                    if (role=="ore" && (field=="data-resource" || field=="data-cells")) continue;
+                    Fail(id+" unsupported attribute "+field);
+                }
+                xml->MoveToElement();
+                obj.exact=name==L"circle";
+                const auto placement=attr(L"data-placement");
+                if (!placement.empty() && placement!=(obj.exact?"exact":"area")) Fail(id+" unsupported placement");
+                if (obj.exact) {
+                    const auto pair=attr(L"cx")+" "+attr(L"cy");
+                    Numbers coords{pair};
+                    obj.sites.push_back(ReadProjectedPoint(coords,doc.width).Cell());
+                    if (!coords.End()) Fail(id+" invalid position");
+                } else if (name==L"path" && role!="start") obj.path=attr(L"d");
+                else Fail(id+" unsupported geometry");
+                obj.owner=attr(L"data-for");
+                if (role=="start") {
+                    obj.player=Integer(attr(L"data-player"));
+                    if (obj.player<1 || obj.player>doc.players || !obj.owner.empty()) Fail(id+" invalid player number");
+                    if (std::ranges::find(layout.starts,obj.player,&GameplayObject::player)!=layout.starts.end())
+                        Fail(id+" duplicate player "+std::to_string(obj.player));
+                    layout.starts.push_back(std::move(obj));
+                } else if (role=="tech") {
+                    obj.building=attr(L"data-building");
+                    if (std::ranges::find(TechTypes,obj.building,&TechType::name)==TechTypes.end()) Fail(id+" unknown building");
+                    if (const auto count=attr(L"data-count"); !count.empty()) obj.count=Integer(count);
+                    if (obj.count<1 || obj.count>64 || (obj.exact && obj.count!=1)) Fail(id+" invalid building count");
+                    layout.tech.push_back(std::move(obj));
+                } else {
+                    const auto resource=attr(L"data-resource");
+                    if (resource!="gems" && resource!="ore") Fail(id+" unknown mineral");
+                    obj.gems=resource=="gems";
+                    if (const auto cells=attr(L"data-cells"); !cells.empty()) {
+                        obj.cells=Integer(cells);
+                        if (obj.cells<2 || obj.cells>65535) Fail(id+" invalid mineral cell count");
+                    }
+                    layout.ore.push_back(std::move(obj));
+                }
+            } else if (name==L"path") {
                 const auto kind=attr(L"data-type");
                 if (kind!="water" && kind!="land") Fail("expected land or water path");
                 const int tier=Integer(attr(L"data-level"));
@@ -711,7 +799,7 @@ void LinkReaches(const MapDomain& map,WaterPlan& water,std::span<const RimEdge> 
 } // namespace
 
 TerrainDesign ReadTerrainSvg(const std::filesystem::path& file,const std::filesystem::path& stages) {
-    const auto doc=Load(file);
+    auto doc=Load(file);
     const MapDomain map(doc.width,doc.height);
     auto faces=Overlay(doc,map);
     RecoverLevels(faces,doc,map);
@@ -760,6 +848,41 @@ TerrainDesign ReadTerrainSvg(const std::filesystem::path& file,const std::filesy
     if (!water.regions.empty() && water.shores.empty()) Fail("water covers the whole map");
     water.target=water.area;
     result.water=std::move(water);
+    if (doc.gameplay) {
+        auto& layout=*doc.gameplay;
+        std::size_t budget=2000000,remaining=2000000;
+        std::map<Point,std::string> pinned;
+        for (auto* objects:{&layout.starts,&layout.ore,&layout.tech}) for (auto& obj:*objects) {
+            if (!obj.owner.empty()) {
+                const auto owner=std::ranges::find(layout.starts,obj.owner,&GameplayObject::id);
+                if (owner==layout.starts.end()) Fail(obj.id+" unknown player reference "+obj.owner);
+                obj.player=owner->player;
+            }
+            if (obj.exact) {
+                const auto p=obj.sites.front();
+                const auto claim=[&](Point cell) {
+                    if (!map.Contains(cell)) Fail(obj.id+" outside map"+At(cell));
+                    if (owners[map.Index(cell)]) Fail(obj.id+" on water"+At(cell));
+                    const auto [it,added]=pinned.emplace(cell,obj.id);
+                    if (!added) Fail(obj.id+" overlaps "+it->second+At(cell));
+                };
+                if (obj.building.empty()) claim(p);
+                else for (auto cell:std::ranges::find(TechTypes,obj.building,&TechType::name)->Foundation(p)) claim(cell);
+            } else {
+                Rows rows;
+                try { rows=PolygonRows(map,{obj.path},budget,1); }
+                catch (const std::exception& e) { Fail(obj.id+" "+e.what()); }
+                for (auto row:rows) for (int x=row.first;x<row.past;++x) {
+                    if (!remaining--) Fail("gameplay area too large");
+                    obj.sites.push_back({x,row.y});
+                }
+                if (obj.sites.empty()) Fail(obj.id+" empty area");
+                if (std::ranges::all_of(obj.sites,[&](Point p){return owners[map.Index(p)]!=0;}))
+                    Fail(obj.id+" on water"+At(obj.sites.front()));
+            }
+        }
+        result.sketch.gameplay=std::move(doc.gameplay);
+    }
     for (const auto& ramp : doc.ramps) {
         if (!map.Contains(ramp.target)) Fail("ramp outside map"+At(ramp.target));
         for (auto p:ramp.arc)
@@ -798,6 +921,7 @@ TerrainDesign ReadTerrainSvg(const std::filesystem::path& file,const std::filesy
         }
         if (!map.Contains(p)) Fail("start outside map"+At(p));
         result.starts.push_back(p);
+        if (result.sketch.gameplay) result.sketch.gameplay->hints.push_back(p);
     }
     return result;
 }
@@ -808,10 +932,22 @@ void WriteTerrainSvg(const std::filesystem::path& file,const HeightField& map,
     std::ofstream out(file);
     out.exceptions(std::ios::badbit|std::ios::failbit);
     const int w=map.Width(),h=map.Height();
-    out<<"<svg xmlns=\"http://www.w3.org/2000/svg\" data-terrain-version=\"1\" data-width=\""<<w
+    const auto* layout=sketch && sketch->gameplay ? &*sketch->gameplay : nullptr;
+    out<<"<svg xmlns=\"http://www.w3.org/2000/svg\" data-terrain-version=\""<<(layout?2:1)<<"\" data-width=\""<<w
        <<"\" data-height=\""<<h<<"\" data-players=\""<<seats.size()<<"\""
        <<" viewBox=\"0 0 "<<2*w<<" "<<2*h<<"\">\n"
        <<"<rect data-type=\"background\" width=\"100%\" height=\"100%\" fill=\""<<palette[1]<<"\"/>\n";
+    if (layout) {
+        out<<"<metadata data-type=\"options\"";
+        for (const auto& [key,value]:layout->options) out<<" data-"<<key<<"=\""<<value<<'"';
+        out<<" data-start-fill=\""<<(layout->startFill?"auto":"none")<<"\" data-ore-fill=\""
+           <<(layout->oreFill?"auto":"none")<<'"';
+        // Omitted tech options inherit the CLI default. Writing an explicit
+        // auto flag in that case would enable technology on the next import.
+        if (!layout->techFill || layout->options.contains("tech"))
+            out<<" data-tech-fill=\""<<(layout->techFill?"auto":"none")<<'"';
+        out<<"/>\n";
+    }
     auto paint=[&](std::span<const Contour> rims,int level,bool wet) {
         if (level<0 || level>16 || level%4) Fail("cannot export non-tiered elevation");
         if (rims.empty()) return;
@@ -862,8 +998,26 @@ void WriteTerrainSvg(const std::filesystem::path& file,const HeightField& map,
             out<<" cx=\""<<x-y+w<<"\" cy=\""<<x+y-w-.5<<"\" r=\"2\" fill=\"#ffbc67\"/>\n";
         }
     }
-    for (const auto& seat:seats) {
-        const auto [x,y]=seat.target;
+    if (layout) {
+        for (const auto* group:{&layout->starts,&layout->ore,&layout->tech}) for (const auto& item:*group) {
+            out<<(item.exact?"<circle":"<path")<<" id=\""<<item.id<<"\" data-type=\"";
+            if (group==&layout->starts) out<<"start\" data-player=\""<<item.player<<"\" fill=\"#193955\"";
+            if (group==&layout->tech) out<<"tech\" data-building=\""<<item.building<<"\" data-count=\""<<item.count<<"\" fill=\"#a74825\"";
+            if (group==&layout->ore) {
+                out<<"ore\" data-resource=\""<<(item.gems?"gems":"ore")<<"\" fill=\""<<(item.gems?"#923490":"#bd8418")<<'"';
+                if (item.cells) out<<" data-cells=\""<<item.cells<<'"';
+            }
+            if (!item.owner.empty()) out<<" data-for=\""<<item.owner<<'"';
+            if (item.exact) {
+                const auto [x,y]=item.sites.front();
+                out<<" data-placement=\"exact\" cx=\""<<x-y+w<<"\" cy=\""<<x+y-w-.5<<"\" r=\"3\"";
+            } else out<<" fill-rule=\"evenodd\" fill-opacity=\".4\" d=\""<<item.path<<'"';
+            out<<"/>\n";
+        }
+    }
+    // Auto-generated seats must not become authored hints on a v2 round-trip.
+    for (std::size_t i=0;i<seats.size() && (!layout || layout->hints.size()==seats.size());++i) {
+        const auto [x,y]=layout ? layout->hints[i] : seats[i].target;
         out<<"<circle data-type=\"start\" data-x=\""<<x<<"\" data-y=\""<<y<<"\" cx=\""<<x-y+w
            <<"\" cy=\""<<x+y-w-.5<<"\" r=\"2\" fill=\"white\" stroke=\"#142739\"/>\n";
     }

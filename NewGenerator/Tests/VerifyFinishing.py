@@ -385,6 +385,7 @@ def verify_tech(d, src, actual, objects, overlays, claimed):
         else:
             require(p not in structures, f"duplicate structure at {p}")
             structures[p] = name[1]
+    authored = layout_tech(d)
     access,unique = [],defaultdict(int)
     common = set()
     offshore = {}
@@ -397,7 +398,7 @@ def verify_tech(d, src, actual, objects, overlays, claimed):
         w,h,score = types[t]
         require(structures.pop(p,None)==t and tuple(int(r[k]) for k in ("width","height","score"))==(w,h,score),
                 f"incorrect YRM foundation {t} at {p}")
-        if t not in ("CAOILD","CAPOWR"):
+        if (t,p) not in authored and t not in ("CAOILD","CAPOWR"):
             require(not unique[t]&(mask or 1), f"repeated exclusive type {t}")
             unique[t] |= mask or 1
             if not int(r.get("island",0)) and mask.bit_count()>1:
@@ -477,12 +478,50 @@ def verify_tech(d, src, actual, objects, overlays, claimed):
     return access
 
 
+def layout_fields(d, prices):
+    """Match explicit parcels to independently decoded cells, not random grant quotas."""
+    entries = [r for r in rows(d, "layout-economy") if r["kind"] in ("gems", "ore")]
+    if not entries:
+        return {}
+    deposits = defaultdict(list)
+    anchors = {}
+    for r in rows(d, "minerals"):
+        deposits[r["field"]].append(r)
+        anchors[point(r)] = r["field"]
+    result = {}
+    for obj in entries:
+        f = anchors.get(point(obj))
+        require(f in prices and f not in result and int(obj["cells"]) == len(deposits[f])
+                and int(obj["value"]) == prices[f] and all(r["kind"] == obj["kind"] for r in deposits[f]),
+                f"invalid authored mineral parcel {obj}")
+        result[f] = obj
+    return result
+
+
+def layout_tech(d):
+    authored = {(r["kind"],point(r)): r for r in rows(d,"layout-economy") if r["kind"] not in ("ore","gems")}
+    native = {(r["type"],point(r)): r for r in rows(d,"technology")}
+    for key,obj in authored.items():
+        require(key in native and int(obj["cells"]) == int(native[key]["width"])*int(native[key]["height"])
+                and int(obj["value"]) == int(native[key]["score"]), f"invalid authored foundation {obj}")
+    return authored
+
+
 def check_technology_budget(d, bases, scores):
     """Cross-check the planner's award log against verified YRM foundations."""
     budget = rows(d, "technology-budget")
     tech = rows(d, "technology")
+    fixed = layout_tech(d)
+    if fixed:
+        grant = rows(d, "layout-technology-budget")
+        if grant:
+            row, = grant
+            require(len(tech) == max(len(fixed),int(row["target"])) == len(fixed)+int(row["automatic"])
+                    and len(fixed) == int(row["requested"]), "technology credit mismatch")
+        else:
+            require(len(tech) == len(fixed), "unreported automatic technology")
     if not budget:
-        require(not (bases and tech and (d/"starting-shelves.tsv").exists()),
+        require(not (bases and len(tech)>len(fixed) and (d/"starting-shelves.tsv").exists()),
                 "missing technology award log")
         return
     require(len(budget)==len(bases), "missing technology budget per player")
@@ -675,6 +714,8 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, actual, jo
         if row["kind"]!="pillar":
             locations[row["field"]].add(point(row))
             records[row["field"]]=row
+    explicit = layout_fields(d,prices)
+    fixed = layout_tech(d)
     claims = rows(d,"resource-rights")
     require(len(claims)==len(prices)==len(locations), "incomplete resource ledger")
     planned = []
@@ -684,6 +725,10 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, actual, jo
         count, category, value = mask.bit_count(), r["award"], int(r["value"])
         require(0<=mask<1<<n and value==prices[f] and int(r["island"])==int(records[f]["island"]),
                 f"wrong award for field {f}")
+        if category=="neutral" and f in explicit:
+            require(not mask and not int(explicit[f]["player"]) and
+                    all(any(p in travel for travel in distances) for p in locations[f]), "unreachable authored mine")
+            continue
         if category=="public":
             require(n>1 and not mask and not int(r["island"]) and not int(records[f]["home"])
                     and len(locations[f])>=4, "invalid public deposit")
@@ -720,8 +765,9 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, actual, jo
         raw = sum(prices.values())
         home = sum(homes)
         public = sum(prices[r['field']] for r in bonus)
+        public += sum(prices[f] for f,r in explicit.items() if not int(r["player"]))
         offshore = sum(prices[r['field']] for r in claims if r['award']=='offshore')
-        require(raw-home == sum(wild)+public+offshore and 3*home <= 5*(raw-home) <= 10*home,
+        require(raw-home == sum(wild)+public+offshore and (explicit or 3*home <= 5*(raw-home) <= 10*home),
                 f'physical home {home}, outside {raw-home} (including {public} public, {offshore} offshore)')
         require(tuple(map(int, physical.values())) ==
                 (n, home, sum(wild), public, offshore, raw-home, (3*home+4)//5, 2*home),
@@ -775,6 +821,11 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, actual, jo
         for a in interested:
             scores[a]+=int(r["score"])*840//len(interested)
     for mask,t,points,value in facilities:
+        if not mask and fixed:
+            require(any((t,point(r)) in fixed and (int(r["entry-x"]),int(r["entry-y"])) in points
+                        for r in rows(d,"technology")) and any(points.intersection(dist) for dist in distances),
+                    f"unreachable authored building {points}")
+            continue
         require(0<mask<1<<n, f"unknown tech owners at {points}")
         costs = [min(distances[a].get(p,sys.maxsize) for p in points) for a in range(n) if mask&(1<<a)]
         require(max(costs)<sys.maxsize and max(costs)-min(costs)<=8,
@@ -787,7 +838,7 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, actual, jo
                     counts[teams[a]] += 1
                 credited.add(teams[a])
                 scores[a] += value*840//mask.bit_count()
-    require(len(set(counts.values()))<=1, f"unequal team quotas {counts}")
+    require(fixed or len(set(counts.values()))<=1, f"unequal team quotas {counts}")
     for mask,kind,points,_ in planned:
         for a in range(n):
             if mask & (1<<a):
@@ -807,7 +858,7 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, actual, jo
     totals = rows(d,"resource-totals")
     require(len(totals)==n, "missing player totals")
     budget = rows(d,"mineral-budget") if (d/"mineral-budget.tsv").exists() else []
-    if any(homes):
+    if any(homes) and not explicit:
         require(len(budget)==1, "missing mineral budget")
         target = {k:int(v) for k,v in budget[0].items()}
         require(target["min"]*10==9*target["nominal"] and target["max"]*10==11*target["nominal"]
@@ -820,8 +871,8 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, actual, jo
                 and 60<=target["percent"]<=200, "mineral budget disagrees with decoded deposits")
     for a,r in enumerate(totals):
         require((homes[a],wild[a],plots[a],scores[a])==tuple(int(r[k]) for k in ("base","wild","fields","tech-score-840"))
-                and homes[a]==homes[0] and wild[a]==wild[0] and scores[a]==scores[0]
-                and plots[a]<=4 and 3*homes[a]<=5*wild[a]<=10*homes[a],
+                and (fixed or scores[a]==scores[0]) and plots[a]<=4
+                and (explicit or (homes[a]==homes[0] and wild[a]==wild[0] and 3*homes[a]<=5*wild[a]<=10*homes[a])),
                 f"imbalanced player {a} in YRM")
 
 
@@ -830,9 +881,19 @@ def verify_home_offers(d, prices):
     if not (d / "mineral-offers.tsv").is_file():
         return  # Frozen layouts that predate the price book.
     offers = [r for r in rows(d, "mineral-offers") if int(r["home"]) and int(r["price"])]
+    # Automatic offers precede the debit for authored minerals. Check
+    # the revised price, native cell counts and final field numbering.
+    fixed = layout_fields(d, prices)
+    updated = {r["original"]:r for r in rows(d, "layout-mineral-offers")}
+    if updated:
+        for offer in offers:
+            change = updated[offer["field"]]
+            require(0 <= int(change["price"]) <= int(offer["price"]), "credit increased an automatic offer")
+            offer.update({k:change[k] for k in ("field","price","deposits","pillars")})
+        offers = [r for r in offers if int(r["price"])]
     lots = defaultdict(list)
     for cell in rows(d, "minerals"):
-        if int(cell["home"]):
+        if int(cell["home"]) and cell["field"] not in fixed:
             lots[cell["field"]].append(cell)
     require(len(lots) == len(offers) and set(lots) == {r["field"] for r in offers},
             "missing or duplicate opening lot in mineral offers")
@@ -1016,7 +1077,8 @@ def verify(d, ini, tiles, artifact, *, joined=False):
         gold = sum(25*data for tile,data in overlays.values() if 102<=tile<=121)
         gems = sum(50*data for tile,data in overlays.values() if 27<=tile<=38)
         mix, = rows(d,"mineral-mix")
-        require(gold+gems==sum(prices.values()) and 4*gems<=7*gold and
+        authored = layout_fields(d,prices)
+        require(gold+gems==sum(prices.values()) and (authored or 4*gems<=7*gold) and
                 (gold,gems,7*gold//4)==tuple(int(mix[k]) for k in ("gold","gems","gem-limit")),
                 f"YRM gem/gold ratio or physical totals disagree {gems}/{gold}")
     verify_home_offers(d, prices)

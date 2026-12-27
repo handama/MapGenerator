@@ -1,4 +1,5 @@
 import {
+  baseOptions, buildings, gameplay, gameColor, snapSite, freePlayers, nextId,
   colors, fillOf, materials, maxLevel, clamp, linkedImageSize, cellCenter, mapCell, snapEdge,
   waterFlows, roadType, roadPoints, spacedHighway, highwayStroke, trailStroke, trailContact, trailPenPoint, roadLinks,
   followRoad, moveHighwayNode, moveHighway, cliffAt, centeredRamp, rampLoop, rampSize, rampStroke, rampDrag, applyRamp, pathData, layer, kindOf,
@@ -89,6 +90,8 @@ const featureLabels={ramp:'坡口',highway:'公路',trail:'小路'};
 const drawing=()=>tool==='brush'||tool==='pen';
 function editHint() {
   if(!drawing()) return hints[tool];
+  if(gameplay(kind)) return gameDefaults[kind].exact?'单击放置，自动吸附地图格。按 V 拖动位置。':
+    tool==='brush'?'拖动圈选范围，松开自动闭合。':'逐点圈选范围，回车或点击首点闭合。';
   if(kind==='ramp') return '沿陆崖拖动，松开定下另一端。绕回起点可铺满整圈。按 V 可调整两端。';
   if(kind==='highway') return tool==='brush'?'拖动画公路，松开保留主要直角。两端可吸附到公路，也可画出图框。':
     '沿格线画公路，可画出图框。吸附后双击或回车接入，继续画可穿过路口。';
@@ -117,16 +120,14 @@ function releaseImages() {
   }
 }
 const templates={
-  west:['西湾丘陵',160,124],waterfall:['台地与上下游水面',160,124],
+  gameplay:['1 对 7 守城',160,124],west:['西湾丘陵',160,124],waterfall:['台地与上下游水面',160,124],
   valley:['河谷弯道与坡口',210,162],river:['双级瀑布与路网',200,200],islands:['群岛水崖',200,200]
 };
-const baseOptions={seed:101,'start-area':800,'terrain-wave':50,connectivity:35,ore:40,
-  highways:0,roads:0,slopes:50,veg:50,'surface-density':45,wetness:50,tech:0};
 const roadOptions={...baseOptions,connectivity:80,highways:100,roads:58,slopes:92,
   veg:100,'surface-density':62,wetness:89,'terrain-wave':23,ore:50,tech:1};
 function applyOptions(values) {
   for(const [name,value] of Object.entries(values)) {
-    if(name==='tech') $('tech').checked=!!value;
+    if(name==='tech') doc.fill={...doc.fill,tech:!!value};
     else $(name).value=value;
   }
   refreshRanges();
@@ -151,27 +152,109 @@ function remember(frame=checkpoint()) {
 }
 function replace(next,preset=null) {
   remember(checkpoint(!!preset));
-  if(preset) applyOptions(preset);
-  doc=next;ref=null;draft=[];selected=-1;vertex=null;
+  doc=next;
+  if(preset) {
+    const tech=next.fill?.tech!==false&&(next.options?.tech??next.fill?.tech??preset.tech);
+    applyOptions({...preset,...next.options,tech:+tech});
+  }
+  ref=null;draft=[];selected=-1;vertex=null;
   setTool('select');fit();
 }
 function travel(from,to) {
   if(!from.length||trace||working) return;
   const frame=from.pop();
   to.push(checkpoint(!!frame.params));
+  doc=frame.doc;
   if(frame.params) applyOptions(frame.params);
-  doc=frame.doc;ref=frame.ref;selected=-1;vertex=null;draft=[];
+  ref=frame.ref;selected=-1;vertex=null;draft=[];
   invalidate();fit();
   status('当前设计稿为「'+doc.name+'」，可继续编辑或重新生成。');
 }
 
+const gameDefaults={
+  start:{exact:true,player:null},ore:{exact:false,resource:'ore',cells:null,owner:''},
+  tech:{exact:true,building:'CAOILD',count:1,owner:''}
+};
+const gameNames={start:'出生点',ore:'矿区',tech:'科技建筑'};
+for(const [id,label] of Object.entries(buildings)) $('building').add(new Option(label,id));
+for(const b of all('#gameTools button')) b.onclick=()=>{
+  draft=[];hover=null;vertex=null;kind=b.dataset.kind;
+  gameDefaults.start.player=null;
+  setTool(tool==='brush'?'brush':'pen');
+};
+for(const [id,type] of [['startFill','start'],['oreFill','ore'],['tech','tech']]) {
+  $(id).onchange=()=>{
+    const value=$(id).checked;
+    remember();doc.fill={...doc.fill,[type]:value};draw();
+  };
+}
+function gameControls(shape) {
+  const free=freePlayers(doc);
+  $('startFill').checked=doc.fill?.start!==false;
+  $('oreFill').checked=doc.fill?.ore!==false;
+  $('tech').checked=doc.fill?.tech??false;
+  $('remaining').textContent='已固定 '+(doc.players-free.length)+' / '+doc.players+' 人';
+  const type=shape?.type??(drawing()?kind:null);
+  $('properties').hidden=!gameplay(type);
+  if(!gameplay(type)) return;
+  const value=shape??gameDefaults[type];
+  $('objectName').hidden=!shape;
+  if(shape) $('objectName').textContent=gameNames[type]+' · '+shape.id+
+    (shape.exact?' · 格 ('+mapCell(shape.rings[0][0],doc.w).join(', ')+')':' · 圈选');
+  const visible={player:type==='start',placement:type!=='start'&&!shape,
+    building:type==='tech',count:type==='tech'&&!value.exact,
+    resource:type==='ore',cells:type==='ore',owner:type!=='start'};
+  if(type==='start') {
+    const ids=shape?Array.from({length:doc.players},(_,i)=>i+1):free;
+    $('player').replaceChildren(...ids.map(n=>new Option(n+' 号'+
+      (shape&&n!==value.player&&!free.includes(n)?' · 交换':''),n)));
+    if(!ids.length) $('player').add(new Option('无空闲编号',''));
+    if(!shape&&!free.includes(value.player)) value.player=free[0]??null;
+  }
+  if(visible.owner) {
+    const ore=type==='ore';
+    $('owner').parentElement.firstChild.textContent=ore?'计入':'服务玩家';
+    const starts=doc.shapes.filter(s=>s.type==='start');
+    $('owner').replaceChildren(new Option(ore?'公共矿':'不限',''),
+      ...starts.map(s=>new Option(s.player+(ore?' 号起始矿':' 号'),s.id)));
+    if(!shape&&!starts.some(s=>s.id===value.owner)) value.owner='';
+  }
+  for(const [id,show] of Object.entries(visible)) {
+    $(id).parentElement.hidden=!show;
+    if(show) $(id).value=id==='placement'?(value.exact?'exact':'area'):value[id]??'';
+  }
+}
+for(const input of all('#properties input,#properties select')) input.onchange=()=>{
+  const shape=doc.shapes[selected],target=shape??gameDefaults[kind],key=input.id;
+  if(!input.validity.valid) {input.reportValidity();controls();return;}
+  if(key==='placement') {
+    target.exact=input.value==='exact';draft=[];hover=null;draw();return;
+  }
+  const value=['player','cells','count'].includes(key)?(+input.value||null):input.value;
+  if(shape) {
+    remember();
+    if(key==='player') {
+      const other=doc.shapes.find(s=>s.player===value);
+      if(other) other.player=shape.player;
+    }
+  }
+  target[key]=value;draw();
+};
+function addGameObject(ring) {
+  if(doc.shapes.filter(s=>gameplay(s.type)).length>=512) return notify('玩法对象不能超过 512 个。');
+  const shape={...gameDefaults[kind],id:nextId(doc,kind),type:kind,rings:[ring]};
+  if(kind==='start'&&!shape.player) return notify('没有空闲编号，请增加玩家人数或移动已有出生点。');
+  if(kind==='tech'&&shape.exact) shape.count=1;
+  remember();selected=doc.shapes.push(shape)-1;setTool('select');
+}
 function controls() {
   const shape=doc.shapes[selected],editing=view==='edit'&&!trace&&!working;
   $('name').textContent=doc.name;$('name').title=doc.name;
   $('size').textContent=doc.w+' × '+doc.h;
   $('players').value=doc.players;
-  $('nShapes').textContent=doc.shapes.length+' 个对象';
-  $('selection').hidden=!shape;
+  gameControls(shape);
+  $('nShapes').textContent=doc.shapes.filter(s=>!gameplay(s.type)).length+' 个对象';
+  $('selection').hidden=!shape||gameplay(shape.type);
   $('lower').hidden=$('raise').hidden=$('copy').hidden=!!shape?.type;
   $('simplify').hidden=shape?.type==='ramp'||shape?.type==='highway';
   const ramp=shape?.type==='ramp';
@@ -202,7 +285,7 @@ function controls() {
     b.classList.toggle('active',b.dataset.tool===tool && editing);
     b.disabled=!!trace||working;
   }
-  for(const b of all('[data-kind]')) b.classList.toggle('active',b.dataset.kind===String(kind));
+  for(const b of all('[data-kind]')) b.classList.toggle('active',b.dataset.kind===String(kind)&&(!gameplay(kind)||drawing()||selected>=0));
   for(const b of all('[data-view]')) {
     b.classList.toggle('active',view===b.dataset.view);
     b.disabled=working || (b.dataset.view!=='edit'&&(!!trace||!preview?.[b.dataset.view]));
@@ -262,6 +345,7 @@ function draw() {
   $('slopesInk').replaceChildren();
   $('stamps').replaceChildren();
   for(const [i,shape] of doc.shapes.entries()) {
+    if(gameplay(shape.type)) continue;
     if(shape.type) {featureMark($(roadType(shape.type)?'roadInk':'stamps'),shape,i);continue;}
     svg('path',{d:pathData(shape.rings),fill:fillOf(shape),'fill-rule':'evenodd',
       'data-index':i,class:i===selected?'focus':''},$('areas'));
@@ -269,10 +353,26 @@ function draw() {
   drawFlow();
   $('marks').replaceChildren();
   for(const [i,start] of doc.starts.entries()) {
+    if(doc.shapes.some(s=>s.player===i+1)) continue;
     const [x,y]=cellCenter(start,doc.w);
     svg('circle',{cx:x,cy:y,r:4.5,fill:'#172831',stroke:'white','stroke-width':.6,
       'data-start':i,'pointer-events':tool==='select'?'all':'none',cursor:'move'},$('marks'));
     svg('text',{x,y:y+1.65,fill:'white','font-size':4.8,'text-anchor':'middle'},$('marks')).textContent=i+1;
+  }
+  for(const exact of [false,true]) for(const [i,s] of doc.shapes.entries()) {
+    if(!gameplay(s.type)||s.exact!==exact) continue;
+    const color=gameColor(s),attrs={'data-index':i,'pointer-events':'all',cursor:'move',
+      fill:color,stroke:selected===i?'white':exact?'#e6ffed':color,
+      'stroke-width':selected===i?3:1.5,'vector-effect':'non-scaling-stroke'};
+    if(!exact) {
+      svg('path',{...attrs,d:pathData(s.rings),'fill-rule':'evenodd','fill-opacity':.4,
+        'stroke-dasharray':'6 3'},$('marks'));
+      continue;
+    }
+    const [x,y]=s.rings[0][0];
+    svg('circle',{...attrs,cx:x,cy:y,r:4.5},$('marks'));
+    svg('text',{x,y:y+1.65,fill:'white','font-size':4.8,'text-anchor':'middle'},$('marks'))
+      .textContent=s.player??(s.type==='tech'?buildings[s.building][0]:s.resource==='gems'?'宝':'矿');
   }
   handles();
 }
@@ -289,7 +389,7 @@ function handles() {
     for(const [color,width] of [['#fff',5],['#ce381f',3]])
       svg('circle',{cx:problem[0],cy:problem[1],r:12/unit,fill:'none',stroke:color,'stroke-width':width/unit},$('problem'));
   }
-  if(tool==='node'&&selected>=0&&doc.shapes[selected].type!=='ramp') {
+  if(tool==='node'&&selected>=0&&doc.shapes[selected].type!=='ramp'&&!doc.shapes[selected].exact) {
     const shape=doc.shapes[selected];
     // Dense imported coastlines remain editable without a wall of handles.
     for(const [ri,ring] of shape.rings.entries()) {
@@ -334,7 +434,7 @@ function handles() {
     const points=projected?.points??path;
     if(roadType(kind)) featureMark(group,{type:kind,rings:[points]});
     else svg('polyline',{points:points.map(p=>p.join(',')).join(' '),stroke:'#fff','stroke-width':2/unit,
-      'stroke-linejoin':'round',fill:kind===0?fillOf({water:true,level:strokeLevel}):colors[kind],'fill-opacity':.6},group);
+      'stroke-linejoin':'round',fill:kind===0?fillOf({water:true,level:strokeLevel}):gameplay(kind)?gameColor({type:kind,...gameDefaults[kind]}):colors[kind],'fill-opacity':.6},group);
     for(const [x,y] of kind==='highway'?points:tool==='brush'?points.slice(0,1):points.slice(0,draft.length))
       svg('circle',{cx:x,cy:y,r:4/unit,fill:'white',stroke:'#23404c','stroke-width':1/unit},group);
     if(projected?.startHost) showContact(points[0],projected.startHost);
@@ -351,12 +451,12 @@ const inside=([x,y])=>x>=0&&x<=doc.w*2&&y>=0&&y<=doc.h*2;
 function nearest(p,edge=false) {
   const shape=doc.shapes[selected];
   let best=(10/unit)**2,match=null;
-  if(shape&&shape.type!=='ramp') shape.rings.forEach((ring,ri)=>{
+  if(shape&&!shape.exact&&shape.type!=='ramp') shape.rings.forEach((ring,ri)=>{
     const positions=edge&&roadType(shape.type)?roadPoints(shape):ring;
     let anchor=0;
     positions.forEach((a,i)=>{
       if(a===ring[anchor+1]) anchor++;
-      if(edge&&shape.type&&i+1===positions.length) return;
+      if(edge&&roadType(shape.type)&&i+1===positions.length) return;
       const d=edge?segmentDistance2(p,a,positions[(i+1)%positions.length]):distance2(p,a);
       if(d<best) {best=d;match=[ri,positions===ring?i:anchor];}
     });
@@ -445,6 +545,7 @@ function finish() {
     if(tool==='brush') cancel();
     return notify('公路每段至少留 6 格，请拉开端点或拐点。');
   }
+  if(gameplay(kind)) return addGameObject(ring);
   const shape=road?{type:kind,rings:[ring]}:layer(kind,[ring]);
   if(shape.water) shape.level=strokeLevel;
   remember();doc.shapes.push(shape);
@@ -466,7 +567,7 @@ function removeSelected() {
   const shape=doc.shapes[selected];
   if(tool==='node'&&!vertex&&shape.type!=='ramp') return;
   if(vertex&&roadType(shape.type)&&shape.rings[0].length<=2) return notify('道路至少需要两个节点。按 V 选择整条道路可删除。');
-  if(vertex && !shape.type && shape.rings[vertex[0]].length<=3 && shape.rings.length===1)
+  if(vertex && !roadType(shape.type) && shape.rings[vertex[0]].length<=3 && shape.rings.length===1)
     return notify('闭合区域至少需要三个节点，切换选择工具可删除整个区域。');
   if(vertex) {
     const [r,i]=vertex;
@@ -478,10 +579,16 @@ function removeSelected() {
     }
     remember();
     if(path) shape.rings[r]=path;
-    else if(!shape.type&&shape.rings[r].length===3) shape.rings.splice(r,1);
+    else if(!roadType(shape.type)&&shape.rings[r].length===3) shape.rings.splice(r,1);
     else shape.rings[r].splice(i,1);
     vertex=null;
-  } else {remember();doc.shapes.splice(selected,1);selected=-1;}
+  } else {
+    remember();
+    if(shape.type==='start') for(const s of doc.shapes) if(s.owner===shape.id) {
+      s.owner='';notify('关联对象已解除玩家指定。');
+    }
+    doc.shapes.splice(selected,1);selected=-1;
+  }
   draw();
 }
 function reorder(offset) {
@@ -518,6 +625,11 @@ viewport.onpointerdown=e=>{
   if(trace) return;
   const p=pointer(e);
   if(drawing()) {
+    if(gameplay(kind)&&gameDefaults[kind].exact) {
+      const site=snapSite(p,doc);
+      if(!site) return notify('请单击地图内的格子。');
+      return addGameObject([site]);
+    }
     if(kind==='ramp') {
       const q=rampPoint(p);
       if(!q) return notify('请点在相差一级的陆地崖线上，避开水岸。');
@@ -560,7 +672,7 @@ viewport.onpointerdown=e=>{
         } else edgeTap={shape,ri,i,p,time:e.timeStamp};
       }
     }
-    if(vertex||tool==='select'||shape.type==='ramp') {
+    if(vertex||tool==='select'||shape.type==='ramp'||shape.exact) {
       drag={type:vertex?'node':'shape',start:p,before:checkpoint()};
       if(roadType(shape.type)) drag.links=roadLinks(doc,selected);
       if(shape.type==='ramp'&&shape.arc&&e.target.dataset.end!=null) {
@@ -610,6 +722,12 @@ viewport.onpointermove=e=>{
     return;
   }
   const shape=doc.shapes[selected];
+  if(shape.exact) {
+    const origin=drag.before.doc.shapes[selected].rings[0][0];
+    const site=snapSite(p.map((v,i)=>origin[i]+v-drag.start[i]),doc);
+    if(site) {shape.rings=[[site]];drag.changed=true;draw();}
+    return;
+  }
   if(shape.type==='ramp') {
     if(drag.fixed) {
       const result=drag.resize?.(p,Infinity,8/unit);
@@ -656,6 +774,7 @@ viewport.onpointermove=e=>{
   }
   $('flow').replaceChildren();
   if(shape.type==='trail') {followRoad(doc,drag.links,shape);draw();return;}
+  if(gameplay(shape.type)) {draw();return;}
   $('areas').querySelector('[data-index="'+selected+'"]').setAttribute('d',pathData(shape.rings));handles();
 };
 viewport.onpointerup=e=>{
@@ -763,6 +882,9 @@ $('waterLevel').onchange=()=>{
 $('clearStarts').onclick=()=>{remember();doc.starts=[];draw();};
 $('players').onchange=()=>{
   const before=checkpoint();
+  if(doc.shapes.some(s=>s.player>+$('players').value)) {
+    controls();return notify('请先删除或改号超出人数的固定出生点。');
+  }
   doc.players=+$('players').value;doc.starts=[];
   remember(before);draw();
 };
@@ -770,7 +892,7 @@ $('roll').onclick=()=>{
   $('seed').value=crypto.getRandomValues(new Uint32Array(1))[0];invalidate();controls();
 };
 $('opacity').addEventListener('input',draw);
-for(const input of all('#editPanel input:not(#opacity):not(.outputPanel input):not(#rampWidth)')) input.addEventListener('input',invalidate);
+for(const input of all('#editPanel input:not(#properties input):not(#fills input):not(#opacity):not(.outputPanel input):not(#rampWidth)')) input.addEventListener('input',invalidate);
 window.addEventListener('keydown',e=>{
   if(drag&&e.key==='Escape') {cancel();return;}
   if(working||trace||drag||document.querySelector('dialog[open]')||e.target.closest('input,select,textarea')) return;
@@ -810,7 +932,7 @@ async function api(action,body) {
 }
 function options() {
   const values={};
-  for(const input of all('#editPanel input[type=number]:not(#rampWidth),#basicSliders input,#extraSliders input')) {
+  for(const input of all('#seed,#start-area,#basicSliders input,#extraSliders input')) {
     if(!input.value||!input.reportValidity()) throw Error('请检查地图参数。');
     values[input.id]=Number(input.value);
   }
@@ -867,8 +989,18 @@ function reportError(message) {
   // Prefer the conflicting cell when the planning detail supplies one.
   const locations=Array.from(message.matchAll(/\bat \((\d+),\s*(\d+)\)/g));
   const match=message.includes('no landing space for drawn ramp')?locations.at(-1):locations[0];
-  const title=explain(message);
+  const objects=new Map(doc.shapes.filter(s=>s.id).map(s=>[s.id,s]));
+  const object=message.split(/[^\w.-]+/).map(token=>objects.get(token)).find(Boolean);
+  const reason=message.includes('on water')?' 位于水面，请移到陆地。':
+    message.includes('overlaps')?' 与其他指定对象重叠，请移开。':
+    message.includes('empty area')?' 范围内没有可用格，请扩大范围。':' 无法放置，请检查位置和可用空间。';
+  const title=object?gameNames[object.type]+' '+object.id+reason:explain(message);
   let where='';
+  if(object) {
+    selected=doc.shapes.indexOf(object);kind=object.type;vertex=null;
+    problem=object.rings[0][0];$('locate').hidden=false;
+    setTool('select');
+  }
   if(match) {
     const at=[+match[1],+match[2]],position=cellCenter(at,doc.w);
     if(inside(position)) {
@@ -893,7 +1025,7 @@ $('locate').onclick=()=>{
 // control starts a new pair. Preview-only runs never displace a map.
 let comparisonKey='',comparisons=[];
 function saveComparison(result,design,opts,render) {
-  const key=JSON.stringify({...opts,seed:undefined,...render})+design;
+  const key=JSON.stringify({...opts,seed:undefined,...render})+design.replace(/ data-seed="\d+"/,'');
   if(key!==comparisonKey) comparisons=[];
   comparisonKey=key;
   comparisons=comparisons.filter(r=>r.seed!==result.seed).slice(-1);
@@ -922,17 +1054,25 @@ function displayResult(result) {
     $('download').download=doc.name+'-'+result.seed+'.yrm';
   }
   const text=result.map?'YRM 回读通过 · 种子 '+result.seed:'规划完成，尚未铺装。';
-  status(text+'\nRelease/TerrainStudio/'+result.id+
+  const minerals=result.log?.match(/ADVISORY layout-mineral-excess=(\d+)/);
+  const tech=result.log?.match(/ADVISORY layout-tech-excess=(\d+)/);
+  status(text+
+    (minerals?'\n指定矿区超出对应预算 '+minerals[1]+'，已保留。':'')+
+    (tech?'\n指定科技建筑超过自动配额 '+tech[1]+' 座，已全部保留。':'')+
+    '\nRelease/TerrainStudio/'+result.id+
     (result.map&&!result.image?'\n未取得渲染图，显示规划预览。'+(result.renderError||''):''));
 }
 async function generate(action) {
   if(draft.length) return notify('请先完成轮廓，或按 Esc 取消绘制。');
   const full=action==='generate';
   try {
+    const missing=freePlayers(doc);
+    if(doc.fill?.start===false&&missing.length)
+      return notify('请指定 '+missing.join('、')+' 号出生点，或开启出生点自动补齐。');
     const opts=options();
     busy(full?'正在生成并回读 YRM…':'正在检查区域并规划道路…');
     invalidate();status(full?'正在生成地图…':'正在规划…');
-    const design=serialize(doc),render={highlightOre:$('highlightOre').checked,markPlayers:$('markPlayers').checked};
+    const design=serialize({...doc,options:opts}),render={highlightOre:$('highlightOre').checked,markPlayers:$('markPlayers').checked};
     const result=await api(action,{svg:design,options:opts,...render,stages:$('stages').checked});
     result.seed=opts.seed;
     if(full) saveComparison(result,design,opts,render);
@@ -948,7 +1088,7 @@ $('generate').onclick=()=>generate('generate');
 $('save').onclick=()=>{
   if(draft.length) return notify('请先完成轮廓或按 Esc 取消绘制。');
   const a=document.createElement('a');
-  try {a.href=URL.createObjectURL(new Blob([serialize(doc)],{type:'image/svg+xml;charset=utf-8'}));}
+  try {a.href=URL.createObjectURL(new Blob([serialize({...doc,options:options()})],{type:'image/svg+xml;charset=utf-8'}));}
   catch(e) {return notify(explain(e.message));}
   a.download=doc.name+'.terrain.svg';a.click();
   setTimeout(()=>URL.revokeObjectURL(a.href),1000);
@@ -1005,7 +1145,7 @@ $('template').onchange=()=>{
   $('width').disabled=$('height').disabled=!!id;
   $('width').value=templates[id]?.[1]??doc.w;
   $('height').value=templates[id]?.[2]??doc.h;
-  $('dimHelp').textContent=id?'载入示例的地形和参数，默认种子 101。可撤销返回。':
+  $('dimHelp').textContent=id?'载入示例的地形和参数，可撤销返回。':
     '宽高之和不能超过 511。新建后可用撤销返回。';
 };
 $('new').onclick=()=>dimensions();
@@ -1028,7 +1168,8 @@ $('newForm').onsubmit=async e=>{
     const design=id==='west'?example():await openDesign(await (await fetch('examples/'+id+'.terrain.svg')).text());
     if(!design) throw Error('无法打开示例。');
     replace({...design,name:templates[id][0]},id==='river'?roadOptions:baseOptions);
-    status(id==='waterfall'?'一块一级台地和两片水域。上游水位为一级，下游为海平面。两片水域沿台地直边相接，可直接生成瀑布。':
+    status(id==='gameplay'?'已载入 1 对 7 守城。选择玩法对象可查看编号、矿格数或建筑数量。':
+      id==='waterfall'?'一块一级台地和两片水域。上游水位为一级，下游为海平面。两片水域沿台地直边相接，可直接生成瀑布。':
       id==='valley'?'点选崖边坡口可拖动。按 N 调整弯道。生成时会在两片水之间规划分流，在道路交点安排路口。':
       id==='river'?'已载入双级瀑布。规划时会自动处理公路、小路和桥头。':'已载入示例，可编辑地形或更换种子。');
     $('editPanel').parentElement.scrollTop=0;
@@ -1063,7 +1204,7 @@ async function load(file) {
       const raw=await file.text();
       const design=await openDesign(raw);
       if(!design) throw Error('无法识别地形格式。');
-      replace({...design,name});
+      replace({...design,name},baseOptions);
       const message=design.limitedLevels?'高于三级的地形已按三级载入，原文件未改动。':
         design.joinedRamps?'已将相邻的自动坡口合并为宽坡口，原文件未改动。':
         design.shapes.some(s=>roadType(s.type))?'道路可延伸到图框外，按 N 调整节点。':'按 N 调整轮廓节点。';
