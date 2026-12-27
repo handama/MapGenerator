@@ -12,7 +12,8 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
     args = parser.parse_args()
     tests = Path(__file__).resolve().parent
-    for case, unit in [('CorridorSurveyCases', 'RoadLayout.cpp'),
+    for case, unit in [('ProjectedReturnCases', 'CurveConnections.cpp'),
+                       ('CorridorSurveyCases', 'RoadLayout.cpp'),
                        ('PortFloorCases', 'RampPlan.cpp'),
                        ('PairedFlankCases', 'RegionalPlan.cpp')]:
         folder = args.out / case
@@ -20,7 +21,8 @@ def main():
         # Each case includes its production translation unit directly.
         # Keep the other Release objects, omitting the duplicate unit.
         exe = instrumented_cli(folder, args.cli, 'Main.cpp', main, replacements={Path(unit): ''})
-        inputs = [folder / 'flanks.tsv'] if case == 'PairedFlankCases' else [args.theater, args.tiles]
+        inputs = {'PairedFlankCases': [folder / 'flanks.tsv'], 'ProjectedReturnCases': []}.get(
+            case, [args.theater, args.tiles])
         subprocess.run([exe, *inputs], check=True)
 
 

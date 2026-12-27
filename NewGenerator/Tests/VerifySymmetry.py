@@ -555,6 +555,50 @@ def join_source_tails(action, curves):
             return curves
 
 
+def incident_faces(mapping, parts, outside, n, stride, name):
+    """A cliff can advance more often than the banks attached to it."""
+    for i, arcs in parts.items():
+        msg = f'{name}: changed incident curves of joined face {i}'
+        peer = mapping[i]
+        require(peer in parts, msg)
+        current = arcs-outside
+        dry = {k for k in current if k < n}
+        if stride == 1 or not dry or dry == current:
+            require({mapping[k] for k in current} == parts[peer]-outside, msg)
+            continue
+        # Check the physical cliffs and number of wet contacts every
+        # sector. Compare all owner IDs at the first common rotation.
+        wet = current-dry
+        peer = i
+        for _ in range(stride):
+            peer = mapping[peer]
+            require(peer in parts, msg)
+            target = parts[peer]-outside
+            dry = {mapping[k] for k in dry}
+            require(dry == {k for k in target if k < n} and len(target) == len(current), msg)
+        require(dry | {mapping[k] for k in wet} == target, msg)
+
+
+def incident_sockets(joins, shore, exchanged, stride):
+    groups = Counter(frozenset(v) for v in joins)
+    def turn(key, steps):
+        for _ in range(steps):
+            key = exchanged(*key)
+        return key
+    def transform(group):
+        mixed = any(i in shore for i,_ in group)
+        return frozenset(turn(k, stride if mixed and k[0] not in shore else 1) for k in group)
+    require(groups == Counter(map(transform, joins)), f'changed junction connectivity: {groups}')
+    if stride > 1:
+        # Also check the incident dry ends every sector. Wet arms are
+        # identified by their orientation until their owners turn together.
+        def socket(group, steps):
+            return (frozenset(turn(k, steps) for k in group if k[0] not in shore),
+                    tuple(sorted(end for i,end in group if i in shore)))
+        require(Counter(socket(g,0) for g in joins) == Counter(socket(g,1) for g in joins),
+                f'changed intermediate junction incidence: {groups}')
+
+
 def boundary_stages(d, action, report):
     def read(name):
         path = d/(name+'.txt')
@@ -609,10 +653,9 @@ def boundary_stages(d, action, report):
         if name in ('confirmed', 'paved'):
             mapping = confirmed if name == 'confirmed' else owners
             outside = action.frame_fragments[name+'_cliff']
+            stride = action.n // action.water_order if not action.headwaters else 1
+            incident_faces(mapping, parts, outside, n, stride, name)
             for i, arcs in parts.items():
-                require(mapping[i] in parts and
-                        {mapping[j] for j in arcs-outside} == parts[mapping[i]]-outside,
-                        f'{name}: changed incident curves of joined face {i}')
                 if name == 'paved' and i in action.ramp_order:
                     for j in arcs:
                         if j < n:
@@ -655,9 +698,8 @@ def interfaces(d, action, owners, paved):
             border[i,end] = x-.5,y-.5
     def exchanged(i,end):
         return owners[i],end ^ int(action.mirror or (bool(action.headwaters) and i in action.shore_ids))
-    sets = Counter(frozenset(v) for v in joins.values())
-    require(sets == Counter(frozenset(exchanged(*p) for p in v) for v in joins.values()),
-            f'changed junction connectivity: {sets}')
+    stride = action.n // action.water_order if not action.headwaters else 1
+    incident_sockets(joins.values(), action.shore_ids, exchanged, stride)
 
     # Each outer side is an interval. Crossing positions on it can
     # slide independently, but cannot exchange order, or move to the

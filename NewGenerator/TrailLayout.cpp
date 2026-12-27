@@ -1174,7 +1174,8 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
         std::ranges::any_of(water.regions,[](const auto& body){ return body.openMouths.size()==2; });
     const bool branches=water.primary.empty() && Connectivity::Main(water.settlement.connectivity) &&
         map.symmetry.Enabled() &&
-        std::ranges::any_of(water.regions,[](const auto& body){ return body.openMouths.size()>2; });
+        (water.approaches.size()>1 ||
+         std::ranges::any_of(water.regions,[](const auto& body){ return body.openMouths.size()>2; }));
     if (!inland && !branches && !water.settlement.JoinsIslands()) return;
     const auto surface=[&](Point p){ return ReadBoundaryCell(map,terrain.wet,p); };
     // Preserve the pre-ramp survey even if one required group cannot
@@ -1193,9 +1194,9 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
         for (int i=-2;i<=span.Length()+2;++i) for (int lane=-1;lane<=1;++lane)
             reserve[map.Index(span.At(i,lane))]=true;
     };
-    // A fork can leave two open mouths on different, reflected banks.
-    // A ramp clearing just one of them destroys the whole crossing group.
-    // Protect only the deck rows joining still separate mainland regions.
+    // Multiple approaches can depend on the same shelf, whether the
+    // mouths belong to a fork or separate channels. Preserve a spanning
+    // set of the actual deck rows and their access to the main floor.
     if (branches && projected.banks.land.size()>1) {
         const auto& land=projected.banks.land;
         std::vector<int> component(land.size()+1);

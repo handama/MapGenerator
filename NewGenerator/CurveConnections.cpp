@@ -1622,6 +1622,22 @@ bool SupportsGuideEdge(const FixtureLayout& layout,const Contour& curve,
     return false;
 }
 
+// Winding is measured from the original contact, before the nearest
+// station projection can cross the mouth of a return. Transfer the tips
+// in the same order as PreservesFacePoints. This is a reference for the
+// directed trace, not a path to install or a second search.
+std::vector<RimEdge> ProjectArm(std::span<const RimEdge> source,std::span<const RimEdge> preferred,
+    Point a,Point b,std::span<const Point> marks)
+{
+    auto guide=ProjectGuideEnds(preferred,a,b);
+    if (PreservesFacePoints(source,guide,a,b,marks)) return guide;
+    guide=ProjectGuideEnds({},a,source.front().Start());
+    guide.insert(guide.end(),source.begin(),source.end());
+    const auto tail=ProjectGuideEnds({},source.back().End(),b);
+    guide.insert(guide.end(),tail.begin(),tail.end());
+    return guide;
+}
+
 // A movable piece ends at the next real contact. The same exchange
 // handles an ordinary neighbour without contacts, including a loop.
 struct GuideArm {
@@ -1658,7 +1674,10 @@ struct GuideArm {
                 break;
             }
         }
-        return ProjectGuideEnds(part,a,b);
+        std::vector<Point> landmarks;
+        if (graph && !source.empty() && (a!=source.front().Start() || b!=source.back().End()))
+            for (auto p:graph->Witnesses(line)) if (graph->Landmarks().contains(p)) landmarks.push_back(p);
+        return ProjectArm(source,part,a,b,landmarks);
     }
     // A slide has a separate directed transfer along the perimeter.
     // The free-guide search includes it in its prefix/suffix winding.

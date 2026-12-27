@@ -81,6 +81,59 @@ inline std::vector<Point> TangentFrameTips(const MapDomain& map,const auto& high
     return tips;
 }
 
+// A continuation outside the physical diamond can expose a detached
+// second lip in the shorter sectors. Keep the lip that touches playable
+// ground, and leave balanced exterior features alone. Both projections
+// and every low neighbour must be clear before cutting a tip.
+inline std::vector<Point> DetachedFrameTips(const MapDomain& map,const MapSymmetry& action,
+    const auto& high,int low)
+{
+    const auto visible=[&](Point p) {
+        return map.InsideLocalSize(p,low+4) || map.InsideLocalSize(p,low) ||
+            std::ranges::any_of(Direction,[&](Point d) {
+                return map.Contains(p+d) && map.InsideLocalSize(p+d,low);
+            });
+    };
+    std::vector<unsigned char> seen(std::size_t(map.Extent())*map.Extent());
+    std::vector<std::vector<Point>> detached;
+    for (int y=1;y<map.Extent();++y) {
+        const auto [first,last]=map.AxisRange(y);
+        for (int x:{first,last}) {
+            const Point start{x,y};
+            if (!map.Contains(start) || !high(start) || seen[map.Index(start)] || visible(start)) continue;
+            std::vector<Point> part{start};
+            bool held=false;
+            seen[map.Index(start)]=1;
+            // Two arcs meeting only at a vertex still share a contact.
+            for (std::size_t i=0;i<part.size();++i) for (int u=-1;u<=1;++u) for (int v=-1;v<=1;++v) {
+                const auto p=part[i]+Point{u,v};
+                if (!map.Contains(p) || seen[map.Index(p)] || !high(p)) continue;
+                if (visible(p)) { held=true; continue; }
+                part.push_back(p);
+                seen[map.Index(p)]=1;
+            }
+            if (!held) {
+                for (auto p:part) seen[map.Index(p)]=2;
+                detached.push_back(std::move(part));
+            }
+        }
+    }
+    std::vector<Point> removed;
+    for (const auto& part:detached) {
+        const auto continuation=[&](Point p) {
+            for (auto d:Direction) if (!map.Contains(p+d) && high(p+d)) {
+                for (int k=1;k<action.order;++k) {
+                    const auto q=action.Map(p+d,k);
+                    if (map.Contains(q) && high(q) && seen[map.Index(q)]!=2) return true;
+                }
+            }
+            return false;
+        };
+        if (std::ranges::any_of(part,continuation)) removed.insert(removed.end(),part.begin(),part.end());
+    }
+    return removed;
+}
+
 // A first-tier shelf may have an uninterrupted lip just outside LocalSize
 // and two separated playable shoulders. Continue the minimum section
 // between those shoulders, only along an existing, unbroken outer strip.

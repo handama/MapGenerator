@@ -318,6 +318,31 @@ bool OverrunsReturn(std::span<const FixedSeam> seams,RimEdge landing,int datum)
     return false;
 }
 
+// An exposed socket can face another high return across a low
+// channel. Its approach would then consume the whole channel. Prefer
+// a shifted grade with a clear turn on the low side of the socket.
+bool SpansLowReturn(const FixedSpace& seat,RimEdge landing,int datum,
+    const MapDomain& map,const PathSurface& surface)
+{
+    const auto normal=Direction[landing.outward];
+    for (const auto& [port,area]:seat.portSpace) {
+        const auto step=Direction[port.facing];
+        if (step.x*normal.x+step.y*normal.y!=0) continue;
+        Point p=port.cell;
+        for (int n=1;n<=CliffPortApproach;++n) {
+            p=p+step;
+            if (!map.InsideLocalSize(p,datum)) break;
+            const auto at=surface(p);
+            if (at.waterOwner) break;
+            if (at.level!=datum) {
+                if (n>1 && at.level>datum) return true;
+                break;
+            }
+        }
+    }
+    return false;
+}
+
 // A fixed rim socket consumes its first high cell. Rank a station
 // lower when that cell would be the only local link between two
 // strands of an existing shelf after accounting for the fixed body.
@@ -836,7 +861,9 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
             const auto& space=claim(j,cut);
             const bool overruns=!seams.empty() && change.before.level!=change.after.level &&
                 OverrunsReturn(seams,UpperFace(line.subspan(a),change,cut),std::min(change.before.level,change.after.level));
-            return {overruns || space.CrowdsContacts(contacts) || ClipsShoulder(space,map),
+            const bool closes=change.before.level!=change.after.level && SpansLowReturn(space,
+                UpperFace(line.subspan(a),change,cut),std::min(change.before.level,change.after.level),map,surface);
+            return {overruns || closes || space.CrowdsContacts(contacts) || ClipsShoulder(space,map),
                 displaced || occupied.MeetsOtherApproach(map,space)
                 || PinchesShelf(space,map,surface)};
         };

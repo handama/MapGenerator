@@ -11,6 +11,40 @@ void Check(bool ok,const char* text)
     if (!ok) throw std::runtime_error(text);
 }
 
+// Place a second terrace beside either real wing. When it is just
+// beyond one or two dry cells, the grade should yield one station.
+// Empty water, a continuous high shelf and a full-width gap are controls.
+void OppositeShelf(const CliffRules& rules)
+{
+    int tight=0,open=0;
+    const MapDomain map(96,96);
+    for (const auto profile:{CliffRules::Highway(),CliffRules::Trail()})
+        for (int z:{0,4}) for (int dir=0;dir<4;++dir) {
+            const RimEdge landing{{96,96},dir};
+            const auto seat=ReturnGradeSpace(rules,landing.high,dir,z,profile);
+            int wings=0;
+            for (const auto& [port,space]:seat.portSpace) {
+                if (port.facing%2==dir%2) continue;
+                ++wings;
+                const auto side=Direction[port.facing];
+                for (int gap=0;gap<=6;++gap) for (int depth:{1,3,5}) for (bool wet:{false,true}) {
+                    const auto surface=[&](Point p) {
+                        const auto d=p-port.cell;
+                        const int s=d.x*side.x+d.y*side.y;
+                        const bool raised=s>gap && s<=gap+depth;
+                        return BoundarySurfaceCell{z+(raised ? 4 : 0),int(!raised && wet)};
+                    };
+                    const bool blocked=SpansLowReturn(seat,landing,z,map,surface);
+                    const bool narrow=!wet && gap>=1 && gap<CliffPortApproach;
+                    Check(blocked==narrow,"incorrect low return at a grade");
+                    if (blocked) ++tight; else ++open;
+                }
+            }
+            Check(wings==2,"missing grade wing");
+        }
+    std::cout<<"grade returns "<<tight<<" narrow "<<open<<" controls\n";
+}
+
 // A path crosses the same tier as a neighbouring fixed wall. Both
 // sides may be free of the frame while only one keeps the low return.
 // Build both directed owners and run the actual interval assignment.
@@ -489,6 +523,7 @@ int wmain(int argc,wchar_t** argv)
 {
     if (argc!=3) return 2;
     const auto rules=CliffRules::Load(argv[1],argv[2],true,true,true,{true,true});
+    OppositeShelf(rules);
     BridgeBends(rules);
     BesideSeam(rules);
     CoupledGrades(rules);

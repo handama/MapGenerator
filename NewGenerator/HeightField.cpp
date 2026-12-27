@@ -956,6 +956,11 @@ public:
         }
         if (pitch_==1 && action.Exact() && action.Enabled() && !station.empty() &&
             AlignFrameContacts(map,action,origin,shape,support,station)) parts=partition();
+        if (open && !water && pitch_==1 && action.Exact() && action.Enabled()) {
+            const auto tips=DetachedFrameTips(map,action,[&](Point p){return Has(shape,p-origin);},4*stats.tier);
+            for (auto p:tips) shape[Index(p-origin)]=0;
+            if (!tips.empty()) parts=partition();
+        }
         stats.spaced=visibleArea();
         // Identify a face by the overlap of its entire projected interior.
         // A shared hub maps to itself only if its interior really does.

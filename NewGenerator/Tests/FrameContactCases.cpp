@@ -183,10 +183,51 @@ void Skirt(int turn,int offset,int length,int condition,bool paired,int setback=
     if (condition ? !actual.empty() : actual!=required)
         throw std::runtime_error("skirt gap, forbidden growth or unmatched image");
 }
+
+// The long diagonal includes one additional row. A tiny second lip
+// reaches its parent only along that row. Neither a playable component
+// nor a matched set of four isolated tips is eligible for removal.
+int Detached(int width,int offset,int low,int depth,bool extended,bool land)
+{
+    HeightField map(width,width);
+    const MapSymmetry turn{MapSymmetry::Transform::Rotate,4,2*width,{width,width}};
+    std::set<Point> high;
+    for (int k=0;k<4;++k) for (int i=-2;i<=12;++i)
+        for (int j=extended ? -1 : 0;j<=(i>=8 || land ? 24 : depth);++j) {
+            if (j>=0 && i>2 && i<8) continue;
+            high.insert(turn.Map({width+offset+i,offset+i+1+j},k));
+        }
+    const auto actual=DetachedFrameTips(map,turn,[&](Point p){return high.contains(p);},low);
+    std::set<Point> expected;
+    if (extended && !land) for (int k=0;k<4;++k) {
+        // Each short side has exactly one rectangular detached patch.
+        // The far row links it to the 24-deep ramp on the long side.
+        if (map.Contains(turn.Map({width+offset,offset},k))) continue;
+        std::set<Point> lip;
+        bool visible=false;
+        for (int i=-2;i<=2;++i) for (int j=0;j<=depth;++j) {
+            const auto p=turn.Map({width+offset+i,offset+i+1+j},k);
+            lip.insert(p);
+            visible|=map.InsideLocalSize(p,low) || map.InsideLocalSize(p,low+4);
+            for (auto d:Direction) visible|=map.InsideLocalSize(p+d,low);
+        }
+        if (!visible) expected.insert(lip.begin(),lip.end());
+    }
+    if (std::set<Point>(actual.begin(),actual.end())!=expected)
+        throw std::runtime_error("lost a live frame landing or left a detached tip");
+    return !actual.empty();
+}
 }
 
 int main()
 {
+    int trimmed=0,controls=0;
+    for (int n:{96,140,200}) for (int offset:{24,31,40}) for (int z:{0,4,8})
+        for (int depth:{1,3,5,7,10}) for (bool extended:{false,true}) for (bool land:{false,true}) {
+            if (Detached(n,offset,z,depth,extended,land)) ++trimmed; else ++controls;
+        }
+    if (!trimmed || !controls) return 1;
+    std::cout<<"detached tips "<<trimmed<<" trimmed, "<<controls<<" controls\n";
     int passed=0,missed=0;
     for (int width:{96,121}) for (int height:{92,111}) for (int offset:{-12,0,13})
         for (int angle=0;angle<4;++angle) for (int reach:{0,3,8}) for (bool nested:{false,true}) {

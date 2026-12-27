@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from VerifySymmetry import Action, DIRECTIONS, exterior_fragments, regions, join_source_tails, rounded, water_faces, interfaces
 from VerifyDryCliffs import require
+from VerifySymmetry import incident_faces, incident_sockets
 
 
 def check(width, height, depth, level, chain):
@@ -171,7 +172,45 @@ def through(root, order, size, offset, topology):
         raise RuntimeError('accepted an unpaired river mouth')
 
 
+
+def mixed(n, step, offset, flip):
+    # Cliff identities move by one sector. The shared banks make one
+    # simultaneous turn only after 'step' cliff moves.
+    cliff = list(range(n))
+    coast = [n+(k+offset)%n for k in cliff]
+    face = [-1-2*k for k in cliff]
+    owners, parts, joins = {}, {}, []
+    for k in cliff:
+        owners[cliff[k]] = cliff[(k+1)%n]
+        owners[coast[k]] = coast[(k+step)%n]
+        owners[face[k]] = face[(k+1)%n]
+        parts[face[k]] = {cliff[k],coast[k]}
+        joins.append({(cliff[k],flip),(coast[k],1-flip)})
+    def verify(data, sockets):
+        incident_faces(owners, data, set(), n, step, 'test')
+        incident_sockets(sockets, set(coast), lambda i,end: (owners[i],end), step)
+    verify(parts, joins)
+    for other, changed in (
+            ({**parts,face[0]:{cliff[1],coast[0]}}, joins),
+            ({**parts,face[0]:{cliff[0],coast[1]}}, joins),
+            (parts, joins[1:]),
+            (parts, [{(cliff[0],flip),(coast[1],1-flip)}]+joins[1:]),
+            (parts, [{(cliff[0],1-flip),(coast[0],1-flip)}]+joins[1:])):
+        try:
+            verify(other, changed)
+        except RuntimeError:
+            continue
+        raise RuntimeError('accepted changed mixed-order incidence')
+
+
 if __name__ == '__main__':
+    checked = 0
+    for n, step in ((4,2),(6,2),(6,3),(8,2),(8,4)):
+        for offset in range(n):
+            for flip in (0,1):
+                mixed(n, step, offset, flip)
+                checked += 1
+    print(f'mixed turns {checked} cases, {5*checked} mutations rejected')
     with TemporaryDirectory() as temp:
         root = Path(temp)/'stages'
         root.mkdir()
