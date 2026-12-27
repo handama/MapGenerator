@@ -42,7 +42,7 @@ foreach ($seed in 101,202) {
     $dir = ".\Release\SvgDemo\$seed"
     & $cli @assets --design $design --seed $seed --start-area 650 `
       --terrain-wave 23 --connectivity 80 --ore 50 --highways 100 --roads 58 `
-      --slopes 92 --hills 92 --wetness 89 --veg 100 --surface-density 62 --tech 1 `
+      --slopes 92 --wetness 89 --veg 100 --surface-density 62 --tech 1 `
       --out "$dir\map.yrm" --stages "$dir\stages"
 }
 ```

@@ -51,7 +51,6 @@ slider('basicSliders','ore','矿物密度',40);
 slider('extraSliders','highways','公路密度',0);
 slider('extraSliders','roads','小路密度',0);
 slider('extraSliders','slopes','斜坡密度',50);
-slider('extraSliders','hills','普通坡面',0);
 slider('extraSliders','wetness','湿润度',50);
 slider('extraSliders','veg','植被密度',50);
 slider('extraSliders','surface-density','装饰地表',45);
@@ -122,8 +121,8 @@ const templates={
   valley:['河谷弯道与坡口',210,162],river:['双级瀑布与路网',200,200],islands:['群岛水崖',200,200]
 };
 const baseOptions={seed:101,'start-area':650,'terrain-wave':50,connectivity:35,ore:40,
-  highways:0,roads:0,slopes:50,hills:0,veg:50,'surface-density':45,wetness:50,tech:0};
-const roadOptions={...baseOptions,connectivity:80,highways:100,roads:58,slopes:92,hills:92,
+  highways:0,roads:0,slopes:50,veg:50,'surface-density':45,wetness:50,tech:0};
+const roadOptions={...baseOptions,connectivity:80,highways:100,roads:58,slopes:92,
   veg:100,'surface-density':62,wetness:89,'terrain-wave':23,ore:50,tech:1};
 function applyOptions(values) {
   for(const [name,value] of Object.entries(values)) {
