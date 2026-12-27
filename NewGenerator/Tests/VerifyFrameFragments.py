@@ -1,7 +1,7 @@
 """Frame-only splits are harmless only as part of another paired face."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from VerifySymmetry import Action, DIRECTIONS, exterior_fragments, regions, join_source_tails, rounded, water_faces
+from VerifySymmetry import Action, DIRECTIONS, exterior_fragments, regions, join_source_tails, rounded, water_faces, interfaces
 from VerifyDryCliffs import require
 
 
@@ -138,7 +138,49 @@ def streams(root, order, stride, radius, offset):
             continue
         raise RuntimeError('accepted a broken waterfall family')
 
+def through(root, order, size, offset, topology):
+    (root.parent/'map.yrm').write_text(
+        f'[Map]\nSize=0,0,{size},{size}\nLocalSize=3,5,{size-6},{size-11}\n', encoding='ascii')
+    def table(name, data):
+        (root/(name+'.tsv')).write_text(data, encoding='utf-8')
+    table('symmetry', f'transform\torder\tcenter2x\tcenter2y\nrotate\t{order}\t{2*size}\t{2*size}\n')
+    table('composition', f'water\ttopology\twater-order\nthrough\t{topology}\t2\n')
+    table('primary-islands', 'link\n')
+    ends = 'family\tclosed\tkind\tstatus\tcurve\tend\n'+''.join(
+        f'boundary\t0\tframe\tedge\t{i}\t{end}\n' for i in range(2) for end in range(2))
+    for stage in ('incoming', 'confirmed', 'paved'):
+        table(stage+'-curve-ends', ends)
+    a = Action(root)
+    require(a.water_order == 2 and not a.headwaters, 'wrong turn for a single trunk')
+    a.frame_fragments = {'paved_cliff':set()}
+    a.shore_ids = {0,1}
+    x, y = size//2-offset, size//2+offset
+    paths = {0:(False,0,[(x,y,0),(x+size,y+size,0)]),
+             1:(False,0,[(y+size,x+size,2),(y,x,2)])}
+    peers = {0:1,1:0}
+    require(interfaces(root,a,peers,paths)['exterior_ends']==4, 'lost a river end')
+    for owners, damaged in (
+        ({0:0,1:1},paths),
+        (peers,{**paths,1:(False,0,paths[1][2][::-1])}),
+        (peers,{**paths,0:(False,0,[(x,y,0),(x,y,0)])}),
+    ):
+        try:
+            interfaces(root,a,owners,damaged)
+        except RuntimeError:
+            continue
+        raise RuntimeError('accepted an unpaired river mouth')
+
+
 if __name__ == '__main__':
+    with TemporaryDirectory() as temp:
+        root = Path(temp)/'stages'
+        root.mkdir()
+        for topology in ('single','fork'):
+            for n in (4,6,8):
+                for size in (92,144,200):
+                    for offset in (3,7,13):
+                        through(root,n,size,offset,topology)
+    print('through river mouths 54 cases, 162 mutations rejected')
     with TemporaryDirectory() as temp:
         for n, stride in ((4,2), (6,2), (6,3), (8,2), (8,4)):
             for radius in (40,60,80):

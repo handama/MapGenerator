@@ -64,7 +64,10 @@ class Action:
         self.shore_ids = set()
         if (d/'composition.tsv').exists():
             plan = rows(d, 'composition')[0]
-            if plan.get('topology') in ('single', 'parallel') and plan['water'] in ('through', 'reaches'):
+            # A fork request can resolve to a single through river when
+            # the surveyed channel has room for a trunk alone. Its end
+            # exchange is the declared water turn, just as for a single.
+            if plan.get('topology') in ('single', 'fork', 'parallel') and plan['water'] in ('through', 'reaches'):
                 self.water_order = int(plan['water-order'])
                 require(self.water_order > 0 and self.n % self.water_order == 0, 'invalid water order')
             if (plan.get('topology') in ('fan', 'parallel') and plan.get('water') != 'islands'

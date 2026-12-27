@@ -6732,8 +6732,13 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
     std::iota(order.begin(),order.end(),std::size_t{0});
     // A free pocket has no fixed socket. Settle the arms enclosing
     // it before it can freeze a provisional seam between two fixtures.
+    // Freeze the same classification as the confirmed arrangement.
+    // The diamond may close a small sweep for a planning edit, but an
+    // open guide still owns two required ends throughout native paving.
+    std::vector<bool> optional(contours.size());
+    for (auto id:order) optional[id]=keys[id].empty() && IsDiscardableClosedLoop(contours[id]);
     const auto priority=[&](std::size_t id) {
-        return std::pair{keys[id].empty() && IsDiscardableClosedLoop(contours[id]),-contours[id].low};
+        return std::pair{bool(optional[id]),-contours[id].low};
     };
     std::ranges::stable_sort(order,{},priority);
     for (auto first=order.begin(); first!=order.end();) {
@@ -6880,7 +6885,7 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
             record("done");
         }
         catch (ContourSolveFailure& error) {
-            if (error.hasLocalExchange || !keys[id].empty()
+            if (error.hasLocalExchange || !optional[id]
                 || !DiscardSmallLoop(ground,contours[id],surfaceLocks,work.walking,{draft.crossings,contours})) {
                 record("blocked");
                 error.settled=std::move(result);

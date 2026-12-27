@@ -41,7 +41,7 @@ void Islands(int axis,int width,int gap,int holes,bool reverse,bool connect,bool
         }
         moved=rims[i].Edges()!=actual[i].Edges();
         if (connect && gap && !near) for (auto e:actual[i].Edges())
-            if (!map.FitsInteriorShelf(e.Low(),0,0,ShoreClearance))
+            if (!map.FitsInteriorShelf(e.Low(),0,4,ShoreClearance))
                 throw std::runtime_error("closed a mainland walk");
     }
     if (moved!=(connect && gap && !near) || !Covers(actual,map.symmetry.center))

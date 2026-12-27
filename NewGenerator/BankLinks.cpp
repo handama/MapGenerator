@@ -1612,7 +1612,11 @@ static void KeepFrameBanks(const HeightField& map,std::span<ContactPlanner::Face
             const auto p=centre+Point{n.x*((t+1)/2),n.y*(t/2)};
             if (!map.Contains(p)) break;
             physical[i]=t;
-            if (map.InsideLocalSize(p,0)) interior[i]=t-ShoreClearance;
+            // A dry arm can become a shared cliff bank. On the upper
+            // frame the raised side loses four projected rows. Preserve
+            // the shore clearance on both walkable levels before relief.
+            if (map.InsideLocalSize(p,0) && (!connect || map.InsideLocalSize(p,4)))
+                interior[i]=t-ShoreClearance;
         }
     }
     // Freeze which side each mouth reaches before moving any of its

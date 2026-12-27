@@ -920,11 +920,14 @@ public:
                 for (auto p:PlayableFrameSkirts(map,high,free)) shape[Index(p-origin)]=1;
             }
             parts=partition();
+            if (open && pitch_==1 && action.Exact() &&
+                SmoothFrameRecesses(map,action,origin,shape,support,labels,minimumFace,4*stats.tier))
+                parts=partition();
             // Check a nested shelf at its own projected elevation. An
             // outer edge can be visible on one turn and completely hidden
             // on its peer even though the base of both shelves is live.
             if (open && pitch_==1 && action.Exact() && action.Enabled() &&
-                CompleteFrameLandings(map,origin,shape,support,parts,labels,minimumFace,4*stats.tier,supportsUpper))
+                CompleteFrameLandings(map,action,origin,shape,support,parts,labels,minimumFace,4*stats.tier,supportsUpper))
                 parts=partition();
         }
         stats.spaced=visibleArea();
@@ -1186,14 +1189,80 @@ private:
         return supported;
     }
 
+    // The low side of a shelf cut by the diamond can itself become a
+    // separate room. Treat it like a face during the noise survey, before
+    // there are any named curves or ports. A shallow bite in one shoulder
+    // must not create an access obligation on just a subset of its turns.
+    bool SmoothFrameRecesses(const MapDomain& map,const MapSymmetry& action,Point origin,
+        Mask& shape,const Mask& support,const std::vector<int>& labels,int minimum,int datum) const
+    {
+        std::vector<int> pocket(count_,-1);
+        std::vector<std::vector<Point>> parts;
+        for (int y=1;y<map.Extent();++y) {
+            const auto [a,b]=map.AxisRange(y);
+            if (a>b) continue;
+            for (int x:{a,b}) {
+                const auto start=Point{x,y}-origin;
+                if (!Has(support,start) || Has(shape,start) || pocket[Index(start)]>=0) continue;
+                const int id=int(parts.size());
+                auto& cells=parts.emplace_back(1,start);
+                pocket[Index(start)]=id;
+                int owner=-1;
+                bool free=true;
+                for (std::size_t i=0;i<cells.size();++i) for (auto d:Direction) {
+                    const auto q=cells[i]+d;
+                    if (Has(shape,q)) {
+                        if (owner>=0 && owner!=labels[Index(q)]) free=false;
+                        owner=labels[Index(q)];
+                    } else if (map.Contains(q+origin)) {
+                        if (!Has(support,q)) free=false;
+                        else if (pocket[Index(q)]<0) {
+                            pocket[Index(q)]=id;
+                            cells.push_back(q);
+                        }
+                    }
+                }
+                if (!free || owner<0 || int(cells.size())>=minimum) cells.clear();
+            }
+        }
+        // Require a complete permutation. One protected station, a second
+        // shelf, or a passage to a real lowland vetoes the entire group.
+        const int n=int(parts.size());
+        std::vector<int> peer(n,-1),visible(n);
+        for (int i=0;i<n;++i) for (auto p:parts[i]) {
+            visible[i]+=map.InsideLocalSize(p+origin,datum);
+            const auto q=action.Map(p+origin)-origin;
+            if (!map.Contains(q+origin) || Has(shape,q)) continue;
+            if (!Has(support,q) || pocket[Index(q)]<0 ||
+                (peer[i]>=0 && peer[i]!=pocket[Index(q)])) {peer[i]=-1;break;}
+            peer[i]=pocket[Index(q)];
+        }
+        bool changed=false;
+        for (int i=0;i<n;++i) {
+            int j=i,most=0,least=minimum,size=0;
+            for (int k=0;k<action.order && j>=0;++k,j=peer[j]) {
+                most=std::max(most,visible[j]);
+                least=std::min(least,visible[j]);
+                size=std::max(size,int(parts[j].size()));
+            }
+            if (j!=i) continue;
+            const bool outside=!most && size<=MaximumDiscardedLoopArea;
+            const bool partial=most>=MinimumConnectedRegionArea && least<MinimumConnectedRegionArea;
+            if (!outside && !partial) continue;
+            for (auto p:parts[i]) shape[Index(p)]=1;
+            changed=true;
+        }
+        return changed;
+    }
+
     // A visible edge can lie entirely outside LocalSize on the raised
     // side of one turn. A wide physical outline is not evidence that
     // the two landing levels have a common section. Extend only affected
     // first-tier lips into their own available room before pairing rims.
-    bool CompleteFrameLandings(const MapDomain& map,Point origin,Mask& shape,const Mask& support,
-        const std::vector<std::vector<Point>>& parts,const std::vector<int>& labels,int minimum,int datum,bool supportsUpper) const
+    bool CompleteFrameLandings(const MapDomain& map,const MapSymmetry& action,Point origin,
+        Mask& shape,const Mask& support,const std::vector<std::vector<Point>>& parts,
+        const std::vector<int>& labels,int minimum,int datum,bool supportsUpper) const
     {
-        const auto& action=map.symmetry;
         Mask deficient(parts.size()),child;
         for (std::size_t id=0;id<parts.size();++id) {
             const auto& part=parts[id];
