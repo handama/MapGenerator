@@ -651,6 +651,7 @@ public:
 // Only the latter registers a span. No native paving or travel path locks.
 struct PathGraph::WoodSurvey {
     const std::set<Point>& clearance;
+    const PathGraph& network;
     IslandRoads* roads=nullptr;
     struct Site {
         PathBridge bridge;
@@ -672,7 +673,8 @@ struct PathGraph::WoodSurvey {
     std::vector<Group> Groups(const TerrainPlan& terrain,const PathBridges& existing,
         const CliffRules& rules,const PassageOrder& order,const LocalWalkGraph::Regions* walk=nullptr,
         const LocalWalkGraph* ground=nullptr);
-    bool SupportsHighway(const TerrainPlan& terrain,const PathBridge& source,const CliffRules& rules) {
+    bool SupportsHighway(const TerrainPlan& terrain,const PathBridge& source,const CliffRules& rules,
+        bool* meetsHighway=nullptr) {
         const auto& map=terrain.levels;
         const auto surface=[&](Point p){return ReadBoundaryCell(map,terrain.wet,p);};
         auto paved=source;
@@ -682,9 +684,13 @@ struct PathGraph::WoodSurvey {
         paved.passage=s.Passage();
         const auto& fixed=map.fixtures.All();
         if (fixed.PlacementConflict(map,paved.Declaration(rules,map,surface))) return false;
-        const auto arm=[&](int side){return BankArm(terrain,paved,side,fixed,clearance,rules).has_value();};
-        const bool a=arm(0),b=arm(1);
-        Record(s.first,s.last,s.level,a && b ? "both-arms" : a ? "first-arm" : b ? "last-arm" : "no-arm");
+        const auto a=BankArm(terrain,paved,0,fixed,clearance,rules);
+        const auto b=BankArm(terrain,paved,1,fixed,clearance,rules);
+        const bool joined=a && b && network.NeedsBankContact(terrain) &&
+            (!network.BankContacts(*a).empty() || !network.BankContacts(*b).empty());
+        if (meetsHighway) *meetsHighway=joined;
+        Record(s.first,s.last,s.level,joined ? "linked-arms" : a && b ? "both-arms" :
+            a ? "first-arm" : b ? "last-arm" : "no-arm");
         return a && b;
     }
     void Record(Point a,Point b,int level,const char* event) {
@@ -808,7 +814,8 @@ std::vector<PathGraph::WoodSurvey::Group> PathGraph::WoodSurvey::IslandGroups(
         // alternate bank positions is available. Rings have their
         // own continuous legs, without individual road terminals.
         if (roads->density>=50 && roads->order.empty()) for (std::size_t i=0;i<sites.size();++i)
-            sites[i].highway=!sites[i].elevated && SupportsHighway(terrain,*spans[i],rules);
+            sites[i].highway=!sites[i].elevated &&
+                SupportsHighway(terrain,*spans[i],rules,&sites[i].meetsHighway);
     }
     const int connected=!fixed.empty() && ids[0] && ids[0]==ids[1] ? int(fixed.size()) : 0;
     auto groups=SelectIslandCrossings(map,water,sites,conflict,connects,connected);
@@ -847,11 +854,15 @@ std::vector<PathGraph::WoodSurvey::Group> PathGraph::WoodSurvey::Groups(const Te
 {
     const auto& action=terrain.levels.symmetry;
     std::vector<Group> groups;
+    if (action.Enabled() || roads) groups=IslandGroups(terrain,existing,rules,walk,ground);
     if (!action.Enabled()) {
-        for (std::size_t i=0;i<candidates.size();++i) groups.push_back({i});
+        // Price the fit of paved approaches before other independent
+        // crossings. Retain each remaining site once for walking access.
+        std::vector<bool> preferred(candidates.size());
+        for (const auto& group:groups) for (auto i:group) preferred[i]=true;
+        for (std::size_t i=0;i<candidates.size();++i) if (!preferred[i]) groups.push_back({i});
         return groups;
     }
-    groups=IslandGroups(terrain,existing,rules,walk,ground);
     // Optional shortcuts are matched by the actual banks they join.
     // A long meander can place the counterpart on another native axis.
     // Physical clearance, benefit and both walking ends are still tested
@@ -886,12 +897,16 @@ std::vector<PathGraph::WoodSurvey::Group> PathGraph::WoodSurvey::Groups(const Te
         }
         Group group{i};
         int k=1;
-        for (;k<action.order;++k) {
+        const int turns=action.riverOrder && !source.waters.empty() ? action.riverOrder :
+            terrain.water.NeedsBankLink(terrain.levels) && !source.waters.empty() &&
+            from!=to && peers.at(from)==to && peers.at(to)==from ? 2 : action.order;
+        for (;k<turns;++k) {
             from=peers.at(from);
             to=peers.at(to);
             const auto bucket=catalogue.find(role(source,from,to));
             if (bucket==catalogue.end()) break;
-            const auto a=action.Map(s.At(-1),k),b=action.Map(s.At(s.Length()+1),k);
+            const int turn=k*action.order/turns;
+            const auto a=action.Map(s.At(-1),turn),b=action.Map(s.At(s.Length()+1),turn);
             const auto distance=[&](std::size_t j) {
                 const auto& target=candidates[j].bridge;
                 const auto& t=target.span;
@@ -932,7 +947,7 @@ std::vector<PathGraph::WoodSurvey::Group> PathGraph::WoodSurvey::Groups(const Te
                 if (std::get<1>(distance(peer))) break;
             } else group.push_back(peer);
         }
-        if (k!=action.order || action.order%group.size()) continue;
+        if (k!=turns || turns%group.size()) continue;
         std::ranges::sort(group);
         if (seen.insert(group).second) groups.push_back(std::move(group));
     }
@@ -942,7 +957,7 @@ std::vector<PathGraph::WoodSurvey::Group> PathGraph::WoodSurvey::Groups(const Te
 PathGraph::WoodSurvey PathGraph::SurveyWood(const TerrainPlan& terrain,const std::set<Point>& clearance,
     const CliffRules& rules,const std::filesystem::path& directory) const
 {
-    WoodSurvey result{clearance};
+    WoodSurvey result{clearance,*this};
     const auto& map=terrain.levels;
     const auto surface=[&](Point p){ return ReadBoundaryCell(map,terrain.wet,p); };
     result.rims=terrain.Boundaries();
@@ -1225,8 +1240,19 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
         }
         return;
     }
-    const auto groups=map.symmetry.Enabled() ? projected.IslandGroups(terrain,bridges,rules) :
-        std::vector<WoodSurvey::Group>{};
+    // A ramp can fit between two perfectly serviceable landings and
+    // still split their common junction. Project the actual bank rays
+    // before placing ramps, using the same geometry as the final survey.
+    // The projection reserves space only. No bridge or walk is locked.
+    IslandRoads junction;
+    if (islandRoads_.density && std::ranges::any_of(water.primary,&PrimaryIsland::roadHub)) {
+        junction.density=islandRoads_.density;
+        junction.seed=islandRoads_.seed;
+        projected.roads=&junction;
+    }
+    const auto groups=(map.symmetry.Enabled() || projected.roads) ?
+        projected.IslandGroups(terrain,bridges,rules) : std::vector<WoodSurvey::Group>{};
+    const bool coordinated=map.symmetry.Enabled() || !junction.spokes.empty();
     std::set<std::size_t> selected;
     for (const auto& group : groups) selected.insert(group.begin(),group.end());
     // Coast labels are geographical. Corridor motion need not stay
@@ -1251,7 +1277,7 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
     std::map<Edge,int> count;
     std::vector<Option> options;
     for (const auto& site : projected.candidates) {
-        if (map.symmetry.Enabled() && !selected.contains(&site-projected.candidates.data())) continue;
+        if (coordinated && !selected.contains(&site-projected.candidates.data())) continue;
         const auto& bridge=site.bridge;
         const auto edge=pair(bridge.span);
         if (!edge.first || (!map.symmetry.Enabled() && root(edge.first)==root(edge.second))) continue;
@@ -1274,12 +1300,14 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
         log<<"from\tto\toptions\tx\ty\tx2\ty2\tlevel\n";
     }
     reserve.resize(std::size_t(map.Extent())*map.Extent());
-    for (const auto& turn : water.bankTurns) turn.EachLeg([&](Point a,Point b) {
+    const auto reserveLeg=[&](Point a,Point b) {
         const int radius=CliffRules::Highway().lanes/2;
         for (int y=std::min(a.y,b.y)-radius;y<=std::max(a.y,b.y)+radius;++y)
             for (int x=std::min(a.x,b.x)-radius;x<=std::max(a.x,b.x)+radius;++x)
                 if (map.Contains({x,y})) reserve[map.Index({x,y})]=true;
-    });
+    };
+    for (const auto& turn : water.bankTurns) turn.EachLeg(reserveLeg);
+    for (auto mouth : junction.spokes) reserveLeg(mouth,junction.hub);
     std::vector<const BridgeSpan*> kept;
     for (const auto& [edge,s] : options) {
         const auto [u,v]=edge;
@@ -1451,8 +1479,11 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
     std::vector<bool> highwayBanks(candidates.size());
     if (islandRoads_.density>=50) for (std::size_t i=0;i<candidates.size();++i) {
         const auto& site=candidates[i];
-        if (!site.crossesSea && !site.bridge.span.elevated)
-            highwayBanks[i]=projected.SupportsHighway(terrain,site.bridge,rules);
+        if (!site.crossesSea && !site.bridge.span.elevated) {
+            bool attached=false;
+            highwayBanks[i]=projected.SupportsHighway(terrain,site.bridge,rules,&attached) &&
+                (attached || !NeedsBankContact(terrain));
+        }
     }
     const auto distribute=[&](auto begin) {
         // Rank legal alternatives by the remaining trips they improve.

@@ -2243,6 +2243,43 @@ std::set<Point> PreparePathClearance(PathGraph& paths,TerrainPlan& landscape,
         }
         landscape.relief.assign(std::make_move_iterator(rims.begin()),std::make_move_iterator(rims.begin()+reliefCount));
     }
+    // A low deck has fixed road sockets but no fixed cliff head. A
+    // clearance edit can move its wet/dry contact along the original
+    // guide. Follow only cells changed by this edit, on the same lane,
+    // inside the physical span. Keep both owners and the original sense
+    // of traversal. BindHeadStations still checks the real directed edge.
+    if (!edit.moved.empty()) {
+        std::set<Point> changed;
+        for (const auto& m:edit.moved) changed.insert(m.at);
+        for (auto& bridge:spans.spans) if (!bridge.span.elevated) {
+            const auto& deck=bridge.span;
+            const auto under=[&](Point p) {
+                const int row=deck.AlongX() ? p.x-deck.first.x : p.y-deck.first.y;
+                const int lane=deck.AlongX() ? p.y-deck.first.y : p.x-deck.first.x;
+                return row>=0 && row<=deck.Length() && std::abs(lane)<=1 && ground.Contains(p);
+            };
+            for (auto& hit:bridge.banks) {
+                if (hit.fixedBank || (!changed.contains(hit.from) && !changed.contains(hit.to))) continue;
+                const auto step=hit.to-hit.from;
+                if (std::abs(step.x)+std::abs(step.y)!=1 || deck.AlongX()!=(step.x!=0)) continue;
+                auto contact=hit;
+                const BoundarySurfaceCell a{hit.fromLevel,hit.fromOwner},b{hit.toLevel,hit.toOwner};
+                while (under(contact.from) && under(contact.to)) {
+                    const auto left=surface(contact.from),right=surface(contact.to);
+                    if (left==a && right==b) { hit=contact; break; }
+                    if (left==a && right==a && changed.contains(contact.to)) {
+                        ++contact.station;
+                        contact.from=contact.to;
+                        contact.to=contact.to+step;
+                    } else if (left==b && right==b && changed.contains(contact.from) && contact.station>1) {
+                        --contact.station;
+                        contact.to=contact.from;
+                        contact.from=contact.from-step;
+                    } else break;
+                }
+            }
+        }
+    }
     spans.BindHeadStations(landscape.relief,water.shores);
     landscape.water=std::move(water);
     paths=std::move(path);

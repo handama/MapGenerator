@@ -1,5 +1,6 @@
 #include "BridgeService.h"
 #include "ContourSolver.h"
+#include "TerrainRules/BoundaryWindows.h"
 
 #include <fstream>
 #include <iostream>
@@ -216,10 +217,32 @@ static void TestFoundations(const CliffRules& rules,std::istream& input)
     check(false,"no launch lane");
 }
 
+// A head on a plateau trimmed by the map can have two visible
+// arcs whose native terminals meet around one clipped outer cell.
+static void TestClippedCorner()
+{
+    const MapBounds bounds{104,104};
+    const Contour tail{0,false,{{{26,128},2}}},head{0,false,{{{25,127},3}}};
+    const CliffPort socket{{26,128},3,1};
+    if (!ClippedCornerJoin(bounds,tail,head,socket) ||
+        !ClippedCornerJoin({150,150},{4,false,{{{262,187},1}}},{4,false,{{{261,188},2}}},
+            {{262,187},2,1}))
+        throw std::runtime_error("lost a reciprocal corner on the perimeter");
+    if (ClippedCornerJoin({110,110},tail,head,socket) ||
+        ClippedCornerJoin(bounds,head,tail,Across(socket)) ||
+        ClippedCornerJoin(bounds,tail,{0,false,{{{25,126},3}}},socket) ||
+        ClippedCornerJoin(bounds,tail,head,{{26,127},3,1}) ||
+        ClippedCornerJoin(bounds,tail,{0,true,head.Edges()},socket) ||
+        ClippedCornerJoin(bounds,tail,{4,false,head.Edges()},socket) ||
+        ClippedCornerJoin(bounds,tail,{0,false,head.Edges(),1,4},socket))
+        throw std::runtime_error("unrelated contour accepted as clipped corner");
+}
+
 int wmain(int argc,wchar_t** argv)
 {
     TestSurface();
     TestBankIncidence();
+    TestClippedCorner();
     if (argc==4) {
         std::ifstream input(argv[3]);
         try {

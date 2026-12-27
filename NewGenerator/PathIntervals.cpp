@@ -366,9 +366,9 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
                 return (i==line.source_ || j==line.source_) && std::ranges::find(reach,contact.second.at)!=reach.end();
             });
         };
-        const auto route=returns_.find(line.source_);
+        const auto decks=highwayDecks_.find(line.source_);
         line.intervals_=TraceIntervals(line,part,surface(*start),terrain,seed,hasJunction,
-            route==returns_.end() ? nullptr : &route->second.decks,line.shortcut_);
+            decks==highwayDecks_.end() ? nullptr : &decks->second,line.shortcut_);
         if (line.AllowsSupport()) for (int side : {0,1}) if (line.Ends()[side].fixed) {
             const int station=side ? int(guide.size())-1 : 0;
             line.intervals_.Anchor({station,station},{PathRun::Land,line.EndLevel(side)});

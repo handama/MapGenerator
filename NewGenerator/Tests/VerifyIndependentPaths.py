@@ -11,15 +11,32 @@ from VerifyPathCurves import (DIRECTIONS, OCTANTS, audit_path, generate, map_cel
 from VerifyPathEnds import audit_stops, corrupt_export, terminal_ports
 
 
-def components(directory, read, catalogs, terminals, omit=(), junctions=None, material=None):
-    """Group actual instances using reciprocal TMP sockets, never occupancy adjacency or planned IDs."""
+def published_roads(directory):
+    """Reconcile the YRM with finishing before recovering native path sockets."""
+    from VerifyFinishing import final_surface
+    roads = state(directory/'roads.state')
+    expected = final_surface(directory,roads)
     _, decoded = map_cells(directory/'map.yrm')
-    frames, sockets, neighbors = {}, {}, {}
+    seen = set()
     for line in decoded.splitlines()[1:]:
         if line.startswith('#'):
             continue
         x,y,tile,sub,z,_,*layers = map(int,line.split())
         require(len(layers) in (0,4),"unexpected YRM record width")
+        p = x,y
+        require(p not in seen and p in expected and expected[p][:3]==(tile,sub,z),
+                f'unexpected or duplicate published tile at {p}')
+        seen.add(p)
+    require(seen==expected.keys(), 'incomplete published ground')
+    return roads
+
+
+def components(directory, read, catalogs, terminals, omit=(), junctions=None, material=None, *, cells=None):
+    """Group actual instances using reciprocal TMP sockets, never occupancy adjacency or planned IDs."""
+    if cells is None:
+        cells = published_roads(directory)
+    frames, sockets, neighbors = {}, {}, {}
+    for (x,y),(tile,sub,z,_) in cells.items():
         if not tile or tile in omit:
             continue
         width, _ = read(tile)

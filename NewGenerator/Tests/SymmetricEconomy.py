@@ -99,7 +99,16 @@ def check_economy(case: Path) -> dict:
             f'{case}: missing player')
     teams = [int(r['team']) for r in starts]
     if count > 1:
-        expected = [a//members+1 for a in range(count)] if any(teams) else [0]*order
+        mode = starts[0]['mode']
+        sizes = {'random': 0, 'spread': 0, 'teams': count//2, 'pairs': 2, 'team-islands': members}
+        require(mode in sizes and all(r['mode'] == mode for r in starts), f'{case}: inconsistent start mode')
+        team_size = sizes[mode]
+        expected = [0]*count
+        if team_size:
+            seats = list(range(count))
+            if members % team_size and team_size % members:
+                seats = [role*order+sector for sector in range(order) for role in range(members)]
+            expected = [a//team_size+1 for a in seats]
         require(teams == expected, f'{case}: unexpected team formation {teams}')
     plots = defaultdict(set)
     if ini.has_section('MapGeneratorPlayerRegions'):

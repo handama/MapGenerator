@@ -20,7 +20,7 @@ BankNetwork BankNetwork::Survey(const MapDomain& map,const WaterPlan& water,
             network.land.push_back(RegionInterior(water.primary[i].rims,map.Extent()));
             network.group.push_back(water.settlement.coasts.at(i).link);
         }
-    } else if (Connectivity::Main(water.settlement.connectivity) && !water.regions.empty()) {
+    } else if ((Connectivity::Main(water.settlement.connectivity) || water.NeedsBankLink(map)) && !water.regions.empty()) {
         Rows floor;
         for (int y=1;y<map.Extent();++y) {
             const auto [lo,hi]=map.AxisRange(y);
@@ -344,7 +344,7 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
     // other end are separate orbits of the same coastal circuit.
     const bool belt=action.Reflection() && peer.original>residential &&
         std::ranges::all_of(std::span(plan.primary).first(peer.original),&PrimaryIsland::sound);
-    const bool ring=peer.original>2 && (belt || (!action.Reflection() && peer.original==residential)) &&
+    const bool ring=action.Enabled() && peer.original>2 && (belt || (!action.Reflection() && peer.original==residential)) &&
         plan.settlement.connectivity>=WaterPlan::FullConnectivity;
     const bool survey=plan.approaches.empty();
     const int extras=plan.ExtraIslandDecks(map)-existingDecks;
@@ -475,7 +475,7 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
         int error=0,slack=BankApproach::HalfWidth,length=0,drift=0,pressure=0;
         std::pair<int,int> travel{};
         bool highway=true;
-        bool alternative=false;
+        bool alternative=false,meetsHighway=false;
     };
     std::vector<Group> groups;
     for (const auto& [edge,sites] : catalogue) {
@@ -614,6 +614,7 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
                 reversed.push_back(u!=t.from);
                 group.sites.push_back(j);
                 group.highway&=t.highway;
+                group.meetsHighway|=t.meetsHighway;
                 group.error=std::max(group.error,std::get<2>(fit));
                 group.pressure=std::max(group.pressure,pressure[j]);
                 group.slack=std::min(group.slack,t.slack);
@@ -642,8 +643,9 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
         // same short-span and clear-arm cost as the physical survey
         // before measuring drift from any of the geometric openings.
         const int approach=plan.ExtraIslandDecks(map) && !survey ? g.length+4*std::max(0,-g.slack) : 0;
-        return std::tuple{!leg,between,Overrun(g.length,survey),(leg || roadHub(s)) ? g.drift : approach,
-            worst,g.travel,!g.highway,g.pressure,g.error,g.drift,-g.slack,g.length,g.sites.front()};
+        const bool spoke=roadHub(s)!=nullptr;
+        return std::tuple{!leg,!spoke,between,Overrun(g.length,survey),(leg || spoke) ? g.drift : approach,
+            worst,g.travel,!g.highway,!g.meetsHighway,g.pressure,g.error,g.drift,-g.slack,g.length,g.sites.front()};
     });
     // Darts on the same island form a cyclic word in actual rim
     // order. A rotation preserves the word. A reflection reverses it.
@@ -709,6 +711,10 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
         selected.push_back(group.sites);
         parent=std::move(trial);
     }
+    // Without an orbit these are preferred physical seats. Existing
+    // roads and shallows can already join some coasts. The walking
+    // graph determines the remaining edges of the actual forest.
+    if (!action.Enabled()) return selected;
     std::map<int,int> roots;
     for (int id=1;id<=count;++id) {
         auto r=id;
@@ -1084,7 +1090,7 @@ std::vector<BankApproach> SurveyBankAxes(const HeightField& map,const WaterPlan&
         }
         if (!fits) continue;
         auto& site=choices.emplace_back(BankApproach{a,b,from,to,gap.x+gap.y});
-        if (map.symmetry.Enabled() && highways>=50) {
+        if (highways>=50) {
             const int depth=BankApproach::DryDepth(highways);
             for (int j=reach+1;j<=depth;++j) for (int lane=-1;lane<=1;++lane) {
                 if (source(span.At(-j,lane))!=from)
@@ -1106,7 +1112,7 @@ std::vector<BankApproach> SurveyBankAxes(const HeightField& map,const WaterPlan&
         item.slack=i;
     }
     std::ranges::sort(choices,{},[](const auto& item){return std::tuple{Overrun(item.length,true)+BankApproach::HalfWidth-item.slack,
-        -item.slack,item.length,item.a};});
+        !item.highway,-item.slack,item.length,item.a};});
     return choices;
 }
 
@@ -1158,7 +1164,7 @@ void WaterPlan::SurveyApproaches(const HeightField& map,int highways,const BankS
     const auto choices=SurveyBankAxes(map,*this,wet,shores,highways,false);
     if (trace) trace(*this,choices);
     std::vector<LandingGroup> groups;
-    if (map.symmetry.Enabled()) {
+    if (map.symmetry.Enabled() || std::ranges::any_of(primary,&PrimaryIsland::roadHub)) {
         groups=SelectIslandCrossings(map,*this,choices);
         for (auto& group : groups) for (auto& i : group) {
             approaches.push_back(choices[i]);

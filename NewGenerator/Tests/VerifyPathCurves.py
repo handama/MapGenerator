@@ -13,6 +13,13 @@ from VerifyJunctions import native_catalog
 from VerifyWater import DIRECTIONS, map_cells, table
 
 
+def inland_water_assignment(source):
+    """Locate just the initial water choice for the test-only source polygon."""
+    assignments = re.findall(r'(?m)^ +water=(?:compose \? )?PlanWaterGuides\([^;]+;', source)
+    require(len(assignments)==1, 'missing or ambiguous inland water source')
+    return assignments[0]
+
+
 def blocked_executable(out, cli):
     # Compile only the solver translation unit with a fault at the actual entry.
     # No test options or fallback hooks are compiled into the shipped CLI.

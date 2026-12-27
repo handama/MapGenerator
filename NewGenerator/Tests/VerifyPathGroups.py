@@ -5,11 +5,11 @@ from pathlib import Path
 from VerifyBoundaryFill import state
 from VerifyCurveArchitecture import verify_curve_architecture
 from VerifyDryCliffs import require
-from VerifyIndependentPaths import components
+from VerifyIndependentPaths import components, published_roads
 from VerifyJunctions import native_catalog
 from VerifyPathBranches import check_unfilled, guide
 from VerifyPathCrossings import mixed_catalog
-from VerifyPathCurves import (audit_path, audit_chain, required_turns, generate, instrumented_cli, map_cells, paved_ports, table, trail_ports)
+from VerifyPathCurves import (audit_path, audit_chain, required_turns, generate, instrumented_cli, paved_ports, table, trail_ports)
 from VerifyPathEnds import corrupt_export, terminal_ports
 
 
@@ -37,9 +37,7 @@ class PhysicalGraph:
             terrain = {v[0] for v in surface.values()}-self.junctions.keys()-self.stops[0].keys()-self.stops[1].keys()
             require(not (terrain & (self.catalogs[True].keys() | self.catalogs[False].keys())), 'ordinary path before paving')
         else:
-            _,raw = map_cells(d/'map.yrm')
-            self.cells = {(x,y):(t,s,z,0) for x,y,t,s,z,_ in
-                          (map(int,l.split()) for l in raw.splitlines()[1:] if not l.startswith('#'))}
+            self.cells = published_roads(d)
         self.fixed = {p:v for p,v in self.cells.items() if v[0] in self.junctions or any(v[0] in t for t in self.stops.values())}
         self.images = set()
         for (x,y),(tile,sub,z,_) in self.fixed.items():
@@ -51,7 +49,7 @@ class PhysicalGraph:
             for k in frames:
                 at = a+k%w,b+k//w
                 require(at not in self.cells or self.cells[at]==(tile,k,z,0), 'damaged physical fixture')
-        self.groups = components(d,self.read,self.catalogs,self.stops,omit=terrain|self.junctions.keys()|self.stops[0].keys()|self.stops[1].keys())
+        self.groups = components(d,self.read,self.catalogs,self.stops,omit=terrain|self.junctions.keys()|self.stops[0].keys()|self.stops[1].keys(),cells=self.cells)
         self.owned = {}
         for row in table(d/'path-owners.tsv'):
             self.owned.setdefault(int(row['section']),set()).add((int(row['x']),int(row['y'])))
@@ -77,7 +75,7 @@ class PhysicalGraph:
                 actual.setdefault(r[field],set()).add(int(r['section']))
             return {frozenset(g) for g in actual.values()}
         def observed(kind):
-            groups = components(d,self.read,self.catalogs,self.stops,junctions=self.junctions,material=kind)
+            groups = components(d,self.read,self.catalogs,self.stops,junctions=self.junctions,material=kind,cells=self.cells)
             return {frozenset(i for i,s in self.owned.items() if s<=g) for g in groups}
         full = observed(None)
         plain = observed(False)|observed(True)

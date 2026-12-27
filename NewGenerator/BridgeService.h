@@ -22,6 +22,8 @@ struct ServiceSpace {
     std::set<Point> obstacles;
     // Existing approach endpoints can be graded or paved, but not blocked.
     std::set<int> floorGoals;
+    // Prefer service sites whose viewing clearance misses planned homes.
+    std::span<const RegionSpan> homeCores;
 };
 
 struct ServiceSite {
@@ -30,12 +32,14 @@ struct ServiceSite {
     // Another level does not compete for ground access, but its
     // projected terrain can still hide a building at this site.
     bool visible=true;
+    int homeCells=0;
 };
 
 struct RepairHut {
     Point at,center;
     int level;
     bool operator==(const RepairHut&) const = default;
+    void VisitClearance(const std::function<void(Point)>& visit) const;
 };
 
 class BridgeService {

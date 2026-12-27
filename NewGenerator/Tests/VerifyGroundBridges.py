@@ -7,7 +7,7 @@ from pathlib import Path
 from VerifyBoundaryFill import native_pier, state
 from VerifyDryCliffs import inside_local_size, local_bounds, require, run
 from VerifyJunctions import native_catalog
-from VerifyPathCurves import audit_chain, check_published, instrumented_cli, paved_ports, run_demands, trail_ports
+from VerifyPathCurves import inland_water_assignment, audit_chain, check_published, instrumented_cli, paved_ports, run_demands, trail_ports
 from VerifyPathRamps import selection_guard
 from VerifyPathEnds import locked_stops, terminal_ports
 from VerifyPathIntersections import verify_crossings
@@ -16,8 +16,7 @@ from VerifyWater import verified_dry_contacts, DIRECTIONS, map_cells, native_wat
 
 def lake_cli(args,damage=False):
     source = (Path(__file__).resolve().parents[1]/'Main.cpp').read_text(encoding='utf-8')
-    anchor = '    water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed,settlement,settings.play.area,drawing,\n            settings.demands.empty() && settings.straightRamps.empty() ? settings.traffic.Highways() : 0);'
-    require(source.count(anchor)==1,'missing water source')
+    anchor = inland_water_assignment(source)
     body = """
     WaterBody body{};
     body.kind=WaterKind::Lake;

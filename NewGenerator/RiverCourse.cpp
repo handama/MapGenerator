@@ -309,6 +309,11 @@ double SectionWidth(int station,int width,std::uint32_t seed)
 double ReachWidth(ValleyProfile profile,double t,int width)
 {
     if (profile==ValleyProfile::Local) return width;
+    // Leave the exterior sections narrow where several home sectors
+    // flank the same course. GuideFromWalk preserves total water area.
+    if (profile==ValleyProfile::UpperPool) t*=.5;
+    if (profile==ValleyProfile::CentralPool || profile==ValleyProfile::UpperPool)
+        return 5.+(width-5)*std::pow(std::sin(std::numbers::pi*t),4)*8./3.;
     if (profile==ValleyProfile::Headwater) t*=.5;
     if (profile==ValleyProfile::Estuary) {
         // Spend most of the width in the last reach. GuideFromWalk
@@ -478,6 +483,54 @@ WaterBody GuideFromWalk(const HeightField& map,std::vector<Position>& walk,int w
 }
 }
 
+WaterBody SurveyRiverPath(const HeightField& map,std::span<const GuidePosition> path,
+    int area,std::uint32_t seed)
+{
+    if (path.size()<4) return {};
+    std::vector<Position> walk{path.front(),path[1]};
+    double length=0.,station=1.;
+    for (std::size_t i=2;i+1<path.size();++i) {
+        const double step=Distance(path[i-1],path[i]);
+        while (station<length+step) {
+            walk.push_back(path[i-1]+(path[i]-path[i-1])*((station-length)/step));
+            ++station;
+        }
+        length+=step;
+    }
+    if (length<8.) return {};
+    if (Distance(walk.back(),path[path.size()-2])<.5) walk.pop_back();
+    walk.push_back(path[path.size()-2]);
+    walk.push_back(path.back());
+    const int width=std::max(4,int(std::round(area/length)));
+    if (!map.symmetry.Enabled()) {
+        // A free mouth has no prescribed image. Leave room for both
+        // lips on the side it actually reaches. Translate the lip along
+        // that side and taper the displacement into the original bend.
+        // This prevents the outer bank clipping a one-cell corner.
+        const double run=std::min(length*.45,3.*width+2.*ShoreClearance);
+        for (bool back:{false,true}) {
+            const auto point=[&](std::size_t i)->Position& {return walk[back ? walk.size()-1-i : i];};
+            const auto tip=point(0).Cell();
+            const double u=tip.x-tip.y,v=tip.x+tip.y-map.Extent();
+            const bool lateral=map.Width()-std::abs(u)<map.Height()-std::abs(v);
+            const double side=lateral ? map.Height() : map.Width();
+            const double limit=side-std::min(.32*side,width+2.*ShoreClearance);
+            const double along=lateral ? v : u;
+            // An integral displacement preserves the parity of the two
+            // samples straddling the diagonal clip, including half ties.
+            const double shift=std::round(.5*(std::clamp(along,-limit,limit)-along));
+            const Position change{shift,lateral ? shift : -shift};
+            for (std::size_t i=0;shift && i<walk.size() && i<run;++i) {
+                const double t=i>1 ? (i-1)/run : 0.;
+                point(i)=point(i)+change*(1.-t*t*(3.-2.*t));
+            }
+        }
+    }
+    auto body=GuideFromWalk(map,walk,width,seed,area,ValleyProfile::Local);
+    body.reversible=map.symmetry.Enabled();
+    return body;
+}
+
 double SpringBend(double length,int width)
 {
     return std::min(length*.06,width*.6);
@@ -509,9 +562,24 @@ WaterBody PlanRiverReach(const HeightField& map,int width,std::uint32_t seed,Poi
 {
     const bool split=destination==RiverDestination::ThroughJunction;
     if (split && via.empty()) throw std::logic_error("missing surveyed river junction");
+    // Limit lateral drift where neighbouring courses or complete home
+    // orbits share the banks. Keep the longitudinal noise and let the
+    // normal bend and width surveys work on the constrained centreline.
+    const auto confine=[&](auto& points,Point start,Point finish) {
+        if (profile!=ValleyProfile::CentralPool && profile!=ValleyProfile::UpperPool) return;
+        const auto a=Center(start),b=Center(finish);
+        const auto side=Position{a.y-b.y,b.x-a.x}*(1./std::max(1.,Distance(a,b)));
+        constexpr double room=3.;
+        for (auto& p:points) {
+            const auto d=p-a;
+            const auto lateral=d.x*side.x+d.y*side.y;
+            p=p+side*(room*std::tanh(lateral/room)-lateral);
+        }
+    };
     auto walk=WalkToJunction(map,source,split ? via.front() : mouth,width,seed,{},
         split ? via.first(0) : via,split ? RiverDestination::Basin : destination);
     if (walk.empty() || !BendLongReaches(map,walk,width,seed)) return {};
+    confine(walk,source,split ? via.front() : mouth);
     std::size_t junction=0;
     if (split) {
         // Keep the actual junction on the symmetry axis. Only the ends
@@ -519,6 +587,7 @@ WaterBody PlanRiverReach(const HeightField& map,int width,std::uint32_t seed,Poi
         // one bank survey and one width normalisation across the joint.
         auto lower=WalkToJunction(map,via.front(),mouth,width,seed,{},via.subspan(1),destination);
         if (lower.empty() || !BendLongReaches(map,lower,width,seed)) return {};
+        confine(lower,via.front(),mouth);
         walk.pop_back();
         junction=walk.size()-1;
         walk.insert(walk.end(),lower.begin()+2,lower.end());

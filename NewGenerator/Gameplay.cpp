@@ -85,11 +85,7 @@ PlayableMap::PlayableMap(const MapDomain& map,const CliffRules& art,const Terrai
         hold(landing.at);
         if (landing.destination) hold(*landing.destination);
     }
-    for (const auto& hut : huts) {
-        hold(hut.at);
-        MapGenConnections::ForEachTerrainViewHeightLimit({hut.at.x,hut.at.y},hut.level,12,
-            [&](MapGenConnections::XY xy,int) { hold({xy.first,xy.second}); });
-    }
+    for (const auto& hut : huts) hut.VisitClearance(hold);
     for (const auto& link : bridges.spans) {
         const auto& span=link.span;
         for (int row=-1; row<=span.Length()+1; ++row) for (int lane=-3; lane<=3; ++lane)
@@ -203,6 +199,7 @@ void TerrainGeneration::DecorateLandforms(PlayableMap& world,int wave)
     auto frames=Audit(world.stages,"decorative-frames.tsv","id\tx\ty\ttile\tsubtile\tlevel\tslope\twalkable");
     const auto plots=world.LandformSites();
     if (plots.empty()) return;
+    world.landformFloor.resize(world.cells.size());
     auto traffic=world.Walking();
     struct Draft {
         std::vector<std::tuple<Point,MapCell,int>> edits;
@@ -337,6 +334,7 @@ void TerrainGeneration::DecorateLandforms(PlayableMap& world,int wave)
             const auto i=world.domain.Index(p);
             world.cells[i]=c;
             occupy(p,backs.erase(p) ? MapDomain::Outside : z);
+            world.landformFloor[i]=!c.tile && !c.slope && world.walkable[i]==c.elevation;
             frames<<id<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<c.tile<<'\t'<<int(c.subTile)<<'\t'
                 <<int(c.elevation)<<'\t'<<int(c.slope)<<'\t'<<world.walkable[i]<<'\n';
         }

@@ -365,6 +365,9 @@ private:
     bool BindJunction(const MapDomain& map,std::span<PathCurve> arms,std::span<const PathFixture> fixtures) const;
     void AddBankArm(TerrainPlan& terrain,PathCurve& arm,PathBridge& link,
         std::set<Point>& clearance,const CliffRules& rules);
+    struct BankContact { std::size_t section; Point at; int end; };
+    std::vector<BankContact> BankContacts(const PathCurve& arm) const;
+    bool NeedsBankContact(const TerrainPlan& terrain) const;
     bool JoinBankArm(TerrainPlan& terrain,const PathCurve& arm,std::size_t node,
         std::set<Point>& clearance,const CliffRules& rules);
     bool BindIslandRoads(TerrainPlan& terrain,PathBridges& bridges,std::set<Point>& clearance,const CliffRules& rules);
@@ -443,6 +446,7 @@ private:
         std::span<const PathEnd> joins,std::optional<PathUse> shared={});
     Change ShareSection(const MapDomain& domain,const PathCurve& line,const PathCurve& incoming,
         std::array<Point,2> limits,std::span<const PathFixture> fixtures);
+    void BindHighwayEnds(const TerrainPlan& terrain,std::span<const PathFixture> fixtures);
     Change InsertJunction(const MapDomain& domain,Proposal& proposal,std::span<const PathFixture> fixtures);
     std::size_t nextNode_=0;
     std::vector<PathCurve> sections_;
@@ -466,7 +470,10 @@ private:
     // A coordinated route traverses the same ordered boundaries as its
     // next image. A mirror can retain or reverse station order.
     // Deck choices refer to the original down-going stations only.
-    struct ReturnRoute { std::size_t partner; std::set<Point> decks; bool reversed=true; };
+    // A surveyed deck is a choice on an individual route. Only a
+    // nontrivial map action also requires a corresponding return route.
+    std::map<std::size_t,std::set<Point>> highwayDecks_;
+    struct ReturnRoute { std::size_t partner; bool reversed=true; };
     std::map<std::size_t,ReturnRoute> returns_;
     using GradeKey=std::pair<Point,int>;
     std::map<GradeKey,GradeKey> partners_;

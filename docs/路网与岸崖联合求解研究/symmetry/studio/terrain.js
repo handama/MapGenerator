@@ -18,7 +18,7 @@ function settings(opts){
  const k=pick(r,[0,-1,-2,-3,2,2,2,2,3,4,0,2]),kind=opts.kind??k
  const geo=geometry(kind),n=geo.count
  const relief=randomStream(seed,'relief-mode')(),channel=randomStream(seed,'channel-mode')()
- const land=opts.land??(relief<1/8?8:pick(randomStream(seed,'mountains'),[0,1,1,2,2,3,3,4,4,5,5,6,6,7]))
+ const land=opts.land??(relief<1/4?8:pick(randomStream(seed,'mountains'),[0,1,1,2,2,3,3,4,4,5,5,6,6,7]))
  const wet=opts.wet??(channel<.1?8:channel<.18?9:pick(randomStream(seed,'water'),land?[0,0,1,1,2,2,3,4,5,6,7]:[1,2,3,5,6,7]))
  const roadDraw=pick(randomStream(seed,'roads'),wet===2?[1,2,2,2,3]:[0,0,0,1,1,2,3,4])
  const roads=opts.roads??(roadDraw&&wet!==2?pick(randomStream(seed,'network'),[roadDraw,roadDraw,5,6]):roadDraw)
@@ -119,8 +119,9 @@ function compose(opts){
  function stroke(layer,curve,width,repeat=true){
   const out=({ridge,peaks,valley,river,isles})[layer]
   if(layer==='ridge')spines.push(curve)
-  for(let k=0;k<(repeat?n:1);k++){
-   const pts=curve.map(a=>geo.transform(a,k))
+  const copies=(layer==='river'||layer==='isles')?(opts.waterOrder||n):n
+  for(let k=0;k<(repeat?copies:1);k++){
+   const pts=curve.map(a=>geo.transform(a,k*(n/copies)))
    band(out,pts,width,.4)
    strokes.push({layer,pts,width})
   }
@@ -229,7 +230,21 @@ function compose(opts){
   if(wet===1&&w()<.7)curve(t=>mix(bay(.23),p(.71,coast*.42),t),t=>.15-.1*t,'river')
  }
  function wider(t){return C(5*t+shift)*.65+.5}
- if(wet===2||wet===4){
+ if(wet===2&&(opts.waterOrder||n)===2&&(opts.scale??100)>=45){
+  const mouths=Math.floor(stream('reach-endings')()*3)
+  const heading=geo.mirror?axis+PI/2:axis,gap=.22+.04*w(),radius=.09
+  const pad=radius+12/(opts.scale??100),origin=frame(heading,0,gap)
+  function extent(sign,open){
+   const dir=polar(heading,sign)
+   let edge=2
+   for(let i=0;i<2;i++)if(abs(dir[i])>1e-8)
+    edge=Math.min(edge,(Math.sign(dir[i])-origin[i])/dir[i])
+   return open?edge+pad:Math.max(.18,edge-pad-.15*w())
+  }
+  const left=extent(-1,mouths===2),right=extent(1,mouths>=1)
+  curve(t=>plus(origin,frame(heading,(left+right)*t-left,.18*sway*S(t*PI)*S(2*PI*t+shift))),
+   t=>radius*(1+.26*S(7*t+shift)),'river')
+ }else if(wet===2||wet===4){
   const offset=.23+.27*w(),limit=wet===2?1:2+Math.floor(w()*2)
   const scale=wet===4?Math.sqrt(4/(limit*n)):Math.sqrt(2/n)
   const reach=geo.mirror?axis:pick(w,[-PI/4,PI/4,axis])

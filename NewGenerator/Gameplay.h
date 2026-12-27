@@ -80,7 +80,8 @@ private:
     void ProtectStartingViews();
     struct GrowthPlan { int limit; std::vector<Point> exterior; };
     GrowthPlan GrowthLimit(const AccessCosts& costs,std::span<const int> until,int area,const PlayOptions& options);
-    int HomeMineralRoom(int budget) const;
+    struct HomeRoom { int cells=0,margin=0,anchors=0; };
+    HomeRoom HomeMineralRoom(int budget) const;
     bool MineralGround(Point p,std::size_t i) const;
     void PlaceFields(int budget,const std::vector<std::vector<int>>& distance);
     void ReserveLakeTechnology(const AccessCosts& distance);
@@ -93,6 +94,9 @@ private:
     void ProtectView(Point at,int level);
     enum class StartSurface : std::uint8_t { Excluded, Flat, Road };
     std::vector<bool> occupied,gradedFrames;
+    // Keep late landforms locked against grading and structural details.
+    // Only surface vegetation may share their unobstructed interior.
+    std::vector<bool> landformFloor;
     std::vector<StartSurface> startSurface;
     LocalWalkGraph::Regions beforeNature;
     void CheckRegionalAccess(std::span<const std::uint8_t> slopes) const;

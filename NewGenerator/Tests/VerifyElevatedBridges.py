@@ -6,7 +6,7 @@ from VerifyBoundaryFill import edge_cells, edge_vertices, state
 from VerifyDryCliffs import write_fixture, run, require, theater_tiles
 from VerifyGroundBridges import position, read_map
 from VerifyJunctions import native_catalog
-from VerifyPathCurves import instrumented_cli, audit_chain, check_published, paved_ports, trail_ports
+from VerifyPathCurves import inland_water_assignment, instrumented_cli, audit_chain, check_published, paved_ports, trail_ports
 from VerifyPathEnds import locked_stops, terminal_ports
 from VerifyPathIntersections import verify_crossings
 from VerifyPathRamps import audit_passages, selection_guard
@@ -50,6 +50,24 @@ def valley(args,name,seed,axis=False,reverse=False,far=80,trail=False,extra=(),b
     (d/'generate.log').write_text(result.stdout,encoding='utf8')
     print(name, result.stdout.strip(),flush=True)
     return d,command,result,ends
+
+
+def deck_contacts(directory, prefix, source):
+    # Refitting the free arcs renumbers their edges. Resolve a station
+    # against its own snapshot, keeping the cell, face and all span fields.
+    curves = contours(directory/source)
+    for span in table(directory/(prefix+'-ground-bridges.tsv')):
+        for side in ('from','to'):
+            rim, edge = int(span[side+'-contour']), int(span[side+'-edge'])
+            edges = curves[rim][2]
+            require(0 <= edge < len(edges), 'bridge contact outside original contour')
+            span[side+'-edge'] = edges[edge]
+        yield span
+
+
+def check_plateau_contacts(d):
+    require(list(deck_contacts(d,'planned','before-clearance.txt')) ==
+            list(deck_contacts(d,'confirmed','confirmed-contours.txt')), 'changed physical deck contacts')
 
 
 def inspect_heads(args,d,roads,overlays,trail,*,count=1,spaced=False):
@@ -938,8 +956,7 @@ def gorge_cli(args):
     # Only the starting relief and a single river are supplied. The public
     # junction fixture's winding river crosses a plateau from edge to edge.
     code='#define INTEGRATION_FIXTURE\n#include "Tests/JunctionContracts.cpp"\n'+code
-    anchor='water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed,settlement,settings.play.area,drawing,\n            settings.demands.empty() && settings.straightRamps.empty() ? settings.traffic.Highways() : 0);'
-    require(code.count(anchor)==1,'water planning stage moved')
+    anchor = inland_water_assignment(code)
     code=code.replace(anchor,r'''
     std::ifstream input(settings.out.parent_path()/"river.txt");
     int direction,width;

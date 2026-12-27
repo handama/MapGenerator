@@ -2,7 +2,7 @@
     // strokes before fitting an island to its native landing district.
     if (islands) {
         Random r(seed,"island partition");
-        const bool single=islands==10,split=islands==11;
+        const bool single=islands==10,split=islands==11 || (!single && n==1);
         const int seats=std::max(1,players/n);
         const int parties=single?1:split?n*seats:n;
         const double arc=2*pi/n,spin=axis+(group.Reflection()?0.:(r()-.5)*arc*.55);

@@ -12,6 +12,13 @@
 
 namespace NewGenerator
 {
+void RepairHut::VisitClearance(const std::function<void(Point)>& visit) const
+{
+    visit(at);
+    MapGenConnections::ForEachTerrainViewHeightLimit({at.x,at.y},level,12,
+        [&](MapGenConnections::XY xy,int) {visit({xy.first,xy.second});});
+}
+
 std::vector<Point> RepairEnd::Sites() const
 {
     std::vector<Point> sites;
@@ -154,6 +161,10 @@ BridgeService::BridgeService(const MapDomain& domain,const CliffRules& rules,std
                         return domain.Contains(at) ? cells[domain.Index(at)].elevation : -1;
                     });
                     if (!site.visible) why="occluded";
+                    if (!space.homeCores.empty())
+                        RepairHut{p,end.Center(),end.bank.z}.VisitClearance([&](Point q) {
+                            site.homeCells+=Covers(space.homeCores,q);
+                        });
                     sites_[i].push_back(std::move(site));
                 }
             }
@@ -173,6 +184,7 @@ struct ServiceWalk {
     bool required;
     std::vector<int> trace,bypass;
     const ShelfTransfer* transfer=nullptr;
+    int homeCells=0;
 };
 using Layout=std::vector<ServiceWalk>;
 
@@ -195,7 +207,9 @@ int SeparationSquared(Point a,Point b)
 // Physical ends occur in pairs. Cover every repairable span first, then
 // compare the legal placements in the order of §21. All terms are additive.
 struct ServiceCost {
-    int uncovered=0,unserved=0;
+    // Preserve bridge and end coverage first. A hut still needs its
+    // view clear after the player plots have been populated.
+    int uncovered=0,unserved=0,homeCells=0;
     std::int64_t shortfall=0;
     int close=0,crowding=0,central=0,mirror=0;
     std::int64_t lane=0,steps=0;
@@ -213,6 +227,7 @@ struct Assignment {
         const auto& end=ends[w.end];
         const auto c=end.Center(),p=w.target;
         --cost.unserved;
+        cost.homeCells+=w.homeCells;
         if (!huts[w.end^1]) --cost.uncovered;
         cost.tie+=CoordinateHash(p.x,p.y,CoordinateHash(c.x,c.y,seed));
         if (nearby) {
@@ -373,7 +388,7 @@ std::vector<RepairHut> BridgeService::AllocateRepairHuts(const PathBridges& brid
     for (int i=0; i<int(ends_.size()); ++i) {
         ServiceGroup group{{i},{}};
         for (const auto& site : sites_[i]) if (site.visible) {
-            ServiceWalk w{i,site.at,false,site.walk,{}};
+            ServiceWalk w{i,site.at,false,site.walk,{},nullptr,site.homeCells};
             if (preservesBank(w,std::array{wheels_.Index(site.at)}))
                 group.alternatives.push_back({std::move(w)});
         }

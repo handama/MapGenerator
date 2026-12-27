@@ -285,14 +285,18 @@ void PlayableMap::ScatterNature(const PlayOptions& options,std::span<const std::
             if (distance<next) { next=distance; fringe.push_back(q); }
         }
     }
+    // A rock overlay can turn an opened cliff back into a hidden cell again.
+    for (auto p:paving.backAccess) base[domain.Index(p)]=0;
     // Old medium size slider = 1. Keep this independent of the LAT density.
     const double budget=std::min(.8,12.*options.treeBudget*options.vegetation/(100.*area));
     Each([&](Point p,std::size_t i) {
         auto& c=cells[i];
         const bool graded=!slopes.empty() && slopes[i] && c.tile==rules.TreadTile(slopes[i]);
         const bool shoreline=coast[i]==0 && rules.Surface(c.tile,c.subTile).terrain==14;
-        if (!base[i] || occupied[i] || (gradedFrames[i] && !graded) || c.overlay!=255 || walkable[i]<0 ||
-            space.reserved[i] || fixed.clearLandings[i] || fixed.keyFrames[i] ||
+        const bool floor=!landformFloor.empty() && landformFloor[i];
+        if (!base[i] || ((occupied[i] || space.reserved[i]) && !floor) ||
+            (gradedFrames[i] && !graded) || c.overlay!=255 || walkable[i]<0 ||
+            fixed.clearLandings[i] || fixed.keyFrames[i] ||
             (!fixed.overhead.empty() && fixed.overhead[i]) || !Visible(p,c.elevation)) return;
         const auto style=rules.MaterialOf(c.tile);
         if (style==Cover::Pavement || (c.tile && style==Cover::Clear && !graded && !shoreline)) return;

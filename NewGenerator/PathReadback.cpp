@@ -74,6 +74,13 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
                 throw std::runtime_error("overlapping path fixture mouths");
         }
     }
+    // A native flat elbow can be an ordinary piece or the common
+    // endpoint of two streets. Only the latter owns a graph node.
+    // Decode and check its actual frames, levels and ports below.
+    std::set<Point> boundTurns;
+    for (const auto& stamp : paths.FixedNodes())
+        if (stamp.shape->ports.size()==2 && !stamp.shape->IsGrade() && !stamp.shape->IsSpan())
+            for (const auto& f : stamp.shape->frames) boundTurns.insert(stamp.origin+f.offset);
     for (int y=0; y<domain.Extent(); ++y) for (int x=0; x<domain.Extent(); ++x) {
         const Point at{x,y};
         if (!domain.Contains(at)) continue;
@@ -82,7 +89,8 @@ void VerifyPath(const MapDomain& domain,const CliffRules& rules,std::span<const 
         // An ordinary grade and a four-step cliff fixture share the same
         // native row art. The surface transaction owns only the former.
         const bool graded=!slopes.empty() && slopes[domain.Index(at)];
-        if (const auto* fixture=rules.DecodeFixture(cell.tile); fixture && !graded) {
+        if (const auto* fixture=rules.DecodeFixture(cell.tile); fixture && !graded &&
+            (fixture->ports.size()!=2 || fixture->IsGrade() || boundTurns.contains(at))) {
             // A single image can span several rows using the same sub-tile.
             // The first visible occurrence in map order establishes the origin.
             const auto frame=std::ranges::find(fixture->frames,cell.subTile,&CliffFrame::subTile);

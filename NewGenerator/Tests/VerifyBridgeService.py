@@ -161,7 +161,8 @@ def mixed(args,name,reverse):
     publish(args,d,cmd,result,4)
     require([row['result'] for row in table(d/'planned-path-edits.tsv')]==['connected'],'missing junction')
     spans = table(d/'confirmed-ground-bridges.tsv')
-    require(len(spans)==2 and spans==table(d/'planned-ground-bridges.tsv'),'decks')
+    require(len(spans)==2, 'missing span')
+    h.check_plateau_contacts(d)
     ground,deck = b.read_map(d)
     heads = h.inspect_heads(args,d,ground,deck,False,count=2)
     graph = r.PhysicalGraph(args,d,bridges=r.bridge_sockets(spans),heads=heads)
@@ -286,7 +287,8 @@ def rejected_buildings(args):
     all_sites = {b.position(r) for r in table(d/'repair-sites.tsv')}
     replay(args,d,cmd,'single',reserved={p for p in all_sites if p[0]<mid},count=1)
     replay(args,d,cmd,'empty',reserved=all_sites,count=0,unrepairable=True)
-    first,second = (d/'map.yrm').read_text(encoding='ascii').split('[Structures]')[1].strip().splitlines()
+    section = (d/'map.yrm').read_text(encoding='ascii').split('[Structures]',1)[1]
+    first,second = section.split('[',1)[0].strip().splitlines()
     _,data = first.split('=')
     x,y = b.position(huts[0])
     def move(u,v):
@@ -300,8 +302,8 @@ def rejected_buildings(args):
             ('flipped',[move(y,x),second],'invalid repair site or access'),
             ('second-row',[move(x+x-c,y),second],'invalid repair site or access'),
             ('same-bank',[first,'1='+move(*other).split('=')[1]],'duplicate service for bank'),
-            ('faction',[first.replace('Neutral','Russia'),second],'invalid repair structure owner'),
-            ('type',[first.replace('CABHUT','CABHUT2'),second],'invalid repair structure owner')]:
+            ('faction',[first.replace('Neutral','Russia'),second],'invalid structure owner'),
+            ('type',[first.replace('CABHUT','CABHUT2'),second],'scenario terrain or structure readback mismatch')]:
         replay(args,d,cmd,name,lines=lines,error=error)
     replay(args,d,cmd,'wrong-end',wrong=True,error='unexpected repair hut or wrong bank')
     ring = [(x+dx,y+dy) for dx,dy in ((0,-1),(0,1),(-1,0),(1,0))]
@@ -364,7 +366,11 @@ def network(args):
     shared.out = args.out/'shared'
     n.shared_plateaus(shared)
     for path in shared.out.glob('*/map.yrm'):
-        audit_service(path.parent,2)
+        if path.parent.name=='descent':
+            require(not (path.parent/'repair-sites.tsv').exists() and 'CABHUT' not in path.read_text(encoding='ascii'),
+                    'unbridged trails acquired repair huts')
+        else:
+            audit_service(path.parent,2)
 
 
 def main():

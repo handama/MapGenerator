@@ -595,11 +595,11 @@ def valley_interchange(args):
         print('PASS lower junction, underpass and access only via ramps',name,flush=True)
 
 
-def plateau_routes(args,name,cli=None,trail=False,mixed=False):
+def plateau_routes(args,name,cli=None,trail=False,mixed=False,*,level_only=False,far=80):
     d = args.out/name
     d.mkdir(parents=True)
     def height(x,y):
-        return 4 if 78<=y<=128 and (25<=x<=50 or 80<=x<=109) else 0
+        return 4 if 78<=y<=128 and (25<=x<=50 or far<=x<=109) else 0
     write_fixture(d/'initial.txt',104,104,height)
     side = trail or mixed
     goals = [(trail,[(30,103,1+trail,4),(103,103,3*(1+trail),4)]),
@@ -609,8 +609,8 @@ def plateau_routes(args,name,cli=None,trail=False,mixed=False):
            '--terrain-wave','50','--heightfield',d/'initial.txt']
     for i,(dirt,ends) in enumerate(goals):
         f = d/f'demand-{i}.txt'
-        f.write_text(''.join(' '.join(map(str,row))+'\n' for row in (*ends,('stop',0,'farm'),('stop',1,'city'))),
-                     encoding='ascii')
+        text = ''.join(' '.join(map(str,row))+'\n' for row in (*ends,('stop',0,'farm'),('stop',1,'city')))
+        f.write_text(text+('level-only\n' if level_only else ''),encoding='ascii')
         cmd += ['--trail-demand' if dirt else '--highway-demand',f]
     r = run([*cmd,'--stages',d,'--out',d/'map.yrm'])
     (d/'generate.log').write_text(r.stdout,encoding='utf8')
@@ -630,6 +630,10 @@ def release_cli(args,which):
     }
     if (!path.Withdraw(which) || path.Withdraw(which))
         throw std::logic_error("cannot release once");
+    // This probe withdraws *after* the ordinary declaration stage.
+    // As for optional services in Main, refresh the surviving graph's
+    // flat nodes before preparing its clearance and contacts.
+    path.DeclareNodes(ground);
 """
     return instrumented_cli(args.out/f'withdraw-cli-{which}',args.cli,'PathClearance.cpp',
                             source[:at]+probe.replace('withdrawn_index',str(which))+source[at:])
@@ -644,7 +648,8 @@ def audit_plateau(args,d,goals,withdrawn=None):
     sockets = {(int(span[key+'-x']),int(span[key+'-y']),face,trail) for key,face in [('first',3),('last',1)]}
     require({(*b.position(r),int(r['facing']),r['kind']=='trail') for r in table(d/'path-mouths.tsv')
              if r['node']==node}==sockets,'lost physical head contact')
-    require(table(d/'planned-ground-bridges.tsv')==[span] and len(table(d/'bridge-stamps.tsv'))==len(overlays)
+    h.check_plateau_contacts(d)
+    require(len(table(d/'bridge-stamps.tsv'))==len(overlays)
             and all(r['node']==node for r in table(d/'bridge-stamps.tsv')),'duplicate or missing span')
     graph = PhysicalGraph(args,d,bridges={node:sockets},heads=heads)
     graph.verify_chains(goals)
@@ -658,9 +663,12 @@ def audit_plateau(args,d,goals,withdrawn=None):
     require(uses('attached-')==uses('')==[(i,i,1-i) for i in live],'changed directed crossing')
     if withdrawn is not None:
         require(uses('before-release-')==[(0,0,1),(1,1,0)] and
-                table(d/'before-release-bridges.tsv')==[span] and
+                table(d/'before-release-bridges.tsv')==table(d/'planned-ground-bridges.tsv') and
                 table(d/'before-release-heads.tsv')==table(d/'planned-heads.tsv'),'moved a shared head')
         require(not (d/'path-junctions.tsv').exists() and len(graph.owned)==2,'obsolete junction or private arm')
+        stops = {r['node'] for r in table(d/'confirmed-path-nodes.tsv') if r['kind']=='stop'}
+        reserved = {r['source'] for r in table(d/'confirmed-fixtures.tsv') if r['kind']=='node'}
+        require(len(stops)==2 and reserved==stops,'stale or missing node reservation after withdrawal')
     else:
         require(len(graph.owned)==6 and len({s for s,_ in chains['0']} & {s for s,_ in chains['1']})==2,
                 'duplicated shared approaches')
@@ -675,16 +683,49 @@ def audit_plateau(args,d,goals,withdrawn=None):
     print('PASS shared high span, retained users',live,flush=True)
 
 
+def audit_shared_descent(d):
+    # Across a dry valley unrestricted trails may use common ramps. Both
+    # requests must traverse the same continuous grade in opposite directions.
+    routes = trace_routes(d,prefix='attached-')
+    forward, reverse = routes['0'][1:-1], routes['1'][1:-1]
+    require(len(forward)==3 and forward==[(s,not back) for s,back in reversed(reverse)],
+            'independent or misdirected descent')
+    grades = {r['node'] for r in table(d/'path-bindings.tsv')}
+    require(len(grades)==2 and not (d/'confirmed-ground-bridges.tsv').exists(),
+            'unexpected crossing on the shared descent')
+    sections = {r['section']:r for r in table(d/'path-sections.tsv')}
+    middle = sections[forward[1][0]]
+    require({middle['from'],middle['to']}==grades and int(middle['level'])==0,'lost low section')
+    road = state(d/'roads.state')
+    for r in table(d/'path-ramps.tsv'):
+        require(r['node'] in grades and road[b.position(r)][:3]==tuple(int(r[k]) for k in ('tile','subtile','level')),
+                'changed native trail slope')
+    print('PASS shared trail descent',flush=True)
+
+
 def shared_plateaus(args):
+    d,c,r,_ = plateau_routes(args,'descent',trail=True)
+    check_published(args,d,c,r)
+    audit_shared_descent(d)
+    # The original 31 rows are legal for a paved bridge only. With a
+    # level requirement, reject overlong wood before any terrain write.
+    d,_,r,_ = plateau_routes(args,'overlong-wood',trail=True,level_only=True)
+    require(r.returncode and 'failed stage=road-plan' in r.stdout and 'invalid elevated span' in r.stdout
+            and not (d/'map.yrm').exists() and not (d/'native-paving.state').exists(),
+            'overlong shared wooden bridge was not rejected at planning')
+    # Exercise exactly 29 rows including the two outer heads.
+    wood_end = 50+29-1
     for mode in ('road','mixed','wood'):
-        d,c,r,goals = plateau_routes(args,mode,trail=mode=='wood',mixed=mode=='mixed')
+        d,c,r,goals = plateau_routes(args,mode,trail=mode=='wood',mixed=mode=='mixed',
+                                    level_only=mode=='wood',far=wood_end if mode=='wood' else 80)
         check_published(args,d,c,r)
         audit_plateau(args,d,goals)
     for which in (0,1):
         cli = release_cli(args,which)
         for trail in (False,True):
             mode = 'wood' if trail else 'road'
-            d,c,r,goals = plateau_routes(args,mode+'-withdraw-'+str(which),cli,trail=trail)
+            d,c,r,goals = plateau_routes(args,mode+'-withdraw-'+str(which),cli,trail=trail,
+                                        level_only=trail,far=wood_end if trail else 80)
             check_published(args,d,c,r)
             audit_plateau(args,d,goals,which)
             for key in ('initial.txt','demand-0.txt','demand-1.txt','confirmed-heads.tsv','bridge-stamps.tsv'):

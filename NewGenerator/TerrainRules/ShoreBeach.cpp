@@ -305,6 +305,14 @@ FrameAttachment AttachNativeFrame(const MapDomain& ground,const CliffRules& rule
     std::set<Point>* competing)
 {
     FrameAttachment result;
+    // A reserved plot must remain buildable after ReserveNativeAprons.
+    // Its clearance applies to the native first row and the unpainted
+    // corners too. These checks use only the candidate's actual offsets.
+    if (!fixed.boundaryClearance.empty() && profile.needsFlatApron)
+        for (const auto offset:shape.beach.minimum) {
+            const auto p=origin+offset;
+            if (ground.Contains(p) && fixed.OpenGround(ground.Index(p))) return {p};
+        }
     for (const auto& frame : shape.frames) {
         const auto at=origin+frame.offset;
         if (!ground.Contains(at)) continue;
@@ -313,9 +321,12 @@ FrameAttachment AttachNativeFrame(const MapDomain& ground,const CliffRules& rule
             if (!HasFlatApron(ground,rules,fixed,at,datum+frame.elevation,frame,settled)) return {at};
             // An unpaved path can move. Prefer a free landing but never
             // treat its guide as occupied ground.
-            if (!fixed.excludesApron.empty()) for (int dy=-1; dy<=1; ++dy) for (int dx=-1; dx<=1; ++dx) {
+            if (!fixed.excludesApron.empty() || !fixed.boundaryClearance.empty())
+            for (int dy=-1; dy<=1; ++dy) for (int dx=-1; dx<=1; ++dx) {
                 const auto p=at+Point{dx,dy};
                 if (!ground.Contains(p)) continue;
+                if (fixed.OpenGround(ground.Index(p))) return {p};
+                if (fixed.excludesApron.empty()) continue;
                 const auto contact=fixed.excludesApron[ground.Index(p)];
                 const bool face=dry && std::abs(dx)+std::abs(dy)==1;
                 // A diagonal mouth can need a cell outside the nominal
@@ -438,6 +449,7 @@ std::vector<BeachStation> PaintShoreBeach(const HeightField& ground,const CliffR
     const auto available=[&](Point at,int datum) {
         if (!flatGround(at,datum) || ground.fixtures.Obstacles().RequiresFrame(at)) return false;
         const auto index=ground.Index(at);
+        if (draft.OpenGround(index)) return false;
         return !draft.clearLandings[index] || bridgeLandings[index] ||
             (!draft.excludesApron.empty() && draft.excludesApron[index]==TerrainDraft::ApronConflict::Flexible);
     };

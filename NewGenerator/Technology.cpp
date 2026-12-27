@@ -864,6 +864,26 @@ void PlayableMap::PlaceFacilities(const std::vector<std::vector<int>>& distance)
         }
         std::set<int> approachRoutes;
         grant=budget.Allocate(contests,salt,[&](const Grant& offer) {
+            // Equal credit can be split into different numbers of
+            // buildings inside a team. Require complete private orbits
+            // before choosing among the already enumerated bids.
+            if (formation.order>1) for (const auto* job:offer.jobs) {
+                if (!std::has_single_bit(job->players) || job->island) continue;
+                const int owner=std::countr_zero(job->players);
+                if (owner>=formation.members) {
+                    if (std::ranges::none_of(offer.jobs,[&](const auto* base) {
+                        return base->players==(1u<<(owner%formation.members)) &&
+                            base->type==job->type && !base->island &&
+                            FoundationImage(domain,*base,owner/formation.members)==job->at;
+                    })) return false;
+                } else for (int k=1;k<formation.order;++k) {
+                    const auto at=FoundationImage(domain,*job,k);
+                    if (!at || std::ranges::none_of(offer.jobs,[&](const auto* peer) {
+                        return peer->players==formation.Rotate(job->players,k) &&
+                            peer->type==job->type && !peer->island && peer->at==*at;
+                    })) return false;
+                }
+            }
             if (!publicBanks.empty() || !paving.transfers.empty() || !space.floorGoals.empty()) {
                 if (approachRoutes.empty() && !KeepsApproaches(traffic,{},&approachRoutes)) return false;
                 std::vector<Point> removed;

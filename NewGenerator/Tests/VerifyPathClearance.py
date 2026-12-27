@@ -7,7 +7,7 @@ from VerifyDryCliffs import check_stage_order, require, run, theater_tiles, writ
 from VerifyFixtureLayout import declarations
 from VerifyJunctions import native_catalog
 from VerifyIndependentPaths import components
-from VerifyPathCurves import audit_chain, check_published, instrumented_cli, paved_ports, run_demands, table
+from VerifyPathCurves import inland_water_assignment, audit_chain, check_published, instrumented_cli, paved_ports, run_demands, table
 from VerifyPathEnds import audit_stops, terminal_ports
 from VerifyWater import connected, contours, native_water_frames, verify_beach, verify_shore_apron
 
@@ -129,8 +129,7 @@ def fixture_cli(args):
     # Provide only the initial water polygon. The standard CLI owns all
     # reference arcs, region queries, path decisions, edits and paving.
     main = (Path(__file__).resolve().parents[1]/'Main.cpp').read_text(encoding='utf-8')
-    anchor = '    water=PlanWaterGuides(ground,settings.water,settings.density,settings.seed,settlement,settings.play.area,drawing,\n            settings.demands.empty() && settings.straightRamps.empty() ? settings.traffic.Highways() : 0);'
-    require(main.count(anchor)==1,'water source changed')
+    anchor = inland_water_assignment(main)
     initial = '''
     WaterBody body{};
     body.kind=WaterKind::Lake;

@@ -32,6 +32,37 @@
             break;
         }
         case Reaches: case Lakes: {
+            if (wet==Reaches && waterOrder==2 && scale>=45.) {
+                // Two separate valleys. Set the ends against the same
+                // diamond as the four-arm drawing, before aspect stretch.
+                // Under reflection the courses run along the mirror line.
+                Random ends(seed,"reach-endings");
+                const int mouths=int(ends()*3);
+                const auto along=polar(mirror ? axis+pi/2 : axis);
+                // Leave a central dry strip and two outside home rows.
+                // Keep the maximum drift below a channel half-width.
+                const double gap=.22+.04*flow();
+                const auto origin=along.side()*gap;
+                const double radius=.09;
+                const double pad=radius+(ShoreClearance+MinimumPlateauSection)/scale;
+                const auto extent=[&](V dir,bool open) {
+                    double edge=2.;
+                    for (int sign:{-1,1}) {
+                        const double slope=dir.x+sign*dir.y;
+                        if (std::abs(slope)<1.e-8) continue;
+                        edge=std::min(edge,(std::copysign(std::numbers::sqrt2,slope)-
+                            origin.x-sign*origin.y)/slope);
+                    }
+                    return open ? edge+pad : std::max(.18,edge-pad-.15*flow());
+                };
+                const double left=extent(along*(-1.),mouths==2);
+                const double right=extent(along,mouths>=1);
+                stroke(Stream,[&](double t) {
+                    return origin+along*((left+right)*t-left)+
+                        along.side()*(.18*sway*sin(t*pi)*sin(2*pi*t+shift));
+                },[&](double t){return radius*(1.+.26*sin(7*t+shift));});
+                break;
+            }
             const double offset=.23+.27*flow();
             const int limit=wet==Reaches?1:2+int(flow()*2);
             const double factor=wet==Lakes?sqrt(4./(limit*n)):sqrt(2./n);

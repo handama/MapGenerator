@@ -3664,7 +3664,7 @@ void CheckSolution(const HeightField& ground,const CliffRules& rules,const std::
     std::span<const FixedBoundaryPiece> through)
 {
     std::map<std::tuple<BoundaryFamily,int,CliffPort>,std::size_t> ports;
-    std::set<std::pair<std::size_t,CliffPort>> edgeEnds;
+    std::map<std::pair<std::size_t,CliffPort>,unsigned> edgeEnds;
     std::map<Point,std::uint8_t> dryNeighborFaces;
     std::vector<std::size_t> owners(static_cast<std::size_t>(ground.Extent())*ground.Extent(),contours.size());
     const auto claim=[&](Point at,std::size_t contour) {
@@ -3691,7 +3691,7 @@ void CheckSolution(const HeightField& ground,const CliffRules& rules,const std::
             for (const auto& frame : shape.frames) {
                 const auto at=piece.origin+frame.offset,d=vertex-at;
                 if ((d.x==0 || d.x==1) && (d.y==0 || d.y==1) && ground.Bounds().PerimeterCell(at)) {
-                    edgeEnds.emplace(piece.contour,At(shape.ports[piece.entry^side],piece.origin));
+                    edgeEnds[{piece.contour,At(shape.ports[piece.entry^side],piece.origin)}]|=1u<<side;
                     break;
                 }
             }
@@ -3771,8 +3771,16 @@ void CheckSolution(const HeightField& ground,const CliffRules& rules,const std::
             if (edgeEnds.contains({owner,port})) continue;
             throw std::runtime_error("open boundary port at "+Coordinate(port.cell));
         }
-        if (found->second!=owner)
-            throw std::runtime_error("boundary port crossed into another contour at "+Coordinate(port.cell));
+        const auto peer=found->second;
+        if (peer==owner) continue;
+        const auto here=edgeEnds.find({owner,port}),there=edgeEnds.find({peer,mate});
+        if (here!=edgeEnds.end() && there!=edgeEnds.end()) {
+            if ((here->second&2) && (there->second&1) &&
+                ClippedCornerJoin(ground.Bounds(),contours[owner],contours[peer],port)) continue;
+            if ((there->second&2) && (here->second&1) &&
+                ClippedCornerJoin(ground.Bounds(),contours[peer],contours[owner],mate)) continue;
+        }
+        throw std::runtime_error("boundary port crossed into another contour at "+Coordinate(port.cell));
     }
     for (std::size_t id=0; id<contours.size(); ++id) {
         const auto& contour=contours[id];

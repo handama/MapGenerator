@@ -5,9 +5,9 @@ from pathlib import Path
 from VerifyBoundaryFill import state
 from VerifyCurveArchitecture import verify_curve_architecture
 from VerifyDryCliffs import require
-from VerifyIndependentPaths import components
+from VerifyIndependentPaths import components, published_roads
 from VerifyJunctions import native_catalog
-from VerifyPathCurves import DIRECTIONS, OCTANTS, audit_path, generate, map_cells, paved_ports, table, trail_ports
+from VerifyPathCurves import DIRECTIONS, OCTANTS, audit_path, generate, paved_ports, table, trail_ports
 from VerifyPathEnds import corrupt_export
 
 
@@ -24,9 +24,7 @@ def check_joint(d, remotes, families, leaving, read, catalogs, junctions):
     check_unfilled(d)
     count = len(remotes)
     # Native mixed catalog lists paved mouths first, regardless of demand order.
-    _, raw = map_cells(d/'map.yrm')
-    cells = {(x,y):(t,s,z,0) for x,y,t,s,z,_ in
-             (map(int,r.split()) for r in raw.splitlines()[1:] if not r.startswith('#'))}
+    cells = published_roads(d)
     junction = {p:v for p,v in cells.items() if v[0] in junctions}
     tiles = {v[0] for v in junction.values()}
     require(len(tiles)==1, 'missing or duplicate native junction')
@@ -69,7 +67,7 @@ def check_joint(d, remotes, families, leaving, read, catalogs, junctions):
     moves = table(d/'path-moves.tsv')
     require(len(moves)==count*(count-1) and {(m['node'],int(m['in']),int(m['out'])) for m in moves}
             =={(node,a,b) for a in mouths.values() for b in mouths.values() if a!=b},'wrong native internal moves')
-    groups = components(d,read,catalogs,{True:{},False:{}},omit=junctions)
+    groups = components(d,read,catalogs,{True:{},False:{}},omit=junctions,cells=cells)
     require(len(groups)==count, 'junction does not bind the correct number of distinct arms')
     for i,remote in enumerate(remotes):
         segment, = [g for g in groups if remote[:2] in g]

@@ -599,6 +599,28 @@ std::vector<RegionSpan> ConnectMouthEdges(const MapDomain& map,std::vector<Conto
     return rows;
 }
 
+std::vector<WaterBody> MergeRiverPaths(const MapDomain& map,std::vector<WaterBody> paths)
+{
+    // Connectivity is determined on the in-frame ribbons, not their
+    // extensions outside the board. One new path can join several bodies.
+    std::vector<WaterBody> systems;
+    for (auto& path:paths) {
+        const auto spans=MapInterior(map,path.rims);
+        for (auto it=systems.begin();it!=systems.end();) {
+            if (!RegionSpansMeet(spans,MapInterior(map,it->rims))) { ++it; continue; }
+            path.rims=CombineRegionRims(path.rims,it->rims,RimOperation::Join,false);
+            AddCourses(path,*it);
+            it=systems.erase(it);
+        }
+        systems.push_back(std::move(path));
+    }
+    for (auto& body:systems) if (!body.joinedRivers.empty()) {
+        CloseNarrowGaps(map,body.rims);
+        ConnectMouthEdges(map,body.rims);
+    }
+    return systems;
+}
+
 std::optional<WaterBody> JoinTributary(const HeightField& map,const WaterBody& river,
     WaterBody branch,int branchWidth,int areaLimit,TributarySource source,std::string* issue)
 {
@@ -1089,7 +1111,8 @@ static WaterPlan SelectWaterSystems(const HeightField& boundary,int density,int 
     const auto basinSeed=CoordinateHash(boundary.Width(),boundary.Height(),seed^0x4c414b45u);
     if (boundary.symmetry.Enabled()) return SymmetricBasins(boundary,target,basinSeed,homes,startArea);
     const auto basin=basinSeed%5;
-    if (density>=75 && boundary.Width()>=52 && boundary.Height()>=58 && basin<2) {
+    const auto ticket=WaterTicket(seed);
+    if (density>=75 && boundary.Width()>=52 && boundary.Height()>=58 && ticket==InlandWater::Coast) {
         auto lake=PlanBroadLake(boundary,target,basin==0 ? -1 : static_cast<int>((basinSeed>>9)%4),basinSeed);
         if (!lake.regions.empty()) return lake;
     }
@@ -1097,9 +1120,12 @@ static WaterPlan SelectWaterSystems(const HeightField& boundary,int density,int 
     auto plan=EmptyWaterPlan(boundary,target);
     const int tolerance=std::max(18,size/600);
     const int reach=std::max(40,(boundary.Width()+boundary.Height())*2/3);
-    const double branchShare=std::clamp((reach-144)*.002,0.,.23);
+    const bool branches=ticket==InlandWater::Fork || ticket==InlandWater::Fan;
+    const double branchShare=branches ? std::clamp((reach-144)*.002,.16,.23) : 0.;
     const int riverGoal=high ? target/2 : target-static_cast<int>(target*branchShare*.42);
-    const int quota=high ? 1+CoordinateHash(seed,seed,0xd1a1deu)%3 : std::max(1,span/24);
+    const int capacity=high ? 1+CoordinateHash(seed,seed,0xd1a1deu)%3 : std::max(1,span/24);
+    const int quota=ticket==InlandWater::Lake || ticket==InlandWater::Coast ? 0 :
+        ticket==InlandWater::Parallel || ticket==InlandWater::Fan ? capacity : 1;
     const int maxWidth=std::max(4,std::min({18,span/4,3+density/5}));
     int riverArea=0, landMasses=1;
     for (int course=0; course<quota && riverGoal-riverArea>=2*span && (!high || landMasses<=quota); ++course) {
@@ -1122,7 +1148,7 @@ static WaterPlan SelectWaterSystems(const HeightField& boundary,int density,int 
             // Survey all four sides before repeating one, so the next
             // ordinary channel can find a corridor away from earlier rivers.
             const int side=(firstSide+attempt)%4;
-            const bool inlandMouth=!high && !course && density>=18 && (rank>>12)%5==0;
+            const bool inlandMouth=!high && !course && density>=18 && ticket==InlandWater::Inland;
             const int terminalLength=inlandMouth ? std::max(40,reach*(35+static_cast<int>((rank>>20)%19))/100) : 0;
             auto river=PlanWindingRiver(boundary,fitWidth,density,cliffDensity!=0,rank,side,terminalLength);
             if (river.course.size()<8) continue;
@@ -1135,7 +1161,7 @@ static WaterPlan SelectWaterSystems(const HeightField& boundary,int density,int 
             const int trunkLand=high ? CountDryRegions(boundary,plan,river) : landMasses;
             if (high && (trunkLand<=landMasses || trunkLand>quota+1)) continue;
             const int branchBudget=std::min(remaining-area,static_cast<int>(remaining*branchShare));
-            if (!high || trunkLand<=quota) {
+            if (branches && (!high || trunkLand<=quota)) {
                 if (auto network=PlanTributary(boundary,river,fitWidth,branchBudget,rank); network) {
                     const int networkLand=high ? CountDryRegions(boundary,plan,*network) : trunkLand;
                     if (!high || networkLand<=quota+1) {
@@ -1152,7 +1178,7 @@ static WaterPlan SelectWaterSystems(const HeightField& boundary,int density,int 
         if (!placed) break;
         riverArea+=placed;
     }
-    if (high) {
+    if ((high && ticket!=InlandWater::Lake) || ticket==InlandWater::Coast) {
         auto coast=PlanCoast(boundary,plan,riverArea,target,seed);
         if (!coast.regions.empty()) return coast;
     }
@@ -1198,7 +1224,18 @@ WaterPlan PlanWaterGuides(const HeightField& boundary,int density,int cliffDensi
         ComposeInland(boundary,settlement,area,cliffDensity,seed,plan,drawing,highways,density)) return plan;
     if (boundary.symmetry.Enabled())
         throw std::runtime_error("symmetric area plan rejected: "+std::string(drawing.selection.requested));
-    return PlanWaterGuides(boundary,density,cliffDensity,seed,settlement.slots,area);
+    auto systems=PlanWaterGuides(boundary,density,cliffDensity,seed,settlement.slots,area);
+    // A small or crowded frame can use the ordinary water survey.
+    // Keep its real shorelines and draw only the remaining relief.
+    // Never publish the rejected composition as the selected layout.
+    auto& art=drawing.composition;
+    art.Draw(boundary,seed,cliffDensity,0,drawing.wave,int(settlement.slots.size()),0,false,false,1.,0.);
+    art.drainage=systems.target ? settlement.drainage : InlandWater::None;
+    const bool rivers=std::ranges::any_of(systems.regions,[](const auto& r){return !r.course.empty();});
+    art.wet=rivers ? FreeComposition::Reaches : systems.area ? FreeComposition::Lakes : FreeComposition::Dry;
+    drawing.selection.requested=FreeComposition::waters[art.wet];
+    drawing.arrangement="local-survey";
+    return systems;
 }
 
 CurveRegionValues DescribeWaterOwners(const MapDomain& ground,const WaterPlan& plan)

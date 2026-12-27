@@ -287,7 +287,14 @@ std::vector<std::size_t> MapSymmetry::RimPeers(std::span<const Contour> rims) co
         // the same side. Open faces are identified by directed terminal
         // pairs (edge or junction), not by where most of the run lies.
         // Project seam vertices in the cell-centred coordinate system.
-        const int step=order/AccessOrder(places[i]);
+        // Two open shores of one independent channel exchange ends
+        // after a half-turn, even when more player sectors surround it.
+        const bool pair=order>2 && !(order%2) && !rims[i].closed && rims[i].waterRegion &&
+            std::ranges::count_if(rims,[&](const auto& r) {
+                return !r.closed && r.waterRegion;
+            })==2;
+        const int step=riverOrder && rims[i].waterRegion ? order/riverOrder :
+            pair ? order/2 : order/AccessOrder(places[i]);
         const auto [x,y]=Project(centres[i].x,centres[i].y,step);
         const auto& source=rims[i].Edges();
         const auto first=source.front().Start(),last=source.back().End();

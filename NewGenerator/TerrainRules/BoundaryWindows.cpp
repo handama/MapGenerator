@@ -20,6 +20,28 @@
 
 namespace NewGenerator
 {
+bool ClippedCornerJoin(MapBounds bounds,const Contour& before,const Contour& after,CliffPort exit)
+{
+    if (before.closed || after.closed || before.Edges().empty() || after.Edges().empty() ||
+        before.low!=after.low || before.heightStep!=after.heightStep || before.waterRegion!=after.waterRegion)
+        return false;
+    const auto& tail=before.Edges().back();
+    const auto& head=after.Edges().front();
+    if ((tail.outward&1)==(head.outward&1)) return false;
+    const auto entry=Across(exit);
+    if (!bounds.Contains(exit.cell) || !bounds.Contains(entry.cell)) return false;
+    // Reconstruct exactly the two clipped faces of one perimeter cell.
+    // The reciprocal native sockets must meet on that very cell, and
+    // the two missing faces must continue the visible edges in order.
+    for (const auto corner : {exit.cell,entry.cell}) {
+        if (!bounds.PerimeterCell(corner)) continue;
+        const RimEdge a{corner,tail.outward},b{corner,head.outward};
+        if (!bounds.Contains(a.Low()) && !bounds.Contains(b.Low()) &&
+            tail.End()==a.Start() && a.End()==b.Start() && b.End()==head.Start()) return true;
+    }
+    return false;
+}
+
 PavedNativeRun::PavedNativeRun(const CliffRules& rules,std::span<const BoundaryPlacement> pieces,
     std::vector<RimEdge> source,std::vector<RimEdge> edges,FreeTerminals ends)
     : source_(std::move(source)),edges_(std::move(edges)),ends_(ends)

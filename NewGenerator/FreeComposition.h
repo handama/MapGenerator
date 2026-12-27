@@ -1,5 +1,6 @@
 #pragma once
 #include "HeightField.h"
+#include "InlandWater.h"
 #include <array>
 #include <string_view>
 
@@ -20,6 +21,8 @@ struct FreeComposition {
     double inlet=0;
     bool hub=false;
     Water wet=Dry;
+    InlandWater drainage=InlandWater::None;
+    int waterOrder=0; // subgroup used by water guides only
     double scale=1,grain=1,setback=0;
     // An axis is a preference in the continuous composition, never an
     // occupied walk, a painted surface or an already selected piece.
@@ -33,6 +36,11 @@ struct FreeComposition {
     double armPitch=0.; // signed angular change per unit of log radius
     bool narrowDivide=false;
     int streamStride=1;
+    int centralArms=0;
+    // Optional large-scale emphasis. A proposal, never an occupancy.
+    std::string_view landmark="none";
+    int reliefCopies=1,waterCopies=1; // complete orbits per ordinary studio stroke
+    std::string_view reliefRepeat="none",waterRepeat="none";
     int frameOrder=0; // upper shelves on a continuous raised perimeter
     bool upperBanks=false;
     int descentLevels=0; // common inter-cliff terraces must remain circuits
@@ -43,6 +51,9 @@ struct FreeComposition {
     struct ValleyRelief {
         std::vector<Contour> cuts,remnant;
         bool divided=false;
+        // An elevation choice, resolved against actual river levels
+        // once the waterfall survey has allocated its upper shelves.
+        bool channel=false;
     } valley;
     std::vector<std::vector<Contour>> divides; // outer to inner, one guide per turn
     // A single level set can bound both banks. The water quota is
@@ -66,11 +77,14 @@ struct FreeComposition {
     static constexpr std::string_view growths[]={"plain","spur","notch","join","compound"};
     static constexpr std::string_view operations[]={"original","pool","branch","bar","cutback"};
     void Draw(const HeightField&,std::uint32_t seed,int cliffs,int water,int wave,int players,
-        int connectivity,int islands,bool inward,bool forceInward,double dirX,double dirY,bool catchment=false,double homeRadius=0.);
+        int islands,bool inward,bool forceInward,double dirX,double dirY,bool catchment=false,double homeRadius=0.);
     double Score(Point p,bool water,int tier=0) const;
     void Save(const std::filesystem::path&) const;
     int Relief(HeightField&,int density,std::uint32_t seed,int waterArea,
         std::vector<RegionGuide>&,const ContactPlanner&);
+    int GrowRanges(HeightField&,int density,std::uint32_t seed,int waterArea,
+        std::vector<RegionGuide>&,const ContactPlanner&,ContactPlanner::Spans shore,
+        bool belt,std::vector<std::size_t> parents={});
     using Band=ContactPlanner::Face;
     using Bands=std::vector<Band>;
     struct BandSurvey {
@@ -85,6 +99,7 @@ struct FreeComposition {
     std::vector<BandSurvey> surveys;
     void SaveSurveys(const std::filesystem::path&) const;
     Bands Boundaries(const HeightField&,std::uint32_t seed,int area,bool water,int tier,
-        const std::function<bool(Point)>& eligible,const std::vector<Contour>* parent=nullptr,bool open=false);
+        const std::function<bool(Point)>& eligible,const std::vector<Contour>* parent=nullptr,bool open=false,
+        int density=0,std::span<const Point> riverBanks={});
 };
 }

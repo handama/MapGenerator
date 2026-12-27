@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>双镜像与分区对称 · 规划研究</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:20px;max-width:1190px;background:#eeeee6;color:#183138;font:15px/1.6 "Microsoft YaHei",sans-serif}
+a{color:#166559}h1{font-size:25px;margin:10px 0 0}p{margin:5px 0 10px}
+nav,header{display:flex;gap:16px;align-items:center;flex-wrap:wrap}header a{margin-left:auto}
+nav{position:sticky;top:0;background:#eeeee6;padding:12px 0;border-bottom:1px solid #bdc8ba;margin-bottom:15px}
+button{font:inherit;cursor:pointer;background:#fffef9;border:1px solid #91a89d;border-radius:6px;padding:4px 14px;color:#185749}
+button[aria-pressed=true]{background:#105f55;color:white}label{cursor:pointer}input{accent-color:#146357;vertical-align:middle}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(305px,100%),1fr));gap:16px}
+article{background:#fffef9;border:1px solid #d3dcd1;border-radius:9px;padding:13px}h2{font-size:17px;margin:0 0 8px}
+svg{display:block;width:100%;border-radius:5px}article p{font-size:14px;margin-bottom:1px}
+small{color:#456b61}body.hide-axes .axes,body.hide-hills .hills,body.hide-water .water,body.hide-seats .seats{display:none}
+</style>
+<header><h1>双镜像与分区对称</h1><a href="index.html">返回自由构图 ↗</a></header>
+<p>同一形状转动后，弯头的朝向不变。镜像会反转弯头。沿着蓝色水道和棕色高地，观察相邻席位共享哪些入口。</p>
+<nav><button data-kind="全部" aria-pressed="true">全部</button><button data-kind="叠加">二次变换</button><button data-kind="分区">分区组合</button><button data-kind="局部">多个中心</button>
+<label><input type="checkbox" checked value="axes">参考线</label><label><input type="checkbox" checked value="hills">高地</label>
+<label><input type="checkbox" checked value="water">水道</label><label><input type="checkbox" checked value="seats">出生点</label></nav>
+<main></main>
+<p><small>构图研究示意。图中展示理想几何关系，未测量地块面积、坡口和桥梁净空，也不代表每种组合都已接入生成器。</small></p>
+<script>
+'use strict'
+// Cn rotates a motif n times. Dn adds its reflection in the local horizontal axis.
+function orbit(kind,phase,draw){
+  const n=Number(kind.slice(1)),mirror=kind[0]==='D'
+  const parts=[]
+  for(let i=0;i<n;i++)for(const hand of mirror?[1,-1]:[1]){
+    parts.push('<g transform="rotate('+(i*360/n+phase)+') scale(1 '+hand+')">'+draw+'</g>')
+  }
+  return parts.join('')
+}
+const examples=[
+ ['四向旋转','C4',0,'四块阵地同向转弯。每块的左侧出口都通往下一块的右侧。'],
+ ['左右镜像 × 上下镜像','D2',0,'只画一个象限。两条垂直镜轴把四块阵地分成两对，交替改变转弯方向。'],
+ ['两条斜轴镜像','D2',45,'把镜轴对准对角线。同一组阵地从四角移到四边，天然适合沿边布置出入口。'],
+ ['三向旋转 × 镜像','D3',0,'六人分成三对，每对共用一处谷口。换到下一对要旋转 120°。'],
+ ['四向旋转 × 镜像','D4',0,'八人分成四对，成对的水道向同一边汇合。每一对左右手相反。'],
+ ['八向旋转','C8',0,'与前一张对照。八条水道都向同一侧偏转，整图每次转 45°。']
+]
+const zones=[
+ ['四个共享内湾',4,8,0,0,'中间每两席共用一处内湾，外围各有自己的山脊。'],
+ ['外围四条山脉',8,4,0,0,'内侧保留八条水道，边缘的四条山脉各隔开两处阵地。'],
+ ['内外错开半组',4,4,0,45,'内湾和外山错开 45°。内侧与一位邻居共享入口，外侧与另一位邻居共享高地。'],
+ ['中心双水道',2,4,0,0,'水道按半转对应，外缘每 90° 一座高地。四组阵地之间形成两条长轴。'],
+ ['两侧主山脉',4,2,45,0,'两个方向有大型山脉，另外两个方向留作绕行。中心仍有四条等角支流。'],
+ ['六席与三个河口',3,6,0,0,'把八席配四湾的办法移到六人图，每对玩家共享一条入海通道。']
+]
+const seat='<circle r="9" fill="#152f3e" stroke="white" stroke-width="2"/>'
+const hill='<path d="M-27 -11L-13 -22 13 -18 25 -8 22 8 7 15 -1 9 -14 17 -27 10Z" fill="#ebd4a8" stroke="#775137" stroke-width="1.6"/><path d="M-16 -7L-9 -13 11 -10 15 -3 5 5 -4 1 -13 7Z" fill="#c78c61" stroke="#875539" stroke-width="1.3"/>'
+const water='<path d="M13 -6Q37 -11 49 -5T68 1Q77 0 79 -11L88 -10Q85 16 65 12T41 6L14 7Z" fill="#29789f" stroke="#195a79" stroke-width="1"/>'
+const layer=(name,body)=>'<g class="'+name+'">'+body+'</g>'
+const rotate=(degrees,body)=>'<g transform="rotate('+degrees+')">'+body+'</g>'
+const move=(r,body)=>'<g transform="translate('+r+' 0)">'+body+'</g>'
+function axes(n,a){
+ return layer('axes',orbit('C'+n,a,'<path d="M0 0H203" stroke="#35635c" stroke-dasharray="5 5" opacity=".62"/>'))
+}
+function card(kind,title,geometry,caption,notes){
+ return '<article data-type="'+kind+'"><h2>'+title+'</h2><svg viewBox="-160 -160 320 320" role="img" aria-label="'+title+'"><rect x="-160" y="-160" width="320" height="320" fill="#bbd5a9"/>'+geometry+'</svg><small>'+caption+'</small><p>'+notes+'</p></article>'
+}
+function compose(){
+ const cards=[]
+ for(const [title,g,a,notes] of examples){
+   const n=+g.slice(1),dihedral=g.startsWith('D'),count=n*(dihedral?2:1)
+   const offset=180/count
+   const copies=body=>orbit(g,a,rotate(offset,body))
+   const drawing=axes(count,a)+layer('water',copies(water)+'<circle r="22" fill="#29789f"/>')+
+     layer('hills',copies(rotate(-92/count,move(110,rotate(90,hill)))))+
+     layer('seats',copies(rotate(70/count,move(130,seat))))
+   cards.push(card('叠加',title,drawing,count+' 席 · '+(dihedral?n+' 条镜轴':'同向旋转'),notes))
+ }
+ for(const [title,inner,outer,a,b,notes] of zones){
+   const count=inner===3?6:8
+   const drawing=axes(count,0)+layer('water',orbit('C'+inner,a,water)+'<circle r="21" fill="#29789f"/>')+
+     layer('hills',orbit('C'+outer,b,move(135,rotate(90,hill))))+
+     layer('seats',orbit('C'+count,180/count,move(101,seat)))
+   cards.push(card('分区',title,drawing,count+' 席 · 内侧 '+inner+' 向 · 外围 '+outer+' 向',notes))
+ }
+ // A sector can own a local centre. Translation must come before the
+ // second orbit, otherwise both operations still share the world origin.
+ for(const [title,outer,inner,r,phase,notes] of [
+   ['左右两座旋城','D1','C4',80,90,'左右各有四席，围绕自己的小湖旋转。左城顺时针，右城逆时针。'],
+   ['半转双城','C2','C4',80,0,'两座城用半转对应，内部旋向相同。穿过中心鞍部后，另一侧的入口顺序不变。'],
+   ['四组双人谷地','C4','D1',98,45,'全图四向旋转，每个小谷地再沿自身轴线对折。对内共享矿区，对外争夺相邻山口。']
+ ]){
+   const glyph=layer('water',water)+layer('hills',rotate(-25,move(103,rotate(90,hill))))+
+     layer('seats',rotate(10,move(122,seat)))
+   const district='<g transform="scale(.48)">'+axes(4,0)+orbit(inner,0,rotate(inner==='D1'?55:32,glyph))+
+     layer('water','<circle r="22" fill="#29789f"/>')+'</g>'
+   const shape=orbit(outer,phase,move(outer==='D1'?0:r,
+     outer==='D1'?'<g transform="translate(0 '+r+')">'+district+'</g>':district))
+   cards.push(card('局部',title,shape,'8 席 · 独立局部中心',notes))
+ }
+ return cards.join('')
+}
+document.querySelector('main').innerHTML=compose()
+for(const button of document.querySelectorAll('button'))button.onclick=()=>{
+ for(const b of document.querySelectorAll('button'))b.setAttribute('aria-pressed',String(b===button))
+ for(const item of document.querySelectorAll('article'))item.hidden=button.dataset.kind!=='全部'&&item.dataset.type!==button.dataset.kind
+}
+for(const box of document.querySelectorAll('input'))box.onchange=()=>document.body.classList.toggle('hide-'+box.value,!box.checked)
+</script></html>

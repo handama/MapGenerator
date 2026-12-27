@@ -827,7 +827,9 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
     };
     const auto mainland=RaisedMainland(domain,layout,regions,main,lowest,bottom);
     const auto level=[&](Point p) { return domain.Contains(p) ? floor[domain.Index(p)] : -1; };
-    std::vector<int> room,nearby(cells.size());
+    const PlayerOrbits formation(domain,count);
+    const auto [mineralRoom,fieldMargin,anchors]=formation.order>1 ? HomeMineralRoom(options.ore) : HomeRoom{};
+    std::vector<int> room,nearby(cells.size()),deposits(mineralRoom ? cells.size() : 0);
     Each([&](Point p,std::size_t i) {
         const int z=floor[i];
         if (z<0) return;
@@ -848,7 +850,16 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
             group.push_back(q);
         }
         room.push_back(static_cast<int>(group.size()));
-        if (int(group.size())>=minimum) MeasureShelf(domain,group,targetClearance,nearby);
+        if (int(group.size())<minimum) return;
+        MeasureShelf(domain,group,targetClearance,nearby);
+        // Only the centres of corresponding grants must align. Count
+        // their actual room to grow separately on each home shelf.
+        if (mineralRoom) {
+            std::vector<Point> sites;
+            for (auto q : group) if (!hidden[domain.Index(q)] && FreeFlat(q,z)) sites.push_back(q);
+            if (!sites.empty()) MeasureShelf(domain,sites,targetClearance+fieldMargin,deposits,
+                group,StartPlot::DiskSquared(demand));
+        }
     });
     std::vector<Point> possible;
     std::vector<int> capacity(lowest.size());
@@ -895,7 +906,6 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
     const auto seatRoom=[&](std::size_t i) {
         return disks[i]<demand ? std::min(room[piece[i]],disks[i]) : room[piece[i]];
     };
-    const PlayerOrbits formation(domain,count);
     std::vector<Base> bases(count);
     std::vector<int> used(room.size());
     // Compare a player's final plot with the capacity of its connected
@@ -912,7 +922,6 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
     using Seats=std::array<Point,Landing::MaxPlayers>;
     std::vector<Seats> together;
     std::vector<int> common;
-    const int mineralRoom=formation.order>1 ? HomeMineralRoom(options.ore) : 0;
     std::vector<int> assignment(count);
     if (formation.order==1) {
         std::map<int,Landing> landings;
@@ -1031,6 +1040,23 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
                 MeasureShelf(domain,group.sites,targetClearance,common,group.centres,StartPlot::DiskSquared(demand));
         }
     }
+    if (!stages.empty()) {
+        std::ofstream intent(stages/"starting-intent.tsv");
+        intent<<"player\tx\ty\tcapacity\tnearby\tmineral-demand\tmineral-margin\tdeposit-room\tanchors\tcommon-sites\n";
+        for (int a=0;a<count;++a) {
+            const auto p=layout.slots[a].target;
+            intent<<a<<'\t'<<p.x<<'\t'<<p.y;
+            if (domain.Contains(p)) {
+                const auto i=domain.Index(p);
+                intent<<'\t'<<std::max(0,disks[i])<<'\t'<<nearby[i]<<'\t'<<mineralRoom<<'\t'<<fieldMargin
+                    <<'\t'<<(deposits.empty() ? 0 : deposits[i])<<'\t'<<anchors<<'\t';
+                // The common-shelf measurement is indexed by the
+                // representative centre of each player orbit.
+                if (!common.empty() && a<formation.members) intent<<common[i];
+            } else intent<<"\t\t\t\t\t\t\t";
+            intent<<'\n';
+        }
+    }
     // A two-sided formation has a preferred half-plane even if a
     // plateau displaces the first player. Compare group centroids in
     // integer coordinates, leaving component and space constraints first.
@@ -1079,7 +1105,8 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         else for (const auto& seats : together) estimate(seats);
     }
     StartingAccess access(walk,bridges,possible,formation,separate);
-    if (mineralRoom && !separate) access.SurveyObjectives(paving.ramps);
+    const bool compareObjectives=mineralRoom && !separate;
+    if (compareObjectives) access.SurveyObjectives(paving.ramps);
     std::ofstream audit;
     if (!stages.empty() && !separate && formation.order>2) {
         audit.open(stages/"starting-access.tsv");
@@ -1089,7 +1116,7 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         // Keep the requested buildable disk and total area ahead of any
         // landform preference. Among fully usable sites, a declared
         // home shelf outranks extra room on an unrelated plain.
-        using Rank=std::tuple<bool,std::tuple<int,bool,int>,int,int,bool,bool,std::int64_t,std::int64_t,std::uint32_t>;
+        using Rank=std::tuple<bool,std::tuple<int,bool,bool,int>,int,int,bool,bool,std::int64_t,std::int64_t,std::uint32_t>;
         struct Offer { Rank rank; Seats positions; std::int64_t spread; };
         std::vector<Offer> offers;
         Rank best;
@@ -1152,19 +1179,29 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
                 if (halves && Squared(scaled-goals[slot.team-1])>Squared(scaled-goals[2-slot.team])) own=false;
             }
             const int spacing=std::min(separation,4*targetClearance*targetClearance);
+            const auto group=std::span(seats).first(formation.order);
             if (!common.empty()) {
                 const int sites=common[domain.Index(seats.front())];
-                if (sites<mineralRoom) support=std::min(support,demand*sites/mineralRoom);
+                if (sites<anchors) support=std::min(support,demand*sites/anchors);
+                for (auto p : group) {
+                    const int available=deposits[domain.Index(p)];
+                    if (available<mineralRoom) support=std::min(support,demand*available/mineralRoom);
+                }
             }
-            const auto group=std::span(seats).first(formation.order);
             const std::int64_t spread=std::max(access.Disparity(group),access.EarlierTrips(group));
             const auto objectives=access.Objectives(group);
             const auto loss=cost+spread*spread+objectives.cost;
             // Prefer a jointly reachable set of landings within the planned
             // plots. No separate resource is worth relocating a whole front.
-            const bool near=objectives.Comparable() &&
+            // Separate coasts already use bridge access labels. Their
+            // groups and single seats have no shared inland objective
+            // survey and must not fail its comparability test.
+            const bool near=(!compareObjectives || objectives.Comparable()) &&
                 farthest<=targetClearance*targetClearance;
-            const auto fit=std::tuple{std::min(roomPerPlayer,demand),onLevel,roomPerPlayer};
+            // A lone home and a complete orbit keep their planned positions
+            // under the same capacity, affiliation and access requirements.
+            const bool retained=!farthest && own && near && roomPerPlayer>=demand && support>=demand;
+            const auto fit=std::tuple{std::min(roomPerPlayer,demand),onLevel,retained,roomPerPlayer};
             // Excess common floor is not a reason to move a whole group
             // away from its planned positions or to lengthen one team's
             // walk. Preserve plot capacity, then price real trips.

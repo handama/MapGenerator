@@ -114,6 +114,7 @@
     <ClInclude Include="StartPlan.h" />
     <ClInclude Include="RegionalPlan.h" />
     <ClInclude Include="FreeComposition.h" />
+    <ClInclude Include="InlandWater.h" />
     <ClInclude Include="StudioRandom.h" />
     <None Include="StudioRidges.inl" />
     <None Include="StudioWater.inl" />

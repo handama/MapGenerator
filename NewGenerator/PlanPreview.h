@@ -25,7 +25,8 @@ inline auto MakePlanPreview(const std::filesystem::path& file,const MapCurves& c
         <<"' font-family='Microsoft YaHei, sans-serif' fill='#f5f9fd'>"
         <<"<rect width='100%' height='100%' fill='#142739'/>"
         <<"<text x='20' y='40' font-size='21'>"<<(map.symmetry.Enabled()?"自由构图":"区域规划")<<" · "<<drawing.composition.lands[drawing.composition.land]
-        <<" / "<<drawing.composition.growths[drawing.composition.growth]<<" / "<<drawing.arrangement
+        <<" / "<<drawing.composition.growths[drawing.composition.growth]
+        <<(drawing.arrangement.empty() ? "" : " / ")<<drawing.arrangement
         <<" / "<<drawing.composition.operations[drawing.composition.hydro]<<"</text>"
         <<"<text x='1020' y='40' text-anchor='end' font-size='18'>"<<map.symmetry.Name()<<" · "
         <<w<<" × "<<h<<" · "<<seed<<"</text><g transform='translate(20 64) scale("<<scale

@@ -11,6 +11,10 @@ namespace NewGenerator
 {
 class WalkConnectivity;
 
+// A native corner can link two directed open arcs when the only
+// intervening edges run outside the physical map.
+bool ClippedCornerJoin(MapBounds bounds,const Contour& before,const Contour& after,CliffPort exit);
+
 class NativeBoundaryChain {
 public:
     NativeBoundaryChain(const NativeBoundaryChain&)=delete;
