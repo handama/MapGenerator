@@ -640,12 +640,17 @@ void PlayableMap::PlaceRequestedFacilities(const AccessCosts& distance)
             const auto floor=type->Foundation(p);
             if (!exact && !std::ranges::all_of(floor,[&](Point q){return parcel.contains(q);})) continue;
             const auto entrances=type->Entrances(p);
-            const auto door=std::ranges::find_if(entrances,[&](Point q) {
-                if (anchors.contains(q) || !ground.Entry(q,domain.Index(p))) return false;
-                const auto j=domain.Index(q);
-                if (request.player) return distance.at(request.player-1)[j]!=Unreachable;
-                return distance.empty() || std::ranges::any_of(distance,[&](const auto& trip){return trip[j]!=Unreachable;});
-            });
+            auto door=entrances.end();
+            for (auto it=entrances.begin();it!=entrances.end();++it) {
+                if (anchors.contains(*it) || !ground.Entry(*it,domain.Index(p))) continue;
+                if (door==entrances.end()) door=it;
+                const auto j=domain.Index(*it);
+                if (request.player ? distance.at(request.player-1)[j]!=Unreachable :
+                    distance.empty() || std::ranges::any_of(distance,[&](const auto& trip){return trip[j]!=Unreachable;})) {
+                    door=it;
+                    break;
+                }
+            }
             if (door==entrances.end() || !KeepsApproaches(traffic,floor) || !traffic.TryRemove(floor)) continue;
             CommitFacility(p,{std::size_t(type-TechTypes.begin()),request.player ? 1u<<(request.player-1) : 0u,
                 *door,0,&request});
@@ -657,7 +662,7 @@ void PlayableMap::PlaceRequestedFacilities(const AccessCosts& distance)
             const Point p=request.sites.front();
             throw std::runtime_error(request.id+": "+request.building+" at ("+std::to_string(p.x)+","+
                 std::to_string(p.y)+") needs a clear level "+std::to_string(type->width)+"x"+
-                std::to_string(type->height)+" foundation and reachable entrance on land; placed "+
+                std::to_string(type->height)+" foundation and clear entrance on land; placed "+
                 std::to_string(placed)+" of "+std::to_string(request.count));
         }
     }

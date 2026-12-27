@@ -280,6 +280,10 @@ def hand_drawn_bridge(args):
         if stage == 'planned-ground-travel':
             require(int(trip['without']) == 26, 'lost four-cell saving regression')
     verify_case(args, case, None, None)
+    intact = generate(args, 'drawn-exit', design, '--start-area', '800', seed=202)
+    d = intact/'stages'
+    require(any(t['result']=='exit' for t in rows(d,'ground-travel')) and not rows(d,'bridge-damage'),
+            'random wear damaged a drawn route')
 
 
 def hand_drawn_fall(args):

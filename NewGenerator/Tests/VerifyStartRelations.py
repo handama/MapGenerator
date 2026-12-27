@@ -42,6 +42,8 @@ def check_assignment(bases, symmetry=None):
         return
     n = len(bases)
     def delta(slot, seat):
+        if slot is not seat and (slot.get('fixed')=='1' or seat.get('fixed')=='1'):
+            return float('inf')
         if slot['island'] != seat['island'] or (int(slot['group']) and slot['region'] != seat['region']):
             return float('inf')
         def cost(b):
@@ -109,7 +111,11 @@ def check_shelves(d, bases):
             expected[r['region'], r['level'], area, assigned] += assigned
     actual = Counter((b['region'], b['level'], int(b['shelf']), int(b['on-shelf'])) for b in bases)
     require(expected == actual, f'start seats do not match connected shelves {expected} vs {actual}')
-    sizes = {(int(b['requested']), int(b['grown']), int(b['area'])) for b in bases}
+    for b in bases:
+        require(36 <= int(b['area']) <= int(b['grown']) <= int(b['requested']), f'invalid start size {b}')
+    sizes = {(int(b['requested']), int(b['grown']), int(b['area'])) for b in bases if b.get('fixed')!='1'}
+    if not sizes:
+        return None
     require(len(sizes) == 1, f'different starting budgets {sizes}')
     demand, grown, area = sizes.pop()
     require(0 < area <= grown <= demand, f'bad area limits {demand}, {grown}, {area}')
@@ -235,6 +241,8 @@ def check_starts(d, bases, connected, joined=False):
         if split:
             permitted = a['island'] == b['island'] or rate >= 80 or (rate > 50 and bool(same_team))
             require(reach == permitted, f'island route {i}-{j} at {rate}, expected {permitted}, got {reach}')
+        if a.get('fixed')=='1' or b.get('fixed')=='1':
+            continue
         if joined or (not old and ((rate > 50 and same_team) or (rate >= 50 and not split))):
             require(reach, f'missing required player route {i}-{j} at {rate}')
 

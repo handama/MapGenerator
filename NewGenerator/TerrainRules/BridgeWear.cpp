@@ -287,7 +287,7 @@ bool ConnectedBanks(const BridgeSpan& span,const LocalWalkGraph& network)
 }
 }
 
-void PlayableMap::ApplyBridgeWear(std::span<const RepairHut> huts,std::span<const std::uint8_t> slopes)
+void PlayableMap::ApplyBridgeWear(std::span<const RepairHut> huts,std::span<const std::uint8_t> slopes,const PathGraph* paths)
 {
     if (bridges.spans.empty()) return;
     std::ofstream log,changes,exits;
@@ -383,6 +383,7 @@ void PlayableMap::ApplyBridgeWear(std::span<const RepairHut> huts,std::span<cons
     };
     for (const auto& link : bridges.spans) {
         const auto& span=link.span;
+        if (!span.scenic && paths && paths->DrawnNode(link.node)) continue;
         if (link.symmetryGroup) ++cohort[link.symmetryGroup];
         const auto apply=[&](int first,int last,bool gap,int roll) {
             const Weather proposal{&link,first,last,gap,roll};

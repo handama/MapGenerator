@@ -23,7 +23,7 @@ public:
     std::size_t excessFacilities=0;
     void FinishSurface();
     std::string_view SetLighting(const PlayOptions& options);
-    void ApplyBridgeWear(std::span<const RepairHut> huts,std::span<const std::uint8_t> slopes);
+    void ApplyBridgeWear(std::span<const RepairHut> huts,std::span<const std::uint8_t> slopes,const PathGraph* paths=nullptr);
     void VerifyWear(std::span<const BridgeDamage> decoded,std::span<const std::uint8_t> slopes) const;
     using AccessCosts=std::vector<std::vector<int>>;
     void AllocateEconomy(const PlayOptions& options,AccessCosts vacant);

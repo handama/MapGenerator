@@ -1032,8 +1032,12 @@ BridgeIslands PathGraph::PlanBridgeIslands(TerrainPlan& landscape,const RampPlan
         const auto key=CrossingId(line.source_,other.source_);
         auto placement=domain;
         placement.fixtures.Erase(key);
+        // Only a support required by a drawn arm may exceed style budgets.
+        const bool enforce=water.enforceDesignTargets;
+        if (line.drawn_ || other.drawn_) water.enforceDesignTargets=false;
         const auto added=ProposeJunctionIsland(placement,wet,water,regions,banks,axes,m.at,
                 m.footprint,rules,seed,site,heads,held);
+        water.enforceDesignTargets=enforce;
         const auto* reason=std::get_if<std::string>(&added);
         const bool attached=!reason && water.islands.size()==count;
         if (!directory.empty()) {

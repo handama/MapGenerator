@@ -106,6 +106,8 @@ p{color:var(--muted);font-size:12px;line-height:1.8;overflow-wrap:anywhere;margi
 #palette select{margin-left:auto;width:116px}
 #palette .row+.row{margin-top:8px}
 #traceActions{position:sticky;bottom:0;background:var(--panel);border-top:1px solid var(--edge);border-bottom:none}
+#advisories{margin-top:10px;color:#ffd09a;font-size:13px}
+#advisories button{height:auto;text-align:left;justify-content:flex-start;white-space:normal;line-height:1.55;padding:7px 10px;color:inherit;width:100%;margin-top:6px}
 #locate{margin-top:10px}
 #diagnostics{margin-top:10px;padding-top:10px}
 #log{overflow-wrap:anywhere;white-space:pre-wrap;user-select:text;font:12px/1.65 Consolas,monospace}

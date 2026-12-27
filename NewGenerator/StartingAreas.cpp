@@ -1,3 +1,4 @@
+#include <iostream>
 #include "Gameplay.h"
 #include "GameplayLayout.h"
 #include "GameplaySymmetry.h"
@@ -119,7 +120,7 @@ struct PlotGrowth {
         }
         return queue.size()+1==plot.area.size();
     }
-    bool Extend(int start)
+    bool Extend(int start,bool transfers=true)
     {
         // Transfers can invalidate a queued neighbour. Recheck adjacency
         // before using it, including entries added by the original core.
@@ -133,6 +134,7 @@ struct PlotGrowth {
                 return true;
             }
         }
+        if (!transfers) return false;
         std::vector<int> parent(bases.size(),-1),order{start};
         std::vector<Point> leave(bases.size());
         parent[start]=start;
@@ -916,13 +918,16 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         }
     }
     baseFloor=bottom;
+    const auto mainland=RaisedMainland(domain,settlement,regions,main,lowest,bottom);
     const auto belongs=[&](int a,Point p) {
-        if (pinned[a] && pinned[a]->sites.front()!=p) return false;
+        if (pinned[a]) return pinned[a]->sites.front()==p;
+        const auto i=domain.Index(p);
+        const auto id=regions.label[i];
+        if (id && id!=mainland && floor[i]>=bottom+4 && lowest[id]>=floor[i]) return false;
         const auto& slot=settlement.slots[a];
         if (slot.island) return origin[domain.Index(p)]==slot.island;
         return slot.preferredLevel<0 || homes[domain.Index(p)]==homes[domain.Index(slot.target)];
     };
-    const auto mainland=RaisedMainland(domain,settlement,regions,main,lowest,bottom);
     const auto level=[&](Point p) { return domain.Contains(p) ? floor[domain.Index(p)] : -1; };
     const PlayerOrbits formation(domain,count);
     const auto [mineralRoom,fieldMargin,anchors]=formation.order>1 ? HomeMineralRoom(options.ore) : HomeRoom{};
@@ -972,7 +977,9 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
             frontier.push_back(q);
         }
         const auto id=regions.label[i];
-        if (room[piece[i]]<minimum || (id!=mainland && floor[i]>=bottom+4 && lowest[id]>=floor[i])) continue;
+        if (room[piece[i]]<minimum) continue;
+        if (id!=mainland && floor[i]>=bottom+4 && lowest[id]>=floor[i] &&
+            std::ranges::none_of(pinned,[&](const auto* r){return r && r->sites.front()==p;})) continue;
         ++capacity[id];
         if (clearance[i]<3) continue;
         bool clear=true;
@@ -1015,27 +1022,18 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
     }
     PlotGrowth plots{domain,floor,hidden,owner,bases,{}};
     std::vector<int> groups;
-    for (int a=0;a<count;++a) groups.push_back(settlement.RequiredGroup(a));
+    for (int a=0;a<count;++a) groups.push_back(pinned[a] ? 0 : settlement.RequiredGroup(a));
     std::string fixedNames;
     for (int a=0;a<count;++a) if (pinned[a]) {
         const auto& start=*pinned[a];
         const auto p=start.sites.front();
-        const auto index=domain.Index(p);
-        const auto component=regions.label[index];
-        if (component && component!=mainland && floor[index]>=bottom+4 && lowest[component]>=floor[index])
-            throw std::runtime_error(ObjectLabel(start)+": no walkable descent from starting shelf");
         if (std::ranges::find(possible,p)==possible.end() || !belongs(a,p))
             throw std::runtime_error(ObjectLabel(start)+": no visible buildable 6x6 starting core on accessible ground");
-        const auto region=regions.label[domain.Index(p)];
-        if (groups[a] && main && main!=region)
-            throw std::runtime_error(ObjectLabel(start)+": start disconnected from main banks");
         for (int b=0;b<a;++b) if (pinned[b]) {
             const auto q=pinned[b]->sites.front();
             const auto delta=p-q;
             if (std::max(std::abs(delta.x),std::abs(delta.y))<6)
                 throw std::runtime_error(ObjectLabel(start)+": starting core overlaps "+ObjectLabel(*pinned[b]));
-            if (groups[a] && groups[a]==groups[b] && regions.label[domain.Index(q)]!=region)
-                throw std::runtime_error(ObjectLabel(start)+": no required walk to "+ObjectLabel(*pinned[b]));
         }
         fixedNames+=" "+ObjectLabel(start);
     }
@@ -1456,15 +1454,33 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         const auto plan=GrowthLimit(vacant,until,shared,options);
         shared=plan.exterior.empty() ? plan.limit : plots.MakeRoom(plan.exterior,plan.limit);
     }
+    // A constrained fixed seat need not cap the other fixed plots.
+    // Keep the common allocation and any automatic exterior reservation
+    // intact. Grow only on unclaimed land with a complete clear disk.
+    std::vector<int> sizes(count,shared);
+    if (!fixedNames.empty() && shared==grown && shared<demand) {
+        for (int a=0;a<count;++a) if (pinned[a]) {
+            auto& base=bases[a];
+            int limit=disks[domain.Index(base.center)];
+            for (auto d:DiskFringe(limit)) {
+                const int holder=plots.Owner(base.center+d);
+                if (holder!=a) {
+                    limit=std::min(limit,int(2*std::numbers::pi*Squared(d)));
+                    break;
+                }
+            }
+            while (sizes[a]<limit && (int(base.area.size())>sizes[a] || plots.Extend(a,false))) ++sizes[a];
+        }
+    }
     std::ofstream log;
     if (!stages.empty()) {
         log.exceptions(std::ios::failbit|std::ios::badbit);
         log.open(stages/"starting-areas.tsv");
-        log<<"player\tx\ty\tlevel\tteam\tlayout\trequested\tarea\tregion\tisland\tshelf\ton-shelf\tlargest-shelf\tgrown\tmode\troll\tgoal-x\tgoal-y\tgroup\tconnectivity\tnearby\tclearance\ttransfers\tdisk-limit\tdisk-r2\n";
+        log<<"player\tx\ty\tlevel\tteam\tlayout\trequested\tarea\tregion\tisland\tshelf\ton-shelf\tlargest-shelf\tgrown\tmode\troll\tgoal-x\tgoal-y\tgroup\tconnectivity\tnearby\tclearance\ttransfers\tdisk-limit\tdisk-r2\tfixed\n";
     }
     for (int a=0;a<count;++a) {
         auto& b=bases[a];
-        while (int(b.area.size())>shared) {
+        while (int(b.area.size())>sizes[a]) {
             owner[domain.Index(b.area.back())]=-1;
             b.area.pop_back();
         }
@@ -1473,13 +1489,13 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         std::ranges::sort(b.area);
         objects.starts[a].ground=std::move(b.area);
         log<<a<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<level(p)<<'\t'<<b.group<<'\t'<<int(settlement.mode)<<'\t'
-            <<options.area<<'\t'<<shared<<'\t'<<b.region<<'\t'<<settlement.slots[a].island<<'\t'
+            <<options.area<<'\t'<<sizes[a]<<'\t'<<b.region<<'\t'<<settlement.slots[a].island<<'\t'
             <<room[piece[domain.Index(p)]]<<'\t'<<used[piece[domain.Index(p)]]<<'\t'
-            <<largest[settlement.slots[a].island]<<'\t'<<grown<<'\t'
+            <<largest[settlement.slots[a].island]<<'\t'<<std::max(grown,sizes[a])<<'\t'
             <<settlement.Name()<<'\t'<<settlement.roll<<'\t'<<settlement.slots[a].target.x<<'\t'<<settlement.slots[a].target.y<<'\t'
             <<settlement.RequiredGroup(a)<<'\t'<<connectivity<<'\t'
             <<nearby[domain.Index(p)]<<'\t'<<clearance[domain.Index(p)]<<'\t'<<b.transfers<<'\t'
-            <<disks[domain.Index(p)]<<'\t'<<StartPlot::DiskSquared(shared)<<'\n';
+            <<disks[domain.Index(p)]<<'\t'<<StartPlot::DiskSquared(sizes[a])<<'\t'<<bool(pinned[a])<<'\n';
     }
     return vacant;
 }
@@ -1504,6 +1520,7 @@ void PlayableMap::CheckStarts(const MapObjects& actual,std::span<const MapCell> 
     if (actual.starts.empty()) return;
     const auto low=Lowest(regions,walkable);
     const auto mainland=RaisedMainland(domain,hydrology.settlement,regions,main,low,baseFloor,actual.starts);
+    std::optional<std::size_t> automaticArea;
     std::map<int,std::size_t> required;
     std::map<std::size_t,int> distinct;
     std::set<Point> assigned;
@@ -1527,17 +1544,31 @@ void PlayableMap::CheckStarts(const MapObjects& actual,std::span<const MapCell> 
         if (slot.team!=base.team) error("incorrect player team",p);
         if (slot.island && !Covers(hydrology.primary.at(slot.island-1).rims,p)) error("start on wrong island",p);
         ++player;
-        if (!region || base.ground.size()!=actual.starts.front().ground.size() ||
+        if (!slot.fixed && !automaticArea) automaticArea=base.ground.size();
+        if (!region || (!slot.fixed && base.ground.size()!=*automaticArea) ||
             base.ground.size()<MapGenControls::MinimumStartingArea) error("unusable starting point",p);
-        if (group && main && region!=main) error("player disconnected from main banks",p);
-        if (group && !required.try_emplace(group,region).second && required.at(group)!=region)
+        const bool crest=region!=mainland && z>=baseFloor+4 && low[region]>=z;
+        if (slot.fixed) {
+            const auto peers=std::ranges::count_if(actual.starts,[&](const auto& other){
+                return regions.label[domain.Index(other.at)]==region;
+            });
+            // Ordinary relief may lower the minimum inside the same
+            // plateau. Diagnose isolation against the base, not a bump.
+            const bool isolated=2*std::size_t(peers)<=actual.starts.size() || (main && region!=main);
+            const bool stranded=crest || (isolated && z>=baseFloor+4 && low[region]>baseFloor);
+            if (stranded || isolated)
+                std::cout<<"ADVISORY layout-access="<<(stranded ? "crest" : "start")<<" id="<<player
+                    <<" x="<<p.x<<" y="<<p.y<<'\n';
+        }
+        if (!slot.fixed && group && main && region!=main) error("player disconnected from main banks",p);
+        if (!slot.fixed && group && !required.try_emplace(group,region).second && required.at(group)!=region)
             error("required player link missing",p);
         if (slot.island && hydrology.independentCoasts) {
             const int link=plan.coasts.at(slot.island-1).link;
             if (!distinct.try_emplace(region,link).second && distinct.at(region)!=link)
                 error("independent islands connected by a walkable crossing",p);
         }
-        if (region!=mainland && z>=baseFloor+4 && low[region]>=z) error("no descent from starting crest",p);
+        if (!slot.fixed && crest) error("no descent from starting crest",p);
         std::set<Point> remaining;
         for (auto q : base.ground) {
             const auto j=domain.Index(q);

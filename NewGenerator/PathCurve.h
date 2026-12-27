@@ -336,6 +336,7 @@ public:
     void PlanLinks();
     void ClearJunctions(TerrainPlan& landscape,const RampPlan& plan,const PathBridges& elevated,
         const CliffRules& rules,const std::filesystem::path& directory);
+    bool DrawnNode(std::size_t node) const;
     bool HasNewRoutes() const { return originals_.size()<routes_.size(); }
     bool HasProposals() const { return !proposals_.empty(); }
     void AttachBranches(const MapDomain& domain,std::span<const PathFixture> fixtures);

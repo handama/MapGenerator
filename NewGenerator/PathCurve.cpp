@@ -468,6 +468,18 @@ std::array<Point,2> PathCurve::TravelGoals(const MapDomain& domain) const
     return goals;
 }
 
+// Include terminal nodes: a bridge to the map edge has only one
+// adjacent section, so it is absent from the through-passage itinerary.
+bool PathGraph::DrawnNode(std::size_t node) const
+{
+    for (std::size_t i=0;i<routes_.size() && i<originals_.size();++i) if (originals_[i].drawn_)
+        for (const auto& use:routes_[i]) {
+            const auto& ends=Part(use.section).nodes_;
+            if (ends[0]==node || ends[1]==node) return true;
+        }
+    return false;
+}
+
 // The route owns its remote goals. A shared passage can keep the same
 // sockets when a different set of routes uses it after an edit.
 std::vector<RouteTrip> PathGraph::PassageGoals(const MapDomain& domain,std::size_t node,bool drawnOnly) const

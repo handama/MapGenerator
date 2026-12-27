@@ -446,7 +446,7 @@ def verify_tech(d, src, actual, objects, overlays, claimed):
             else:
                 require(not mask, f"unexpected offshore owners {p}")
         else:
-            access.append((mask,t,{door},score))
+            access.append((mask,authored[t,p]["id"] if (t,p) in authored else t,{door},score))
     require(not maritime, "unmatched offshore award")
     if offshore:
         if not symmetry or any(shared_axis(r, symmetry[0]) for r in offshore.values()):
@@ -717,6 +717,9 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, actual, jo
             records[row["field"]]=row
     explicit = layout_fields(d,prices)
     fixed = layout_tech(d)
+    authored_doors = {(fixed[r["type"],point(r)]["id"], (int(r["entry-x"]),int(r["entry-y"])))
+                      for r in rows(d,"technology") if (r["type"],point(r)) in fixed}
+    authored_fields = {frozenset(locations[f]) for f in explicit}
     claims = rows(d,"resource-rights")
     require(len(claims)==len(prices)==len(locations), "incomplete resource ledger")
     planned = []
@@ -727,8 +730,7 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, actual, jo
         require(0<=mask<1<<n and value==prices[f] and int(r["island"])==int(records[f]["island"]),
                 f"wrong award for field {f}")
         if category=="neutral" and f in explicit:
-            require(not mask and not int(explicit[f]["player"]) and
-                    all(any(p in travel for travel in distances) for p in locations[f]), "unreachable authored mine")
+            require(not mask and not int(explicit[f]["player"]), "incorrect authored mine owner")
             continue
         if category=="public":
             require(n>1 and not mask and not int(r["island"]) and not int(records[f]["home"])
@@ -753,7 +755,7 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, actual, jo
             else:
                 wild[a]+=Fraction(value,count)
                 plots[a]+=1
-        require(max(costs)<sys.maxsize and max(costs)-min(costs)==int(r["difference"])<=8,
+        require((f in explicit or max(costs)<sys.maxsize) and max(costs)-min(costs)==int(r["difference"])<=8,
                 f"YRM path difference for field {f} {costs}")
         if count>1:
             require(all(min(distances[b].get(p,sys.maxsize) for p in locations[f])>=min(costs)
@@ -822,10 +824,8 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, actual, jo
         for a in interested:
             scores[a]+=int(r["score"])*840//len(interested)
     for mask,t,points,value in facilities:
-        if not mask and fixed:
-            require(any((t,point(r)) in fixed and (int(r["entry-x"]),int(r["entry-y"])) in points
-                        for r in rows(d,"technology")) and any(points.intersection(dist) for dist in distances),
-                    f"unreachable authored building {points}")
+        if any((t,p) in authored_doors for p in points):
+            require(points <= flat.keys(), f"blocked authored building door {points}")
             continue
         require(0<mask<1<<n, f"unknown tech owners at {points}")
         costs = [min(distances[a].get(p,sys.maxsize) for p in points) for a in range(n) if mask&(1<<a)]
@@ -844,7 +844,8 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, actual, jo
         for a in range(n):
             if mask & (1<<a):
                 unreachable = points.difference(distances[a])
-                require(not unreachable, f"unreachable {kind} for player {a} at {min(unreachable, default=None)}")
+                require(not unreachable or frozenset(points) in authored_fields,
+                        f"unreachable {kind} for player {a} at {min(unreachable, default=None)}")
     measurements = iter(rows(d,"economy-access"))
     for mask,t,points,value in planned+facilities:
         for a in range(n):
@@ -852,7 +853,8 @@ def verify_access(d, ini, tiles, artifact, bases, facilities, prices, actual, jo
                 r=next(measurements)
                 cost=min(distances[a].get(p,sys.maxsize) for p in points)
                 require(int(r['player'])==a and r["kind"]==t and int(r["value"])==value and
-                        point(r) in points and distances[a].get(point(r))==cost==int(r["steps"]),
+                        point(r) in points and distances[a].get(point(r),sys.maxsize)==cost and
+                        int(r["steps"])==(-1 if cost==sys.maxsize else cost),
                         f"YRM access player {a} to {t} via {point(r)}, log {r['steps']}, measured {cost}")
     require(next(measurements,None) is None,"unexpected reachability record")
     check_technology_budget(d, bases, scores)
@@ -1088,7 +1090,6 @@ def verify(d, ini, tiles, artifact, *, joined=False):
                 (gold,gems,7*gold//4)==tuple(int(mix[k]) for k in ("gold","gems","gem-limit")),
                 f"YRM gem/gold ratio or physical totals disagree {gems}/{gold}")
     verify_home_offers(d, prices)
-    require(all(int(r["steps"])>=0 for r in rows(d,"economy-access")), "inaccessible resource or tech")
     verify_access(d,ini,tiles,artifact,bases,facilities,prices,actual,joined)
     print(f"PASS {d} {len(bases)} players, {len(prices)} fields, {len(pillars)} pillars, {len(trees)} trees, {len(touched)} decorative frames, "
           f"{road_plots['trail']} trail and {road_plots['highway']} highway cells in starting plots")

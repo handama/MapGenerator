@@ -71,10 +71,28 @@ def verify(args):
                 sum(int(f['cells']) for f in fields) == len(deposits) and
                 any(inside(x, y, 257, 59, 272, 73) for x, y in deposits), 'unserved plateau ore')
         if area == 800:
-            require('layout-start-area=' + plots[0]['area'] in (case / 'run.log').read_text(), 'missing area notice')
-    run('no-descent', terrace, '--connectivity', '0', error='no walkable descent from starting shelf')
+            require(int(plots[2]['area']) == 800 > int(plots[3]['area']), 'one fixed shelf capped all seats')
+            require('layout-start-area=' + plots[3]['area'] in (case / 'run.log').read_text(), 'missing area notice')
+    case, _, _, _ = run('no-descent', terrace, '--connectivity', '0')
+    require('layout-access=crest id=4' in (case/'run.log').read_text(), 'missing descent warning')
     low = terrace.replace('cx="153" cy="48.5"', 'cx="165" cy="99.5"')
-    run('isolated-ore', low, '--connectivity', '0', error='ore3: unreachable ore at')
+    case, _, _, _ = run('isolated-ore', low, '--connectivity', '0')
+    require('layout-access=ore id=ore3' in (case/'run.log').read_text(), 'missing isolated ore warning')
+    remote = re.sub(r'<path id="ore3"[^>]*/>', '<circle id="well" data-type="tech" data-building="CAOILD" '
+                    'data-placement="exact" cx="264" cy="65" r="3"/>', low)
+    case, buildings, _, _ = run('isolated-tech', remote, '--connectivity', '0')
+    require(len(buildings)==1 and 'layout-access=tech id=well' in (case/'run.log').read_text(),
+            'missing isolated technology or warning')
+    for name, design, object_id in [('private-ore', low, 'ore3'), ('private-tech', remote, 'well')]:
+        linked = design.replace(f'id="{object_id}"', f'id="{object_id}" data-for="start1"')
+        case, _, _, _ = run(name, linked, '--connectivity', '0')
+        require(any(row['steps']=='-1' and row['player']=='0' for row in read_rows(case,'economy-access')),
+                'missing unreachable authored player award')
+    mixed = re.sub(r'<circle id="start[123]"[^>]*/>', '', terrace.replace('start-fill="none"', 'start-fill="auto"'))
+    case, _, _, _ = run('mixed-crest', mixed, '--connectivity', '0')
+    seats = read_rows(case, 'starting-areas')
+    require(len({r['region'] for r in seats[:3]})==1 and seats[3]['region']!=seats[0]['region'] and
+            [r['fixed'] for r in seats]==['0','0','0','1'], 'automatic seats inherited fixed exceptions')
     pairs = []
     for seed in (101, 202):
         case, buildings, deposits, starts = run(str(seed), source, *([] if seed == 101 else ['--seed', '202']))

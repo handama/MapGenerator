@@ -107,6 +107,8 @@ function notify(message) {
   clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>$('notice').hidden=true,5200);
 }
 function status(text,error=false) {
+  $('advisories').hidden=true;
+  $('advisories').replaceChildren();
   if(!error) {
     $('locate').hidden=$('diagnostics').hidden=true;
     $('problem').replaceChildren();problem=null;
@@ -1013,12 +1015,12 @@ function reportError(message) {
   const objects=new Map(doc.shapes.filter(s=>s.id).map(s=>[s.id,s]));
   const object=message.split(/[^\w.-]+/).map(token=>objects.get(token)).find(Boolean);
   const unreachable=message.match(/unreachable ore at .*?free cells=(\d+)/);
-  const shortage=message.match(/needs (\d+) connected, reachable free land cells; available (\d+)/);
+  const shortage=message.match(/needs (\d+) connected(?:, reachable)? free land cells; available (\d+)/);
   const rods=message.match(/ore pillars at .*?requested (\d+) fitted (\d+)/);
   const reason=rods?' 需要 '+rods[1]+' 根矿柱，当前可以放 '+rods[2]+' 根。每根周围须留 8 格同种矿石。':
     message.includes('ore pillars block access')?' 矿柱会堵住通道，请移动矿区或减少矿柱。':
     unreachable?' 有 '+unreachable[1]+' 格空地，但出生点无法走到这里。请检查悬崖斜坡或过水通道。':
-    shortage?' 需要 '+shortage[1]+' 格相连且可达的空地，当前可用 '+shortage[2]+' 格。':
+    shortage?' 需要 '+shortage[1]+' 格相连的空地，当前可用 '+shortage[2]+' 格。':
     message.includes('no walkable descent')?' 所在高地没有可通行的下坡通道。请检查悬崖斜坡或连通性。':
     message.includes('no visible buildable 6x6')?' 周围缺少连续可见的 6×6 可建造平地。':
     message.includes('on water')?' 位于水面，请移到陆地。':
@@ -1073,6 +1075,37 @@ function saveComparison(result,design,opts,render) {
     $('compare').append(button);
   }
 }
+function showAdvisories(result,amounts) {
+  const box=$('advisories'),rows=[];
+  const notices=result.advisories??Array.from((result.log||'').matchAll(/^ADVISORY ([^\r\n]+)/gm),m=>m[1]);
+  const marker=id=>doc.shapes.find(s=>s.id===id)?.rings[0][0];
+  const seat=id=>doc.shapes.find(s=>s.type==='start'&&s.player===Number(id))?.rings[0][0];
+  for(const line of notices) {
+    const access=line.match(/^layout-access=(\w+) id=(\S+) x=(\d+) y=(\d+)$/);
+    const area=line.match(/^layout-start-area=(\d+) requested=(\d+)(?: player=(\d+))?/);
+    if(access) {
+      const [,type,id,x,y]=access;
+      const label={crest:id+' 号出生点所在高地没有下坡通道',start:id+' 号出生点与其他陆地不连通',
+        ore:'矿区 '+id+' 没有可用的陆路',tech:'科技建筑 '+id+' 没有可用的陆路'}[type];
+      if(label) rows.push([label,cellCenter([+x,+y],doc.w)]);
+    } else if(area) {
+      rows.push([(area[3]?area[3]+' 号':'')+'出生区 '+area[1]+' 格，目标 '+area[2]+' 格',seat(area[3])]);
+    }
+  }
+  for(const [id,target,actual] of amounts) if(+target&&+target!==+actual)
+    rows.push(['矿区 '+id+' 实际价值 '+actual+'，目标 '+target,marker(id)]);
+  if(!rows.length) return;
+  box.hidden=false;box.textContent=rows.length+' 条提醒';
+  for(const [label,at] of rows) {
+    const row=document.createElement(at?'button':'p');
+    row.textContent=label;
+    if(at) {
+      row.className='outline';row.title='在设计稿上定位';
+      row.onclick=()=>{setView('edit');problem=at;$('locate').onclick();};
+    }
+    box.append(row);
+  }
+}
 function displayResult(result) {
   preview=result;
   for(const [i,b] of [...$('compare').children].entries())
@@ -1084,18 +1117,18 @@ function displayResult(result) {
     $('download').download=doc.name+'-'+result.seed+'.yrm';
   }
   const text=result.map?'YRM 回读通过 · 种子 '+result.seed:'规划完成，尚未铺装。';
-  const area=result.log?.match(/ADVISORY layout-start-area=(\d+) requested=(\d+)/);
-  const minerals=result.log?.match(/ADVISORY layout-mineral-excess=(\d+)/);
-  const tech=result.log?.match(/ADVISORY layout-tech-excess=(\d+)/);
+  const log=result.advisories?.map(a=>'ADVISORY '+a).join('\n')??result.log;
+  const minerals=log?.match(/ADVISORY layout-mineral-excess=(\d+)/);
+  const tech=log?.match(/ADVISORY layout-tech-excess=(\d+)/);
   const amounts=result.minerals??Array.from((result.log||'').matchAll(/^MINERAL (\S+) target=(\d+) actual=(\d+) cells=(\d+)(?: pillars=(\d+))?/gm),m=>m.slice(1));
   const receipts=amounts.map(([id,target,actual,cells,pillars])=>'\n'+id+' · '+cells+' 格'+
     (+pillars?'，'+pillars+' 根矿柱':'')+'，价值 '+actual+(!+target||target===actual?'':'（目标 '+target+'）'));
   status(text+receipts.join('')+
-    (area?'\n出生区目标 '+area[2]+' 格，按可用空间统一为每家 '+area[1]+' 格。':'')+
     (minerals?'\n指定矿区超出对应预算 '+minerals[1]+'，已保留。':'')+
     (tech?'\n指定科技建筑超过自动配额 '+tech[1]+' 座，已全部保留。':'')+
     '\nRelease/TerrainStudio/'+result.id+
     (result.map&&!result.image?'\n未取得渲染图，显示规划预览。'+(result.renderError||''):''));
+  showAdvisories(result,amounts);
 }
 async function generate(action) {
   if(draft.length) return notify('请先完成轮廓，或按 Esc 取消绘制。');

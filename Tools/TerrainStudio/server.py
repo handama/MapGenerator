@@ -103,6 +103,7 @@ def generate(args, action, body, folder):
     log = execute(cmd, folder, "generator.log")
     url = "/maps/" + folder.name + "/"
     reply = {"plan": url + "map.plan.svg", "id": folder.name, "log": log[-800:],
+             "advisories": re.findall(r"^ADVISORY ([^\r\n]+)", log, re.M),
              "minerals": re.findall(r"^MINERAL (\S+) target=(\d+) actual=(\d+) cells=(\d+)(?: pillars=(\d+))?", log, re.M)}
     if action == "generate":
         reply["map"] = url + "map.yrm"

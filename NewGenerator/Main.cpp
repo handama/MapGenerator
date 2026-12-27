@@ -875,6 +875,13 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
                 if (const auto p=bridge.span.At(i,lane); ground.Contains(p)) cells[ground.Index(p)]=true;
         return cells;
     };
+    // Record original SVG boundary ownership before generated supports
+    // append or split contours. New automatic islands retain style checks.
+    std::set<Point> drawnBanks,drawnCliffs;
+    if (design) {
+        for (const auto& c:water.shores) for (auto edge:c.Edges()) drawnBanks.insert(edge.Start());
+        for (const auto& c:sourceGuides) for (auto edge:c.Edges()) drawnCliffs.insert(edge.Start());
+    }
     const auto finalizeGuides=[&] {
         stage="finalize-guides";
         auto clock=std::chrono::steady_clock::now();
@@ -929,7 +936,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
             const auto& c=piece.arc.connection;
             if (c.contour<contours.size()) reservedCuts[c.contour].push_back(c.cut);
         }
-        std::optional<std::pair<std::size_t,GuideMacroFault>> reliefFault;
+        std::vector<std::pair<std::size_t,GuideMacroFault>> reliefFaults;
         // The upper tier can retreat into its own plateau. Finalize it before
         // measuring the room left on a lower ledge beside a protected bank.
         std::vector<std::size_t> order;
@@ -942,17 +949,20 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
             const auto fault=FinalizeReliefGuide(ground,contours[id],protectedCells,reservedCuts[id],
                 settings.seed,contours,water.shores);
             measure("relief",int(id));
-            if (fault && !reliefFault) reliefFault.emplace(id,*fault);
+            if (fault) reliefFaults.emplace_back(id,*fault);
         }
         if (snapshots) SaveContours(settings.stages/"guides.txt",contours);
         const auto reportGuide=[&](std::string_view kind,std::size_t id,GuideMacroFault fault) {
             const auto message=std::string(kind)+" guide "+std::to_string(id)+" has a near-"
                 +(fault.circular ? "arc" : "straight")+" reach of "+std::to_string(fault.length)
                 +" cells at ("+std::to_string(fault.at.x)+","+std::to_string(fault.at.y)+")";
-            if (!settings.geometryOnly) throw std::runtime_error(message);
+            const auto& line=kind=="water" ? water.shores[id] : contours[id];
+            const auto& drawn=kind=="water" ? drawnBanks : drawnCliffs;
+            const bool authored=design && std::ranges::any_of(line.Edges(),[&](auto e){return drawn.contains(e.Start());});
+            if (!authored && !settings.geometryOnly) throw std::runtime_error(message);
             std::cout<<"ADVISORY "<<message<<'\n';
         };
-        if (reliefFault) reportGuide("relief",reliefFault->first,reliefFault->second);
+        for (const auto& [id,fault]:reliefFaults) reportGuide("relief",id,fault);
         for (std::size_t id=0; id<water.shores.size(); ++id) {
             const auto& shore=water.shores[id];
             const auto reaches=MeasureMacroReaches(shore);
@@ -1723,7 +1733,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         record(stage);
     }
     stage="bridge-condition";
-    world.ApplyBridgeWear(huts,relief.Slopes());
+    world.ApplyBridgeWear(huts,relief.Slopes(),path ? &*path : nullptr);
     if (snapshots) SaveMapState(settings.stages/"bridge-condition.state",ground,mapCells);
     record(stage,pathBridges.spans.empty() ? "skipped" : "done");
     stage="lighting";
@@ -1781,9 +1791,12 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-started);
     const bool guiProtocol=settings.progress || !settings.label.empty();
     if (layout && !layout->starts.empty() && !world.Objects().starts.empty()) {
-        const auto actual=world.Objects().starts.front().ground.size();
-        if (actual<std::size_t(settings.play.area))
-            std::cout<<"ADVISORY layout-start-area="<<actual<<" requested="<<settings.play.area<<'\n';
+        const auto& starts=world.Objects().starts;
+        for (std::size_t i=0;i<starts.size();++i) {
+            const auto actual=starts[i].ground.size();
+            if (actual<std::size_t(settings.play.area))
+                std::cout<<"ADVISORY layout-start-area="<<actual<<" requested="<<settings.play.area<<" player="<<i+1<<'\n';
+        }
     }
     for (const auto& receipt:world.mineralReceipts)
         std::cout<<"MINERAL "<<receipt<<'\n';

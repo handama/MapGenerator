@@ -1,3 +1,4 @@
+#include <iostream>
 #include "Gameplay.h"
 #include "GameplaySymmetry.h"
 #include "FreeResources.h"
@@ -1742,7 +1743,7 @@ std::vector<PlayableMap::Field> PlayableMap::SurveyFields(const AccessCosts* dis
         if (r.exact!=exact || (!distance && r.player)) continue;
         const auto origin=r.sites.front();
         const auto salt=StudioRandom(seed,r.id).state;
-        const auto eligible=[&](Point p,bool checkAccess=true) {
+        const auto eligible=[&](Point p) {
             if (!domain.Contains(p) || deposits.contains(p) || rods.contains(p) || (anchors.contains(p) && p!=origin)) return false;
             // Keep separately priced deposits outside each other's smoothing
             // neighbourhood. Reserve future fixed centres before growth.
@@ -1761,9 +1762,7 @@ std::vector<PlayableMap::Field> PlayableMap::SurveyFields(const AccessCosts* dis
                 if (owner[i]+1!=r.player || base.InDisk(p) ||
                     (d.x>=-m && d.x<=m+1 && d.y>=-m && d.y<=m+1)) return false;
             } else if (occupied[i]) return false;
-            if (!checkAccess || !distance) return true;
-            if (r.player) return distance->at(r.player-1)[i]!=NoRoute;
-            return distance->empty() || Nearest(*distance,i)>=0;
+            return true;
         };
         const int unit=MineralPrice(r.gems);
         const int target=r.value/unit;
@@ -1777,6 +1776,7 @@ std::vector<PlayableMap::Field> PlayableMap::SurveyFields(const AccessCosts* dis
         if (!exact) {
             for (Point p:r.sites) if (eligible(p)) parcel.insert(p);
             auto remaining=parcel;
+            bool reachable=false;
             std::vector<Point> largest;
             while (!remaining.empty()) {
                 std::vector<Point> group{*remaining.begin()};
@@ -1788,7 +1788,13 @@ std::vector<PlayableMap::Field> PlayableMap::SurveyFields(const AccessCosts* dis
                         group.push_back(q);
                     }
                 }
-                if (group.size()>largest.size()) largest=std::move(group);
+                const auto i=domain.Index(group.front());
+                const bool access=!distance || distance->empty() ||
+                    (r.player ? distance->at(r.player-1)[i]!=NoRoute : Nearest(*distance,i)>=0);
+                if (access>reachable || (access==reachable && group.size()>largest.size())) {
+                    largest=std::move(group);
+                    reachable=access;
+                }
             }
             if (!largest.empty()) {
                 center=largest[salt%largest.size()];
@@ -1814,14 +1820,9 @@ std::vector<PlayableMap::Field> PlayableMap::SurveyFields(const AccessCosts* dis
         // The start survey only reports land demand. Access and hard
         // constraints are checked in plan-economy with real player costs.
         if (!distance && int(field.ore.size())<(r.cells ? wanted+r.pillars : 2)) continue;
-        if (field.ore.empty() && (exact || parcel.empty())) {
-            const auto free=std::ranges::count_if(r.sites,[&](Point p){return eligible(p,false);});
-            if (free) throw std::runtime_error(r.id+": unreachable ore at "+Where(origin)+
-                " free cells="+std::to_string(free));
-        }
         if (int(field.ore.size())<(r.cells ? wanted+r.pillars : 2))
             throw std::runtime_error(r.id+": ore at "+Where(center)+" needs "+
-                std::to_string(r.cells ? wanted+r.pillars : 2)+" connected, reachable free land cells; available "+
+                std::to_string(r.cells ? wanted+r.pillars : 2)+" connected free land cells; available "+
                 std::to_string(field.ore.size()));
         if (r.value || r.pillars) {
             const auto permit=[&](Point p) {
@@ -1959,7 +1960,7 @@ void PlayableMap::PlaceFields(int budget,const AccessCosts& distance,std::vector
         if (c.tile || c.overlay!=255 || !MineralGround(p,i)) return;
         if (owner[i]>=0) {
             const auto& base=objects.starts[owner[i]];
-            if (!base.InDisk(p) && !core(p,base.at,area>=70 ? 2 : 0)) district[i]=owner[i];
+            if (!base.InDisk(p) && !core(p,base.at,base.ground.size()>=70 ? 2 : 0)) district[i]=owner[i];
             return;
         }
         if (occupied[i]) return;
@@ -3123,14 +3124,19 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
     std::vector<int> base(players),wild(players),score(players),primary(players),nWild(players);
     std::vector<std::int64_t> wildCredit(players);
     auto file=Open(stages,"economy-access.tsv","player\tkind\tx\ty\tsteps\tvalue");
-    const auto audit=[&](unsigned members,std::string_view kind,std::span<const Point> points,int value) {
+    const auto reportAccess=[&](const GameplayObject& r,const char* kind,Point p) {
+        const auto i=domain.Index(p);
+        if (players && (r.player ? distance.at(r.player-1)[i]==NoRoute : Nearest(distance,i)<0))
+            std::cout<<"ADVISORY layout-access="<<kind<<" id="<<r.id<<" x="<<p.x<<" y="<<p.y<<'\n';
+    };
+    const auto audit=[&](unsigned members,std::string_view kind,std::span<const Point> points,int value,bool authored=false) {
         for (std::size_t a=0;a<players;++a) if (members&(1u<<a)) {
             const auto closest=std::ranges::min_element(points,{},[&](Point p){return distance[a][domain.Index(p)];});
             if (closest==points.end()) throw std::runtime_error("empty resource field");
             const auto p=*closest;
             const int steps=distance[a][domain.Index(p)];
-            if (steps==NoRoute) throw std::runtime_error("player "+std::to_string(a)+" cannot reach "+std::string(kind)+" "+Where(p));
-            file<<a<<'\t'<<kind<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<steps<<'\t'<<value<<'\n';
+            if (steps==NoRoute && !authored) throw std::runtime_error("player "+std::to_string(a)+" cannot reach "+std::string(kind)+" "+Where(p));
+            file<<a<<'\t'<<kind<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<(steps==NoRoute ? -1 : steps)<<'\t'<<value<<'\n';
         }
     };
     // Final hills, objects and broken bridges can change the nearest
@@ -3203,7 +3209,7 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
         for (const auto p : f.ore) {
             verifySite(p);
             for (std::size_t a=0;a<players;++a)
-                if ((f.publicGems || (members&(1u<<a))) && distance[a][domain.Index(p)]==NoRoute)
+                if (!f.request && (f.publicGems || (members&(1u<<a))) && distance[a][domain.Index(p)]==NoRoute)
                     throw std::runtime_error("unreachable mineral cell for player "+std::to_string(a)+" "+Where(p));
             const auto& c=decoded[domain.Index(p)];
             const auto frame=MineralFrame(p,[&](Point q) {
@@ -3222,8 +3228,7 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
             const auto& r=*f.request;
             if ((r.cells && int(f.ore.size())!=r.cells) || f.gems!=r.gems || int(f.pillars.size())!=r.pillars)
                 throw std::runtime_error(r.id+": wrong mineral kind or quantity at "+Where(f.center));
-            if (!r.player && players) for (Point q:f.ore) if (Nearest(distance,domain.Index(q))<0)
-                throw std::runtime_error(r.id+": unreachable mineral at "+Where(q));
+            if (!f.ore.empty()) reportAccess(r,"ore",f.ore.front());
             if (!r.exact) for (auto p:f.pillars)
                 if (std::ranges::find(r.sites,p)==r.sites.end())
                     throw std::runtime_error(r.id+": pillar outside parcel at "+Where(p));
@@ -3248,7 +3253,7 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
             if (std::ranges::find(f.ore,f.center)==f.ore.end() &&
                 std::ranges::find(f.pillars,f.center)==f.pillars.end())
                 throw std::runtime_error("missing mineral anchor "+Where(f.center));
-            audit(members,f.gems ? "gems" : "ore",f.ore,price);
+            audit(members,f.gems ? "gems" : "ore",f.ore,price,f.request!=nullptr);
         }
         for (std::size_t a=0;a<players;++a) if (members&(1u<<a)) {
             if (f.home) base[a]+=price;
@@ -3321,11 +3326,11 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
             walkable[domain.Index(facility.door)]!=level) throw std::runtime_error("missing entrance "+Where(p));
         if (facility.request) {
             const auto& r=*facility.request;
-            if (actual.structures[k].name!=r.building ||
-                (!r.player && players && Nearest(distance,domain.Index(facility.door))<0))
-                throw std::runtime_error(r.id+": invalid or unreachable technology at "+Where(p));
+            if (actual.structures[k].name!=r.building)
+                throw std::runtime_error(r.id+": invalid technology at "+Where(p));
+            reportAccess(r,"tech",facility.door);
             verifyRequest(r,p,type.Foundation(p),type.name,type.score);
-            audit(facility.players,r.id,std::array{facility.door},type.score);
+            audit(facility.players,r.id,std::array{facility.door},type.score,true);
             continue;
         }
         if (facility.island) {
