@@ -203,7 +203,55 @@ def mixed(n, step, offset, flip):
         raise RuntimeError('accepted changed mixed-order incidence')
 
 
+def retirement(root, width, height):
+    from VerifySymmetry import retired_loops, check_retirements
+
+    def bank(w, h):
+        return ([(x, 0, 0) for x in range(w)] + [(w-1, y, 1) for y in range(h)] +
+                [(x, h-1, 2) for x in reversed(range(w))] + [(0, y, 3) for y in reversed(range(h))])
+
+    def draft(edges):
+        return f'contour 0 0 1 {len(edges)}\n' + ''.join(f'{x} {y} {k}\n' for x, y, k in edges)
+
+    edges = bank(width, height)
+    inputs = {
+        'paving-draft-contours.txt': draft(edges),
+        'confirmed-shore-owners.tsv': 'shore\twater-region\n0\t1\n',
+        'native-curve-timings.tsv': 'contour\tstatus\n0\tdiscarded-small-loop\n',
+        'omitted-contours.tsv': 'contour\twater-region\n0\t1\n',
+        'confirmed-face-witnesses.tsv': 'x\ty\n-1\t-1\n',
+        'connection-ports.tsv': 'contour\n'
+    }
+
+    def test(orbit=None, **mutations):
+        for name, data in (inputs | mutations).items():
+            (root / name).write_text(data, encoding='ascii')
+        retired = retired_loops(root, {0:(True, 0, [])}, ({}, {0:(True, 0, edges)}), 0)
+        return check_retirements(orbit or {0:0, 1:1}, retired)
+
+    require(test() == {1:1}, 'incorrect retained correspondence')
+    require(check_retirements({0:1, 1:0}, {0,1}) == {}, 'complete pair rejected')
+    for mutation in (
+            {'orbit': {0:1, 1:0}},
+            {'omitted-contours.tsv': 'contour\twater-region\n'},
+            {'native-curve-timings.tsv': 'contour\tstatus\n0\tcomplete\n'},
+            {'confirmed-shore-owners.tsv': 'shore\twater-region\n0\t2\n'},
+            {'confirmed-face-witnesses.tsv': 'x\ty\n0\t0\n'},
+            {'connection-ports.tsv': 'contour\n0\n'},
+            {'paving-draft-contours.txt': draft(bank(5, 4))},
+            {'paving-draft-contours.txt': draft(edges[1:])}):
+        try:
+            test(**mutation)
+        except RuntimeError:
+            continue
+        raise RuntimeError('accepted illegal contour retirement')
+
+
 if __name__ == '__main__':
+    with TemporaryDirectory() as temp:
+        for w, h in ((1,1),(2,3),(4,4),(1,16)):
+            retirement(Path(temp), w, h)
+    print('retired loops 4 cases, 32 mutations rejected')
     checked = 0
     for n, step in ((4,2),(6,2),(6,3),(8,2),(8,4)):
         for offset in range(n):

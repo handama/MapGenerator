@@ -599,6 +599,40 @@ def incident_sockets(joins, shore, exchanged, stride):
                 f'changed intermediate junction incidence: {groups}')
 
 
+def retired_loops(d, paved, planned, n):
+    """Validate reserved indices for omitted loops before comparing owners."""
+    empty = {i for i, (_, _, edges) in paved.items() if not edges}
+    if not empty and not (d/'omitted-contours.tsv').is_file():
+        return empty
+    from VerifyTrafficMap import check_paved_paths
+
+    def optional(name):
+        return rows(d, name)
+
+    # Check the signed area, fixed ports, original closed path, actual
+    # empties and both independent records of the retirement together.
+    check_paved_paths(d, paved, optional)
+    if not empty:
+        return empty
+    protected = {(int(r['x']),int(r['y'])) for r in optional('confirmed-face-witnesses')}
+    banks = {int(r['shore'])+n:int(r['water-region']) for r in optional('confirmed-shore-owners')}
+    omitted = {int(r['contour']):int(r['water-region']) for r in optional('omitted-contours')}
+    for i in empty:
+        closed, level, edges = planned[int(i >= n)][i-n if i >= n else i]
+        require(closed and edges and level == paved[i][1] and
+                omitted[i] == (banks.get(i) if i >= n else 0), f'unconfirmed retirement of {i}')
+        area = interior(edges)
+        require(0 < len(area) <= 16 and protected.isdisjoint(area),
+                f'lost a confirmed face at {i}')
+    return empty
+
+
+def check_retirements(confirmed, retired):
+    require({confirmed[i] for i in retired} == retired,
+            f'only part of a contour orbit was removed: {sorted(retired)}')
+    return {i:j for i,j in confirmed.items() if i not in retired}
+
+
 def boundary_stages(d, action, report):
     def read(name):
         path = d/(name+'.txt')
@@ -609,6 +643,10 @@ def boundary_stages(d, action, report):
     paved = read('contours')
     require(len(paved) == sum(map(len, planned)), 'final edge count disagrees with confirmed faces')
     n = len(planned[0])
+    retired = retired_loops(d,paved,planned,n)
+    if retired:
+        report['retired_loops'] = sorted(retired)
+        paved = {i:v for i,v in paved.items() if i not in retired}
     actual = ({i:v for i,v in paved.items() if i < n}, {i:v for i,v in paved.items() if i >= n})
     owners, confirmed = {}, {}
     action.joined = {}
@@ -662,6 +700,7 @@ def boundary_stages(d, action, report):
                             action.ramp_order[j] = action.ramp_order[i]
     require(action.frame_fragments['confirmed_cliff'] == action.frame_fragments['paved_cliff'],
             'paving changed an exterior subdivision into a structural arc')
+    confirmed = check_retirements(confirmed, retired)
     require(owners == confirmed, f'paving changed face correspondence: {confirmed} -> {owners}')
     return owners
 
@@ -1049,7 +1088,7 @@ def verify(case, *, compatible=None):
     result = dict(map=case.name, action=action.kind, order=action.n)
     owners = boundary_stages(d, action, result)
     result['water'] = water_faces(d, action)
-    paved = contours(d/'contours.txt')
+    paved = {i:v for i,v in contours(d/'contours.txt').items() if i not in result.get('retired_loops', ())}
     result['interfaces'] = interfaces(d,action,owners,paved)
     result['home_regions'] = territories(d,action,owners,{**paved, **action.joined})
     ports = []

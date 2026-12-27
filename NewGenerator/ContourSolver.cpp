@@ -1545,7 +1545,15 @@ bool TerrainCurve::FitsNativeFootprint(const CurvePavingWork& work,const CliffSh
     const bool declared=work.declaredContacts.empty() || work.declaredContacts[i];
     if (declared && !work.landingRequirements.empty()) {
         const auto end=work.landingRequirements.find(i);
-        if (end!=work.landingRequirements.end() && LocalWalkGraph::FrameLevel(frame,datum_)!=end->second) return false;
+        if (end!=work.landingRequirements.end()) {
+            // A pending road is tested while the landing planes are still
+            // active. Its own flat traffic surface can carry the landing.
+            // The boundary-only predicate would reject that very first row.
+            const bool road=CliffRules::Material(shape.family) && !frame.slope;
+            const int level=road && NativeSurface{frame.terrain,0}.Wheel()
+                ? datum_+frame.elevation : LocalWalkGraph::FrameLevel(frame,datum_);
+            if (level!=end->second) return false;
+        }
     }
     if (work.fixed.OverlapsNative(i,datum_,shape,frame) || (remaining && remaining(at).frame)) return false;
     // The fixture also requires a flat passage below its occupied
@@ -2235,7 +2243,14 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
     const auto attach=[&](Placement& site,const CliffShape& shape,Point origin) {
         if (!profile_ || site.attached) return false;
         site.attached=true;
-        const auto contact=AttachNativeFrame(ground,catalog,work.fixed,*profile_,shape,origin,datum_,frameAt);
+        // Price the affected cells of a live port-to-port witness. Two
+        // pieces can both touch a shoulder, but only one may force the
+        // road to borrow the turning space of the opposite bank. This
+        // is an ordering cost only. PreservesPaths can move the witness.
+        const auto& support=work.pathSupport;
+        std::set<Point> competed;
+        const auto contact=AttachNativeFrame(ground,catalog,work.fixed,*profile_,shape,origin,datum_,frameAt,
+            support.ready && !support.users.empty() ? &competed : nullptr);
         // Only the final opening can use a bare dry contact against
         // the requester that forced the withdrawal.
         site.reduced=edit.finalOpening && !contact.dryContacts.empty() &&
@@ -2250,7 +2265,13 @@ TerrainCurve::Selection TerrainCurve::SelectTiles(const CurvePavingWork& work,Cl
                 site.obstruction=contact.conflict;
             return true;
         }
-        if (contact.competes) ++site.contacts;
+        if (contact.competes) {
+            ++site.contacts;
+            for (auto at:competed) {
+                const auto it=support.users.find(ground.Index(at));
+                if (it!=support.users.end() && !it->second.empty()) ++site.contacts;
+            }
+        }
         return site.reduced || contact.competes;
     };
     const auto measure=[&](std::size_t id,Point origin) -> Placement& {
@@ -4732,6 +4753,16 @@ std::string TerrainCurve::PavingStateDigest(const CurvePavingWork& work)
         number(static_cast<long long>(work.apronCompetition.size()));
         for (const auto value : work.apronCompetition) number(value);
     }
+    if (work.pathSupport.ready && !work.pathSupport.open.empty()) {
+        mix("pending roads");
+        number(static_cast<long long>(work.pathSupport.open.size()));
+        for (const auto& link:work.pathSupport.open) {
+            number(static_cast<long long>(link.path->Id()));
+            number(link.turnLimit);
+            number(static_cast<long long>(link.footprint.size()));
+            for (auto p:link.footprint) point(p);
+        }
+    }
     mix("seats"); number(static_cast<long long>(work.fixedPortSeats.size()));
     for (const auto& seat : work.fixedPortSeats) {
         point(seat.port.cell); number(seat.port.facing); number(seat.port.side);
@@ -5175,6 +5206,10 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
     const bool freezing=control.freeze && !control.replay
         && live.contour==control.contour && live.entry.cell==control.entry && live.exit.cell==control.exit
         && (control.serial==0 || control.serial==serial);
+    // Price the first window and any restored transaction with live
+    // witnesses. A replacement is never a reservation of this route.
+    PathCuts pathCuts;
+    if (work.pathSupport.paths && !work.pathSupport.ready) PreservesPaths(work,{},pathCuts);
     const auto stateDigest=(freezing || replaying) ? PavingStateDigest(work) : std::string{};
     const auto solveSeed=replaying ? replay.seed : seed;
     if (replaying) request=replay.request;
@@ -5205,7 +5240,6 @@ TerrainCurve::PavingWindowOutcome TerrainCurve::SolvePavingWindow(CurvePavingWor
         }
     }
     PavingWindowOutcome outcome;
-    PathCuts pathCuts;
     const auto& ground=work.domain;
     const auto& rules=work.catalog;
     auto& contour=*course_;

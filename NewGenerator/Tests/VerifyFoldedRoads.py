@@ -31,6 +31,14 @@ def main():
                            replacements={Path('PathCurve.cpp'): source})
     subprocess.run([exe, args.theater, args.tiles, args.out / 'cases'], check=True)
 
+    # Use the original demand reader for the L-shaped runs. These cases
+    # exercise both sides of the hand-off from shore paving to roads.
+    elbows = args.out / 'elbows'
+    main = (tests / 'RoadShoulderCases.cpp').read_text(encoding='utf-8-sig')
+    exe = instrumented_cli(elbows, args.cli, 'Main.cpp', main,
+                           replacements={Path('ContourSolver.cpp'): ''})
+    subprocess.run([exe, args.theater, args.tiles, elbows / 'cases'], check=True)
+
 
 if __name__ == '__main__':
     main()
