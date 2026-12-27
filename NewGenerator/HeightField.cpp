@@ -893,6 +893,11 @@ public:
                     for (auto p:TangentFrameTips(map,high)) shape[Index(p-origin)]=0;
                 }
             }
+            if (open && !parent && pitch_==1) {
+                const auto high=[&](Point p){return Has(shape,p-origin);};
+                const auto free=[&](Point p){return Has(support,p-origin);};
+                for (auto p:PlayableFrameSkirts(map,high,free)) shape[Index(p-origin)]=1;
+            }
             parts=partition();
         }
         stats.spaced=visibleArea();

@@ -52,6 +52,28 @@ void PathIntervals::Anchor(CurveCut cut,PathRun run)
     for (int i=cut.first; i<=cut.last; ++i) anchors_.insert(i);
 }
 
+bool PathIntervals::AnchorGrade(std::span<const Point> line,Point upper,Point lower)
+{
+    // The selected family fixes both physical landings. Bind them
+    // by position on the surviving straight reach, in either direction.
+    // A crossing road or a different level must not inherit this seat.
+    const auto d=lower-upper;
+    const int distance=std::abs(d.x)+std::abs(d.y);
+    if (!distance || (d.x && d.y)) return false;
+    const auto at=std::ranges::find(line,upper);
+    if (at==line.end()) return false;
+    const int i=int(at-line.begin());
+    const auto high=At(i);
+    if (high.form!=PathRun::Land) return false;
+    for (int j:{i-distance,i+distance}) {
+        if (j<0 || j>=Size() || line[j]!=lower || At(j)!=PathRun{PathRun::Land,high.level-4}) continue;
+        anchors_.insert(i);
+        anchors_.insert(j);
+        return true;
+    }
+    return false;
+}
+
 std::optional<int> PathIntervals::NextLand(int from,int direction) const
 {
     if (direction>0) {
@@ -482,6 +504,11 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
         // Raising the entire junction must leave a real descent
         // on every arm before the next low crossing.
         if (descend || raised.empty()) continue;
+        // A shared high junction would put a grade on every low arm.
+        // Leave it level beside a buildable core and shift the approaching
+        // head and its single grade together in the station projection.
+        if (PlotNeedsLevelRoad(a.path,a.path.Intervals(),a.at,level,terrain.water,rules) ||
+            PlotNeedsLevelRoad(b.path,b.path.Intervals(),b.at,level,terrain.water,rules)) continue;
         site.level=level+4;
         for (auto [plan,cut] : raised) plan->Set(cut,{PathRun::Land,site.level});
     }
@@ -559,8 +586,16 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
     // to a junction. Keep the original guide order for equal gaps.
     std::vector<std::pair<int,PathCurve*>> order;
     for (auto& line : sections_) if (line.AllowsSupport()) {
+        // Select the lead station before movable bridge heads compete
+        // for its space. The family was chosen as one physical unit.
+        bool coupled=false;
+        if (line.Profile().family==BoundaryFamily::Highway) for (const auto& [key,peers]:gradePeers_) {
+            const auto& [origin,side]=key;
+            const auto& shape=rules.PathRamp(line.Profile().family,side);
+            coupled|=line.intervals_.AnchorGrade(line.Guide(),origin+shape.upperLanding,origin+shape.lowerLanding);
+        }
         const auto& plan=line.Intervals();
-        int distance=std::numeric_limits<int>::max();
+        int distance=coupled ? -1 : std::numeric_limits<int>::max();
         for (const auto& [a,run] : plan.Starts()) if (run.form==PathRun::HighBridge) {
             const auto b=plan.Range(a).last;
             if (auto lower=plan.NextLand(a,-1)) distance=std::min(distance,a-*lower);

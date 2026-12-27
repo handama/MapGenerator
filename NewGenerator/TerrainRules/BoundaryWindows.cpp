@@ -267,7 +267,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
     // physical vertex and parity may still allow different final
     // GuideCover::Matches outcomes (AB vs BA), so the word identity is
     // part of the visited state instead of a finite automaton quotient.
-    struct WordNode { std::uint32_t parent; int letter; };
+    struct WordNode { std::uint32_t parent; int letter; const std::string* flags=nullptr; };
     std::vector<WordNode> words{{0,0}};
     std::unordered_map<std::uint64_t,std::uint32_t> wordIds;
     const auto pushWord=[&](std::uint32_t id,int code) -> std::uint32_t {
@@ -285,10 +285,21 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         std::ranges::reverse(letters);
         return letters;
     };
+    // Cancelling consecutive inverse cuts toggles the same witnesses
+    // twice. A reduced word therefore determines the entire parity row,
+    // including repeated witnesses in the caller's original order. Share
+    // the row between labels. Different words may still have equal rows.
+    std::unordered_set<std::string> rows;
+    const auto intern=[&](std::string flags) {return &*rows.insert(std::move(flags)).first;};
     struct Winding {
-        std::string parity;
+        const std::string* parity;
         std::uint32_t word=0;
-        auto operator<=>(const Winding&) const = default;
+        bool operator==(const Winding&) const = default;
+        auto operator<=>(const Winding& other) const {
+            // Keep the original lexicographic tie break on the heap.
+            if (parity!=other.parity) return *parity<=>*other.parity;
+            return word<=>other.word;
+        }
     };
     // Whether two actual edges can meet depends on the incoming
     // edge. A cheaper arrival from the wrong side must not close
@@ -299,10 +310,19 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
         int incoming=-1;
         auto operator<=>(const State&) const = default;
     };
-    const Winding zero{std::string(marks,0),0},goalWinding{std::string(marks,source && target && *source==*target),0};
+    const Winding zero{intern(std::string(marks,0)),0};
+    const Winding goalWinding{intern(std::string(marks,source && target && *source==*target)),0};
+    words.front().flags=zero.parity;
     const auto cross=[&](Winding value,RimEdge edge) {
-        crossing(value.parity,edge);
-        if (cover) cover->Cuts().Cross(edge.Start(),edge.End(),[&](int code) { value.word=pushWord(value.word,code); });
+        if (!marks) return value;
+        if (cover) {
+            cover->Cuts().Cross(edge.Start(),edge.End(),[&](int code) { value.word=pushWord(value.word,code); });
+            if (const auto known=words[value.word].flags) return Winding{known,value.word};
+        }
+        auto flags=*value.parity;
+        crossing(flags,edge);
+        value.parity=intern(std::move(flags));
+        if (cover) words[value.word].flags=value.parity;
         return value;
     };
     // A materialized arc can only follow actual native frames. A free
@@ -471,7 +491,7 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
             const auto xy=VertexHash{}(s.point);
             if (exactWord) return xy^(unsigned(s.incoming+1)*83492791u)
                 ^(std::size_t(s.winding.word)*2654435761u);
-            return xy^(unsigned(s.incoming+1)*83492791u)^std::hash<std::string>{}(s.winding.parity);
+            return xy^(unsigned(s.incoming+1)*83492791u)^std::hash<const std::string*>{}(s.winding.parity);
         }
     };
     struct Equal {
@@ -571,7 +591,9 @@ static std::vector<RimEdge> TraceGuide(const std::set<Point>& entries,const std:
                     auto joined=head.word;
                     for (const int code : wordLetters(start.word)) joined=pushWord(joined,code);
                     start.word=joined;
-                    for (std::size_t k=0;k<start.parity.size();++k) start.parity[k]^=head.parity[k];
+                    auto flags=*start.parity;
+                    for (std::size_t k=0;k<flags.size();++k) flags[k]^=(*head.parity)[k];
+                    start.parity=intern(std::move(flags));
                 }
             } else start=turn(p,0);
         }

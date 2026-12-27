@@ -2265,9 +2265,12 @@ std::optional<TerminalFit> GuideExchange::Measure(const TerminalFit& previous,Po
         if (arm.pending[0] || arm.pending[1] || !arm.slides[0].empty() || !arm.slides[1].empty()) continue;
         const auto a=arm.Tip(0),b=arm.Tip(1);
         if (arm.Joined(a,b) || previous.routes.contains({arm.line,*arm.first,*arm.last})) continue;
-        const auto marks=graph_->Witnesses(arm.line);
-        if (marks.size()<2) continue;
         const auto guide=arm.Project(a,b,graph_);
+        // Test the same witnesses as the directed trace, including
+        // the anchor on the old arc and any mounted strip it follows.
+        auto marks=ReturnWitnesses(arm,guide);
+        if (arm.anchor) marks.push_back(arm.anchor->high);
+        if (marks.size()<2) continue;
         if (closed.empty()) indexBarriers();
         if (SealedFaceSeparation(domain_,guide,marks,[&](RimEdge e) {
             if (closed[domain_.Index(e.high)] || closed[domain_.Index(e.Low())]) return false;

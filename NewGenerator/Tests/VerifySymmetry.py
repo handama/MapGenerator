@@ -67,7 +67,12 @@ class Action:
             if plan.get('topology') in ('single', 'parallel') and plan['water'] in ('through', 'reaches'):
                 self.water_order = int(plan['water-order'])
                 require(self.water_order > 0 and self.n % self.water_order == 0, 'invalid water order')
-            if plan['water'] == 'fork' and not self.mirror:
+            if (plan.get('topology') in ('fan', 'parallel') and plan.get('water') != 'islands'
+                    and not rows(d, 'primary-islands')):
+                self.water_order = int(plan['water-order'])
+                require(self.water_order > 0 and self.n % self.water_order == 0, 'invalid channel rotation')
+                self.bank_order = self.water_order
+            if plan.get('water') == 'fork' and not self.mirror:
                 bodies = rows(d, 'water-regions')
                 arms = rows(d, 'river-branches')
                 if len(bodies) == 1 and arms:

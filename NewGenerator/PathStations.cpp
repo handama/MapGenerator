@@ -1,4 +1,5 @@
 #include "GroundBridge.h"
+#include "MapObjects.h"
 #include "JunctionPlan.h"
 #include "TerrainRules/BoundaryWindows.h"
 #include "ElevatedBridge.h"
@@ -339,6 +340,23 @@ bool ClipsShoulder(const FixedSpace& seat,const MapDomain& map)
     return false;
 }
 
+// Path pavement can cross a buildable plot. A rising wing and the
+// compulsory cells of its exposed sockets cannot. Use the same surveyed
+// disks as BindSurveyedSeats before handing the stations to clearance.
+bool InvadesPlot(const FixedSpace& seat,const WaterPlan& water)
+{
+    if (seat.sockets.empty() && seat.uneven.empty()) return false;
+    const int radius=StartPlot::DiskSquared(water.startArea);
+    for (const auto& home:water.settlement.slots) {
+        const auto inside=[&](Point p) {
+            const auto d=p-home.target;
+            return d.x*d.x+d.y*d.y<=radius;
+        };
+        if (std::ranges::any_of(seat.sockets,inside) || std::ranges::any_of(seat.uneven,inside)) return true;
+    }
+    return false;
+}
+
 // A declaration borrows only the footprint of a fixed interface.
 FixedSpace Declaration(const PathCurve& path,const Change& change,CurveCut seat,const CliffRules& rules,bool wet)
 {
@@ -370,9 +388,8 @@ FixedSpace Declaration(const PathCurve& path,const Change& change,CurveCut seat,
     return space;
 }
 
-std::vector<Change> Changes(const PathCurve& path,CurveCut window,const CliffRules& rules)
+std::vector<Change> Changes(const PathCurve& path,const PathIntervals& plan,CurveCut window,const CliffRules& rules)
 {
-    const auto& plan=path.Intervals();
     const auto line=path.Guide();
     std::vector<Change> changes;
     auto part=plan.At(window.first);
@@ -427,6 +444,36 @@ bool FoldReturn(std::vector<Change>& changes)
 }
 }
 
+// Near an elevated reach, raising a crossing or carrying a grade
+// around a bend transfers the descent to the other arms. Measure the
+// first landing interval on those arms before it can be cut in two by
+// a start plot. The deck and the grade on the incoming arm can still
+// slide together. No route or ordinary cliff piece is reserved here.
+bool PlotNeedsLevelRoad(const PathCurve& path,const PathIntervals& plan,int station,int level,
+    const WaterPlan& water,const CliffRules& rules)
+{
+    if (water.settlement.slots.empty()) return false;
+    const auto line=path.Guide();
+    const auto& profile=path.Profile();
+    for (int sign:{-1,1}) {
+        const auto step=station+sign;
+        if (step<0 || step>=plan.Size()) continue;
+        const auto unit=line[step]-line[station];
+        const auto side=std::ranges::find(Direction,unit);
+        if (side==Direction.end()) continue;
+        const int direction=int(side-Direction.begin());
+        const auto& grade=rules.PathRamp(profile.family,direction);
+        const int run=grade.LandingDistance()+CliffPortApproach;
+        for (int d=1;d<=run;++d) {
+            const int i=station+sign*d;
+            if (i<0 || i>=plan.Size() || line[i]-line[i-sign]!=unit) break;
+            if (plan.At(i)!=PathRun{PathRun::Land,level}) break;
+            if (InvadesPlot(ReturnGradeSpace(rules,line[i],direction,level,profile),water)) return true;
+        }
+    }
+    return false;
+}
+
 void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const TerrainPlan& terrain,
     const CliffRules& rules,FixedSpace& occupied,std::uint32_t seed)
 {
@@ -446,6 +493,13 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
     for (int i=first+1;i<last;++i) {
         const auto p=line[i],u=line[i-1]-p,v=line[i+1]-p;
         if (u+v==Point{}) continue;
+        const auto land=plan.At(i);
+        const auto flat=plan.Range(i);
+        const bool approach=(flat.first>0 && plan.At(flat.first-1).level>land.level) ||
+            (flat.last+1<plan.Size() && plan.At(flat.last+1).level>land.level);
+        if (approach && land.form==PathRun::Land &&
+            PlotNeedsLevelRoad(path,plan,i,land.level,terrain.water,rules))
+            plan.Anchor({i,i},land);
         const auto reach=[&](Point from,Point to) {
             return rules.TurnReach(path.Profile().family,from,to);
         };
@@ -519,7 +573,7 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
     PathIntervals result(plan.Size());
     for (std::size_t k=1; k<ends.size(); ++k) {
         const int a=ends[k-1],b=ends[k],length=b-a;
-        auto steps=Changes(path,{a,b},rules);
+        auto steps=Changes(path,plan,{a,b},rules);
         auto state=plan.At(a);
         // Determine whether the ordered transitions have physical
         // support before projecting their targets. Clearances already
@@ -570,7 +624,7 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
             }
             const auto item=declare(step,cut);
             for (auto p : item.body) if (!item.overlays.contains(p) && turns.contains(p)) return false;
-            if (occupied.PlacementConflict(map,item)) return false;
+            if (InvadesPlot(item,terrain.water) || occupied.PlacementConflict(map,item)) return false;
             if (step.before.form==PathRun::HighBridge && &step==&steps.front() &&
                 !allowed(a,a+step.Contact(cut))) return false;
             if (step.after.form==PathRun::HighBridge && &step==&steps.back() &&
@@ -804,7 +858,7 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
 // Nothing is seated in the map until the subsequent structure phase.
 RampPlacement RoadGrade(const PathCurve& path,int station,const CliffRules& rules)
 {
-    const auto steps=Changes(path,{station-1,station},rules);
+    const auto steps=Changes(path,path.Intervals(),{station-1,station},rules);
     if (steps.size()!=1) throw std::logic_error("road grade crosses multiple tiers");
     const auto& change=steps.front();
     const auto line=path.Guide();
@@ -886,7 +940,7 @@ void PathGraph::CheckRoadSpace(const TerrainPlan& terrain,const CliffRules& rule
                 add(span.elevated ? "high" : "low",path.Id(),std::min(i,j),std::max(i,j),run.level,run.level,
                     span.Space(rules,domain,surface),&span);
             } else if (prev.form==PathRun::Land && prev.level!=run.level) {
-                const auto grade=Changes(path,{a-1,a},rules);
+                const auto grade=Changes(path,plan,{a-1,a},rules);
                 if (grade.size()!=1) throw std::logic_error("road grade crosses multiple tiers");
                 const auto& step=grade.front();
                 if (step.seat.first<0 || step.seat.last>=plan.Size()) throw std::logic_error("grade outside road");

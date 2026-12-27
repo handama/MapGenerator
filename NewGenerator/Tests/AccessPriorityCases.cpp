@@ -3,6 +3,7 @@
 #include "RampPlan.h"
 #include "JunctionPlan.h"
 #include "PassageOrder.h"
+#include "ContourEdit.h"
 #include <iostream>
 #include <stdexcept>
 using namespace NewGenerator;
@@ -13,17 +14,20 @@ void Check(bool condition,const char* why)
     if (!condition) throw std::runtime_error(why);
 }
 
-void Home(const CliffRules& rules,int count,int radius,int bevel,int skew,int rate)
+void Home(const CliffRules& rules,int count,int radius,int bevel,int skew,int rate,bool independent=false)
 {
     HeightField map(200,200);
     using T=MapSymmetry::Transform;
     map.symmetry={count==2 ? T::Center : T::Rotate,count,400,{200,200}};
+    const auto positions=map.symmetry;
+    if (independent) map.symmetry={};
     std::vector<RegionGuide> levels{{0,0,{}}};
     for (int i=0;i<count;++i) {
-        auto image=[&](Point p){return map.symmetry.Map(p,i);};
+        const int displacement=independent ? (i*7)%13-5 : 0;
+        auto image=[&](Point p){return positions.Map(p+Point{displacement,0},i);};
         const auto middle=image({200+skew,110});
         map.residences.push_back(image({190+skew,110}));
-        map.trips.push_back({map.residences.back(),map.symmetry.center});
+        if (!independent) map.trips.push_back({map.residences.back(),map.symmetry.center});
         std::vector<RegionSpan> sides,top;
         for (int dy=-radius;dy<=radius;++dy) {
             const int w=std::min(radius,radius+bevel-std::abs(dy));
@@ -34,13 +38,33 @@ void Home(const CliffRules& rules,int count,int radius,int bevel,int skew,int ra
         levels.push_back({0,4,OutlineRegionSpans(sides,true)});
         levels.push_back({levels.size()-1,4,OutlineRegionSpans(top,true)});
     }
+    if (independent) {
+        // A vacant, larger plateau wins a pure area competition.
+        std::vector<RegionSpan> vacant;
+        for (int y=166;y<=234;++y) vacant.push_back({y,166,235});
+        levels.push_back({0,4,OutlineRegionSpans(vacant,true)});
+    }
     auto rims=DescribeRegionLevels(levels,map);
     for (auto p:map.residences) Check(map.Level(p)==4,"misplaced home");
     const CurveRegionValues wet;
     auto plan=PlanRamps(map,rims,rules,rate,50,3087,{},wet);
+    if (!rate) { Check(plan.ramps.empty(),"unexpected optional ramp at zero"); return; }
     const auto peers=map.symmetry.RimPeers(rims);
     std::set<std::size_t> descents;
     for (const auto& s:plan.ramps) if (s.datum==0) descents.insert(s.contour);
+    if (independent) {
+        // Region descriptions are ordered by boundary position. A cut
+        // can renumber the edges, so identify each home by containment.
+        for (auto p:map.residences) {
+            const auto owns=[&](std::size_t id){
+                return ArcWinding(rims.at(id).Edges(),p)!=0;
+            };
+            Check(std::ranges::any_of(descents,owns),"inhabited ledge has no lower access");
+        }
+        if (rate<=10) Check(plan.ramps.size()==std::size_t(count),"optional seat displaced an exit");
+        Check(!map.HasFilledLevels(),"premature surface");
+        return;
+    }
     if (descents.size()!=std::size_t(count)) {
         std::string detail;
         for (const auto& l:plan.seatDiagnostics) if (l.starts_with("no ")) detail+=" "+l;
@@ -68,5 +92,17 @@ int wmain(int argc,wchar_t** argv)
             }
         }
     std::cout<<"home descents "<<ok<<" passed, "<<fail<<" failed\n";
-    return fail!=0;
+    const bool symmetric=fail==0;
+    ok=fail=0;
+    for (int n:{2,3,4}) for (int r:{23,27}) for (int bevel:{0,4})
+        for (int skew:{-7,6}) for (int rate:{0,1,5,10,22,49}) {
+            try {
+                Home(rules,n,r,bevel,skew,rate,true);
+                ++ok;
+            } catch (const std::exception& e) {
+                if (++fail<6) std::cout<<"FAIL separate n="<<n<<" rate="<<rate<<" "<<e.what()<<std::endl;
+            }
+        }
+    std::cout<<"separate home descents "<<ok<<" passed, "<<fail<<" failed\n";
+    return !symmetric || fail!=0;
 }

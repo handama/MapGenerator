@@ -151,6 +151,7 @@ public:
     void Set(CurveCut cut,PathRun run);
     CurveCut Range(int station) const;
     void Anchor(CurveCut cut,PathRun run);
+    bool AnchorGrade(std::span<const Point> line,Point upper,Point lower);
     std::optional<int> NextLand(int from,int direction) const;
     bool AllowsDeck(int first,int last) const;
     PathIntervals Slice(CurveCut cut) const;
@@ -504,6 +505,8 @@ struct PathIntersection {
     bool fixedBank=false;
 };
 std::span<const PathIntersection> BankInterval(std::span<const PathIntersection> hits);
+bool PlotNeedsLevelRoad(const PathCurve& path,const PathIntervals& plan,int station,int level,
+    const WaterPlan& water,const CliffRules& rules);
 void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const TerrainPlan& terrain,
     const CliffRules& rules,FixedSpace& occupied,std::uint32_t seed);
 bool PlannedDeck(const PathCurve& path,std::span<const PathIntersection> reach);

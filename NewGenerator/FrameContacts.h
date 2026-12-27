@@ -34,4 +34,62 @@ inline std::vector<Point> TangentFrameTips(const MapDomain& map,const auto& high
     }
     return tips;
 }
+
+// A first-tier shelf may have an uninterrupted lip just outside LocalSize
+// and two separated playable shoulders. Continue the minimum section
+// between those shoulders, only along an existing, unbroken outer strip.
+// The whole section and its images must fit the terrain survey together.
+inline std::vector<Point> PlayableFrameSkirts(const MapDomain& map,const auto& high,const auto& support)
+{
+    const auto live=[&](Point p){return map.InsideLocalSize(p,4);};
+    std::vector<Point> added;
+    const auto& action=map.symmetry;
+    if (!live(action.center) || !action.Exact()) return added;
+    for (int k=0;k<4;++k) {
+        const Point a=Direction[k],b=Direction[(k+1)%4],t=a-b;
+        Point p=action.center;
+        while (live(p-a-b)) p=p-a-b;
+        if (live(p-a)) p=p-a;
+        while (live(p-t)) p=p-t;
+        bool shoulder=false,gap=false;
+        std::vector<Point> fill;
+        for (;live(p);p=p+t) {
+            // Two adjacent diagonals visit both parities of the frame.
+            if (!high(p-a-b) || !high(p-b)) {
+                shoulder=false;
+                gap=false;
+                fill.clear();
+                continue;
+            }
+            bool full=true;
+            auto q=p;
+            for (int depth=0;depth<MinimumPlateauSection;++depth) {
+                if (!high(q)) {
+                    full=false;
+                    if (shoulder) fill.push_back(q);
+                    gap|=depth<2;
+                }
+                q=q+(depth%2 ? b : a);
+            }
+            if (!full) continue;
+            if (shoulder && gap) {
+                const auto size=added.size();
+                bool fits=true;
+                for (auto at:fill) {
+                    for (int i=0;i<action.order;++i) {
+                        const auto image=action.Map(at,i);
+                        if (high(image)) continue;
+                        if (!support(image)) {fits=false; break;}
+                        added.push_back(image);
+                    }
+                    if (!fits) {added.resize(size);break;}
+                }
+            }
+            shoulder=true;
+            gap=false;
+            fill.clear();
+        }
+    }
+    return added;
+}
 }

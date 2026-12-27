@@ -380,7 +380,12 @@ int Overrun(int length,bool survey) {
 int WaterPlan::BankOrder(const MapDomain& map) const
 {
     const int order=map.symmetry.order;
-    if (order<=1 || primary.empty()) return order;
+    if (order<=1) return order;
+    // A rotation between neighbouring player pads need not map a river
+    // onto a river. Compare journeys under the actual channel rotation.
+    // An axial reflection of tributaries does not rotate the players.
+    if (primary.empty()) return map.symmetry.riverOrder && map.symmetry.riverAxis==Point{} ?
+        map.symmetry.riverOrder : order;
     const BankAction peer(*this,order);
     const auto& coast=settlement.coasts;
     for (int step=1;step<order;++step) if (order%step==0) {
@@ -1289,8 +1294,8 @@ struct BankRelay {
     BankApproach first,last;
 };
 
-static std::optional<BankRelay> SurveyTurn(const HeightField& map,const BankNetwork& banks,
-    std::span<const int> groups,const CurveRegionValues& wet,std::span<const Contour> rims)
+static std::vector<BankRelay> SurveyTurns(const HeightField& map,const BankNetwork& banks,
+    Labels groups,const CurveRegionValues& wet,std::span<const Contour> rims,std::span<const BankApproach> direct)
 {
     using Relay=BankRelay;
     constexpr int radius=Relay::Radius;
@@ -1325,21 +1330,27 @@ static std::optional<BankRelay> SurveyTurn(const HeightField& map,const BankNetw
             arrivals[p].push_back({a,dir,bank,t-radius});
         }
     }
-    std::optional<Relay> result;
-    std::tuple<int,int,int> score;
+    std::vector<Relay> result;
+    struct Turn { Point point; Arm a,b; };
+    std::vector<Turn> choices;
     const auto axis=[&](Arm arm) {
         auto a=arm.tip,b=a+Point{arm.dir.x*arm.length,arm.dir.y*arm.length};
-        int from=arm.bank,to=int(banks.land.size())+1;
+        int from=arm.bank,to=int(banks.land.size()+result.size()+1);
         if (b<a) {std::swap(a,b);std::swap(from,to);}
         return BankApproach{a,b,from,to,arm.length};
+    };
+    const auto conflicts=[&](const Turn& turn,const BankApproach& deck) {
+        if (deck.Overlaps(turn.point,turn.point,radius+ShoreClearance)) return true;
+        for (const auto& leg:{axis(turn.a),axis(turn.b)})
+            if (deck.Overlaps(leg.a,leg.b,BankApproach::Apron)) return true;
+        return false;
     };
     for (const auto& [p,arms]:arrivals) for (const auto& a:arms) for (const auto& b:arms) {
         if (a.bank>=b.bank || groups[a.bank]==groups[b.bank] || a.dir==b.dir) continue;
         // A fixed relay needs both of its real arms under the action.
         if (action.Enabled() && (action.order!=2 || action.Map(p-a.dir)!=p-b.dir)) continue;
-        const auto rank=std::tuple{Overrun(a.length,true)+Overrun(b.length,true),
-            std::max(a.length,b.length),std::abs(a.length-b.length)};
-        if (result && score<=rank) continue;
+        const Turn turn{p,a,b};
+        if (std::ranges::any_of(direct,[&](const auto& deck){return conflicts(turn,deck);})) continue;
         const auto clear=[&] {
             const int id=wet[map.Index(p)];
             constexpr int extent=radius+ShoreClearance;
@@ -1350,9 +1361,41 @@ static std::optional<BankRelay> SurveyTurn(const HeightField& map,const BankNetw
             }
             return true;
         };
-        if (!clear()) continue;
-        result=Relay{p,axis(a),axis(b)};
-        score=rank;
+        if (clear()) choices.push_back(turn);
+    }
+    // A single landing only merges two components. Keep the other
+    // independent mouths in the same survey. A bank with just one
+    // possible neighbour must acquire its space before an easy pair.
+    while (!choices.empty()) {
+        std::vector<std::set<int>> peers(groups.size());
+        std::vector<int> room(groups.size());
+        for (const auto& c:choices) {
+            const int u=groups[c.a.bank],v=groups[c.b.bank];
+            peers[u].insert(v); peers[v].insert(u);
+            ++room[u]; ++room[v];
+        }
+        const auto rank=[&](const Turn& c) {
+            const auto pressure=[&](int id) {
+                const int g=groups[id];
+                return std::pair{peers[g].size(),room[g]};
+            };
+            const int a=c.a.length,b=c.b.length;
+            return std::tuple{std::min(pressure(c.a.bank),pressure(c.b.bank)),
+                Overrun(a,true)+Overrun(b,true),std::max(a,b),std::abs(a-b)};
+        };
+        const auto best=*std::ranges::min_element(choices,{},rank);
+        const auto& next=result.emplace_back(Relay{best.point,axis(best.a),axis(best.b)});
+        const int u=groups[best.a.bank],v=groups[best.b.bank];
+        std::ranges::replace(groups,u,v);
+        std::erase_if(choices,[&](const Turn& c) {
+            if (groups[c.a.bank]==groups[c.b.bank]) return true;
+            const auto d=c.point-next.centre;
+            constexpr int spacing=2*radius+ShoreClearance;
+            if (d.x*d.x+d.y*d.y<spacing*spacing || conflicts(c,next.first) || conflicts(c,next.last)) return true;
+            for (const auto& leg:{axis(c.a),axis(c.b)})
+                if (leg.Overlaps(next.centre,next.centre,radius+ShoreClearance)) return true;
+            return false;
+        });
     }
     return result;
 }
@@ -1385,7 +1428,7 @@ std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
     CrossingForest forest(Labels(banks.land.size()+1,1),choices);
     std::map<int,std::vector<RegionSpan>> caps;
     std::vector<Point> fixed;
-    int extra=0;
+    std::vector<std::size_t> extra(faces.size()+1);
     if (forest.sites.size()+1<banks.land.size()) {
         Labels groups(banks.land.size()+1);
         std::iota(groups.begin(),groups.end(),0);
@@ -1393,16 +1436,19 @@ std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
             const int a=groups[axis.from],b=groups[axis.to];
             std::ranges::replace(groups,a,b);
         }
-        if (const auto turn=SurveyTurn(map,banks,groups,wet,rims)) {
-            const auto p=turn->centre;
-            extra=wet[map.Index(p)];
+        const auto turns=SurveyTurns(map,banks,std::move(groups),wet,rims,forest.sites);
+        int relay=int(banks.land.size());
+        for (const auto& turn:turns) {
+            const auto p=turn.centre;
+            ++extra.at(wet[map.Index(p)]);
+            ++relay;
             constexpr int r=BankRelay::Radius;
             for (int dy=-r;dy<=r;++dy) {
                 const int width=int(std::sqrt(r*r-dy*dy));
-                caps[int(banks.land.size())+1].push_back({p.y+dy,p.x-width,p.x+width+1});
+                caps[relay].push_back({p.y+dy,p.x-width,p.x+width+1});
             }
-            forest.sites.push_back(turn->first);
-            forest.sites.push_back(turn->last);
+            forest.sites.push_back(turn.first);
+            forest.sites.push_back(turn.last);
             fixed.push_back(p);
         }
     }
@@ -1415,7 +1461,7 @@ std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
     std::vector<std::vector<Contour>> adjusted;
     for (const auto& face : faces) {
         auto next=CombineRegionRims(face.rims,noses,RimOperation::Subtract,false);
-        if (next.size()!=face.rims.size()+(int(adjusted.size())+1==extra)) return {};
+        if (next.size()!=face.rims.size()+extra.at(adjusted.size()+1)) return {};
         adjusted.push_back(std::move(next));
     }
     for (std::size_t i=0;i<faces.size();++i) faces[i].rims=std::move(adjusted[i]);

@@ -11,6 +11,240 @@ void Check(bool ok,const char* text)
     if (!ok) throw std::runtime_error(text);
 }
 
+// A preferred shoulder may move an ordinary grade. It must not move
+// the lead of a block whose other slopes have already been chosen.
+void CoupledGrades(const CliffRules& rules)
+{
+    int tested=0,drifted=0,missed=0;
+    for (int facing=0;facing<4;++facing) for (int offset:{-31,-12,16,34}) {
+        TerrainPlan terrain{HeightField(90,90)};
+        auto& map=terrain.levels;
+        const auto side=Direction[(facing+1)%4];
+        const Point mid{90+offset*side.x,90+offset*side.y};
+        DistrictLink road{facing%2,2,0,mid};
+        road.straight=true;
+        auto profile=CliffRules::Highway();
+        profile.fit=GuideFit::Follow;
+        for (int end:{0,1}) {
+            int f=(facing+2*end)%4;
+            auto tip=PathEnd::ToBoundary(map,mid,f,profile.lanes);
+            road.ends[end]={tip.terminal,f,CliffPort::Center};
+        }
+        auto graph=PathGraph::Plan(map,std::array{PathDemand{road,profile}},rules.PathFixtures());
+        const auto& path=graph.Sections().front();
+        const auto line=path.Guide();
+        for (int sign:{-1,1}) for (int inset=6;inset<=17;++inset) {
+            const bool down=sign>0;
+            const int first=inset;
+            const auto unit=down ? line[first+1]-line[first] : line[first]-line[first+1];
+            const auto dir=int(std::ranges::find(Direction,unit)-Direction.begin());
+            const int distance=rules.PathRamp(profile.family,dir).LandingDistance();
+            const int last=first+distance;
+            const auto upper=line[down ? first : last],lower=line[down ? last : first];
+            const auto space=ReturnGradeSpace(rules,upper,dir,0,profile);
+            if (!ClipsShoulder(space,map) || FixedSpace{}.PlacementConflict(map,space)) continue;
+            PathIntervals source(int(line.size()),{PathRun::Land,down ? 4 : 0});
+            const int station=first+(distance+1)/2;
+            source.Set({station,source.Size()-1},{PathRun::Land,down ? 0 : 4});
+            // The unbound control can move to a quieter shoulder.
+            FixedSpace free;
+            auto control=source;
+            ProjectPathStations(path,control,terrain,rules,free,0);
+            drifted+=control.Range(0).last+1!=station;
+            auto plan=source;
+            Check(!plan.AnchorGrade(line,upper+side,lower+side),"matched another approach");
+            Check(plan.AnchorGrade(line,upper,lower),"lost selected crossing");
+            FixedSpace holds;
+            ProjectPathStations(path,plan,terrain,rules,holds,0);
+            ++tested;
+            if (plan.Range(0).last+1!=station) ++missed;
+        }
+    }
+    std::cout<<"coupled grades "<<tested<<" controls moved "<<drifted<<" selected moved "<<missed<<std::endl;
+    Check(tested>=16 && drifted>=8 && !missed,"grade moved after selecting its partners");
+}
+
+
+// A flat road may cross a start disk. Neither cliff socket of a grade
+// can be paved in that disk. Use both sides and both level directions,
+// with controls whose landing and port already clear the plot.
+bool PlotGrades(const CliffRules& rules)
+{
+    int cases=0,conflicts=0,unneeded=0,escaped=0,missing=0;
+    for (int facing=0;facing<4;++facing) {
+        TerrainPlan terrain{HeightField(90,90)};
+        auto& map=terrain.levels;
+        const auto center=map.symmetry.center;
+        DistrictLink road{facing%2,2,0,center};
+        road.straight=true;
+        auto profile=CliffRules::Highway();
+        profile.fit=GuideFit::Follow;
+        for (int end:{0,1}) {
+            const int f=(facing+2*end)%4;
+            const auto tip=PathEnd::ToBoundary(map,center,f,profile.lanes);
+            road.ends[end]={tip.terminal,f,CliffPort::Center};
+        }
+        auto graph=PathGraph::Plan(map,std::array{PathDemand{road,profile}},rules.PathFixtures());
+        const auto& path=graph.Sections().front();
+        const auto line=path.Guide();
+        const int middle=int(line.size()/2);
+        const auto unit=line[middle+1]-line[middle],side=Point{unit.y,-unit.x};
+        for (bool down:{false,true}) for (int sign:{-1,1}) for (int reach:{10,12,14,16,20})
+            for (int offset:{-8,-3,3,8}) {
+                terrain.water.startArea=800;
+                const auto home=line[middle+offset]+Point{side.x*reach*sign,side.y*reach*sign};
+                terrain.water.settlement.slots={{home,1,0,0}};
+                const auto inside=[&](Point p) {const auto d=p-home;return d.x*d.x+d.y*d.y<=127;};
+                const auto occupied=[&](const FixedSpace& area) {
+                    return std::ranges::any_of(area.sockets,inside) || std::ranges::any_of(area.uneven,inside);
+                };
+                PathIntervals plan(int(line.size()),{PathRun::Land,down ? 4 : 0});
+                plan.Set({middle,plan.Size()-1},{PathRun::Land,down ? 0 : 4});
+                const auto step=Changes(path,plan,{0,plan.Size()-1},rules).at(0);
+                const auto original=Declaration(path,step,step.seat,rules,false);
+                FixedSpace fixed;
+                ProjectPathStations(path,plan,terrain,rules,fixed,0);
+                ++cases;
+                if (fixed.sockets.empty() || plan.At(0)==plan.At(plan.Size()-1)) ++missing;
+                if (occupied(fixed)) ++conflicts;
+                if (occupied(original) && !occupied(fixed)) ++escaped;
+                if (reach==20 && original.sockets!=fixed.sockets) ++unneeded;
+            }
+    }
+    std::cout<<"plot grades "<<cases<<" conflicts "<<conflicts<<" shifted "<<escaped
+        <<" moved clear "<<unneeded<<" lost "<<missing<<std::endl;
+    return !missing && !conflicts && !unneeded && escaped;
+}
+
+
+// A deck running into a corner must descend before it when carrying
+// the upper shelf round the bend would trap the next grade at a home.
+bool PlotBends(const CliffRules& rules)
+{
+    int passed=0,bad=0;
+    for (int from=0;from<4;++from) for (int hand:{1,3}) {
+        TerrainPlan terrain{HeightField(90,90)};
+        auto& map=terrain.levels;
+        DescribeRegionLevels({{}},map);
+        const auto center=map.symmetry.center;
+        const int to=(from+hand)%4;
+        auto profile=CliffRules::Highway();
+        profile.fit=GuideFit::Follow;
+        DistrictLink road{from%2,2,0,center};
+        for (int end:{0,1}) {
+            const int f=end ? to : from;
+            const auto tip=PathEnd::ToBoundary(map,center,f,profile.lanes);
+            road.ends[end]={tip.terminal,f,CliffPort::Center};
+        }
+        auto graph=PathGraph::Plan(map,std::array{PathDemand{road,profile}},rules.PathFixtures());
+        const auto& path=graph.Sections().front();
+        const auto line=path.Guide();
+        const int bend=int(std::ranges::find(line,center)-line.begin());
+        Check(bend>=40 && bend+40<int(line.size()),"missing corner");
+        for (int gap:{6,7,8,10,14}) for (int along:{8,12,16}) for (int across:{12,14}) {
+            const auto u=Direction[from],v=Direction[to];
+            const Point home=center+Point{along*v.x-across*u.x,along*v.y-across*u.y};
+            terrain.water.startArea=800;
+            terrain.water.settlement.slots={{home,1,0,0}};
+            PathIntervals plan(int(line.size()),{PathRun::Land,4});
+            plan.Set({bend-gap-18,bend-gap},{PathRun::HighBridge,4});
+            plan.Set({bend-gap+1,plan.Size()-1},{PathRun::Land,0});
+            FixedSpace fixed;
+            try {
+                ProjectPathStations(path,plan,terrain,rules,fixed,0);
+                const auto inside=[&](Point p){const auto d=p-home;return d.x*d.x+d.y*d.y<=127;};
+                Check(plan.At(bend)==PathRun{PathRun::Land,0},"upper shelf carried through home arm");
+                Check(plan.At(0).level==4 && plan.At(plan.Size()-1).level==0,"lost grade");
+                const auto bridges=std::ranges::count_if(plan.Starts(),[](const auto& item) {
+                    return item.second.form==PathRun::HighBridge;
+                });
+                Check(bridges==1,"lost bridge");
+                Check(!std::ranges::any_of(fixed.sockets,inside) &&
+                    !std::ranges::any_of(fixed.uneven,inside),"blocked plot");
+                ++passed;
+            } catch (const std::exception& e) {
+                if (++bad<=4) std::cout<<"FAIL elbow "<<from<<" "<<to<<" gap "<<gap
+                    <<" offset "<<across<<","<<along<<" "<<e.what()<<std::endl;
+            }
+        }
+    }
+    std::cout<<"plot bends "<<passed<<" passed, "<<bad<<" failed"<<std::endl;
+    return !bad;
+}
+
+
+// A short bank raises the crossing only when all outgoing arms can
+// descend. Retain the high bridge when the low meeting takes priority.
+bool PlotJunctions(const CliffRules& rules)
+{
+    int checked=0,bad=0,high=0;
+    for (int facing=0;facing<4;++facing) for (int gap:{6,7,8}) for (int reach:{28,34})
+        for (int sign:{-1,1}) for (int along:{12,16,18,28}) {
+            const Point center{90,90};
+            const auto bank=Direction[facing],side=Direction[(facing+1)%4];
+            TerrainPlan land{HeightField(90,90)};
+            auto& map=land.levels;
+            land.regions={{0,0,{}}};
+            DescribeRegionLevels(land.regions,map);
+            std::vector<RegionSpan> basin;
+            for (int i=gap;i<gap+reach;++i) for (int j=-14;j<=14;++j) {
+                const auto p=center+Point{i*bank.x+j*side.x,i*bank.y+j*side.y};
+                basin.push_back({p.y,p.x,p.x+1});
+            }
+            WaterBody lake{};
+            lake.kind=WaterKind::Lake;
+            lake.system=1;
+            lake.rims=OutlineRegionSpans(UnionRegionSpans(std::move(basin)),false);
+            land.water.regions.push_back(std::move(lake));
+            RebuildWaterGuides(map,land.water);
+            land.wet=DescribeWaterOwners(map,land.water);
+            land.sourceBanks=land.water.shores;
+            land.water.startArea=800;
+            const auto home=center+Point{sign*along*side.x-12*bank.x,sign*along*side.y-12*bank.y};
+            land.water.settlement.slots={{home,1,0,0}};
+            auto road=CliffRules::Highway();
+            road.fit=GuideFit::Follow;
+            std::vector<PathDemand> links;
+            for (int axis:{0,1}) {
+                DistrictLink link{axis,2,0,center};
+                link.straight=true;
+                for (int end:{0,1}) {
+                    const int f=axis+2*end;
+                    const auto tip=PathEnd::ToBoundary(map,center,f,road.lanes);
+                    link.ends[end]={tip.terminal,f,CliffPort::Center};
+                }
+                links.push_back({link,road});
+            }
+            ++checked;
+            try {
+                auto graph=PathGraph::Plan(map,links,rules.PathFixtures());
+                graph.PlanJunctionSites(map,rules.PathFixtures(),{});
+                graph.PlanIntervals(land,rules,{},42);
+                const auto level=[&](const auto& path) {
+                    const auto line=path.Guide();
+                    const auto station=int(std::ranges::find(line,center)-line.begin());
+                    return path.Intervals().At(station).level;
+                };
+                const auto& paths=graph.Sections();
+                Check(paths.size()==2 && level(paths[0])==level(paths[1]),"split the crossing");
+                const auto z=level(paths[0]);
+                if (along<28) Check(!z,"raised junction before a constrained descent");
+                else high+=z>0;
+                const auto& plan=paths[facing%2].Intervals();
+                // Both dry landing rows count toward the ground span.
+                const auto expected=reach+2>BridgeSpan::GroundRows(true) ? PathRun::HighBridge : PathRun::LowBridge;
+                Check(std::ranges::any_of(plan.Starts(),[&](const auto& item){
+                    return item.second.form==expected;
+                }),"lost or changed bridge");
+            } catch (const std::exception& e) {
+                if (++bad<=4) std::cout<<"FAIL plot junction "<<facing<<" gap "<<gap<<" reach "<<reach
+                    <<" arm "<<sign*along<<" "<<e.what()<<std::endl;
+            }
+        }
+    std::cout<<"plot meetings "<<checked<<" failed "<<bad<<" raised controls "<<high<<std::endl;
+    return !bad && high;
+}
+
 bool Crossing(const CliffRules& rules,int facing,int length,int along,int distance,int half)
 {
     TerrainPlan land{HeightField(160,160)};
@@ -84,6 +318,10 @@ int wmain(int argc,wchar_t** argv)
 {
     if (argc!=3) return 2;
     const auto rules=CliffRules::Load(argv[1],argv[2],true,true,true,{true,true});
+    CoupledGrades(rules);
+    const bool plots=PlotGrades(rules);
+    const bool bends=PlotBends(rules);
+    const bool meetings=PlotJunctions(rules);
     int ok=0,bad=0,possible=0;
     for (int face=0;face<4;++face) for (int span:{54,68,75,82,97})
         for (int side:{-5,3,6,9}) for (int width:{3,6})
@@ -96,5 +334,5 @@ int wmain(int argc,wchar_t** argv)
                 ++bad;
             }
     std::cout<<"relay stations "<<ok<<" passed, "<<bad<<" failed, "<<possible<<" with clearance witness\n";
-    return bad!=0;
+    return bad!=0 || !plots || !bends || !meetings;
 }

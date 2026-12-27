@@ -51,7 +51,19 @@ void Mainland(int shape,int distance,int turn,int skew)
         homes.push_back(p);
         for (int j=-size;j<=size;++j) dry.push_back({p.y+j,p.x-size,p.x+size+1});
     };
-    if (shape==1) {
+    if (shape>=3) {
+        // Three or four diagonal neighbours have no direct common
+        // frontage. In the five-bank case they also share one dry hub.
+        const int radius=shape==5 ? 14 : 20;
+        const int pitch=2*radius+distance;
+        if (shape==5) {
+            block(200+skew,200-skew,radius);
+            for (int x:{-pitch,pitch}) for (int y:{-pitch,pitch}) block(200+skew+x,200-skew+y,radius);
+        } else {
+            for (int k=0;k<shape;++k)
+                block(200+skew+pitch*Direction[k].x,200-skew+pitch*Direction[k].y,radius);
+        }
+    } else if (shape==1) {
         block(200+skew,200-skew-distance-31,31);
         block(200+skew+distance+31,200-skew,31);
     } else {
@@ -75,6 +87,12 @@ void Mainland(int shape,int distance,int turn,int skew)
     Check(banks.land.size()>=2,"missing inhabited shore");
     for (auto p:homes) Check(!at(p).waterOwner,"landing flooded a home");
     if (shape==1) Check(!at(centre).waterOwner || banks.land.size()>2,"no turning island");
+    if (shape>=3) {
+        Check(banks.land.size()==2*homes.size()-1,"missing distinct intermediate banks");
+        Check(plan.approaches.size()==2*(homes.size()-1),"unnecessary approach or disconnected tree");
+        for (const auto& site:plan.approaches)
+            Check(site.length+1+2*BankApproach::Setback<=BridgeSpan::MaximumWoodRows,"oversized turn approach");
+    }
     banks.CombineShortCrossings(map,plan,wet);
     Check(banks.land.size()==1,"no disjoint three-lane crossing forest");
     if (shape==2) {
@@ -154,6 +172,55 @@ void CheckMouths(int& passed,int& missed)
             std::cout<<"FAIL mouths "<<q<<" sector "<<i<<" drift "<<d<<" spread "<<a<<" "<<e.what()<<"\n";
         }
     }
+}
+
+// Move the dry seats through every sector while the river has fewer
+// mouths. A deck must turn onto the next channel, not the next seat.
+void Channels(int players,int arms,double angle,int width,int bend)
+{
+    HeightField map(200,200);
+    map.symmetry={MapSymmetry::Transform::Rotate,players,400,{200,200}};
+    map.symmetry.riverOrder=arms;
+    WaterPlan water;
+    const auto at=[&](int i,int r,int s) {
+        const auto a=angle+i*2*std::numbers::pi/arms;
+        return Point{200+int(std::lround(r*std::cos(a)-s*std::sin(a))),
+                     200+int(std::lround(r*std::sin(a)+s*std::cos(a)))};
+    };
+    std::vector<Contour> rims;
+    for (int i=0;i<arms;++i) {
+        std::vector<RimEdge> edges;
+        auto p=at(i,92,width);
+        const auto walk=[&](Point q) {
+            while (p!=q) {
+                const auto d=q-p;
+                const int f=std::abs(d.x)>std::abs(d.y) ? (d.x>0 ? 0 : 2) : (d.y>0 ? 1 : 3);
+                const RimEdge e{p-RimEdge{{},f}.Start(),f};
+                edges.push_back(e);
+                p=e.End();
+            }
+        };
+        walk(at(i,58,width+bend));
+        walk(at(i,20,width));
+        walk(at(i+1,20,-width));
+        walk(at(i+1,58,-width+bend));
+        walk(at(i+1,92,-width));
+        rims.emplace_back(0,false,std::move(edges),1);
+    }
+    PassageOrder ports(map.symmetry,rims,{});
+    std::vector<PassageOrder::Deck> group;
+    for (int i=0;i<arms;++i) {
+        const auto k=std::size_t(i),next=(k+1)%arms;
+        Check(ports.Peers().at(k)==next,"a water arm followed the player rotation");
+        group.push_back({{{k,int(rims[k].Edges().size())-20,0},{next,20,0}}});
+    }
+    Check(ports.Insert(group),"incomplete deck orbit");
+    const int step=players/water.BankOrder(map);
+    for (int i=0;i<players;++i) for (int j=0;j<i;++j) {
+        const auto bank=[&](int slot){return (slot%players)*arms/players;};
+        Check((bank(i)==bank(j))==(bank(i+step)==bank(j+step)),"player rotation split a bank");
+    }
+    Check(step==players/arms,"did not preserve the full water rotation");
 }
 
 void TeamBanks(int teams,int members,int order,int gap,int rotation,int permutation)
@@ -259,9 +326,30 @@ int main()
     passed=missed=0;
     CheckMainland(passed,missed);
     std::cout<<"mainland variants "<<passed<<" passed, "<<missed<<" failed\n";
-    const bool mainland=missed!=0;
+    bool mainland=missed!=0;
+    passed=missed=0;
+    for (int turn=0;turn<4;++turn) for (int offset:{-4,0,4}) for (int shape:{3,4,5})
+        for (int gap:{30,36,42,48}) try {
+            Mainland(shape,gap,turn,offset);
+            ++passed;
+        } catch (const std::exception& e) {
+            if (++missed<6) std::cout<<"FAIL relay forest "<<shape<<" gap "<<gap<<" "<<e.what()<<"\n";
+        }
+    std::cout<<"relay forest variants "<<passed<<" passed, "<<missed<<" failed\n";
+    mainland|=missed!=0;
     passed=missed=0;
     CheckMouths(passed,missed);
     std::cout<<"mouth variants "<<passed<<" passed, "<<missed<<" failed\n";
-    return failed || mainland || missed!=0;
+    const bool mouths=missed!=0;
+    passed=missed=0;
+    for (const int players:{2,4,6,8}) for (const int arms:{2,4}) if (players%arms==0)
+        for (int angle=0;angle<8;++angle) for (int width:{4,7}) for (int bend:{-5,0,5})
+            try {
+                Channels(players,arms,angle*std::numbers::pi/8,width,bend);
+                ++passed;
+            } catch (const std::exception& e) {
+                if (++missed<5) std::cout<<"FAIL fan "<<players<<"/"<<arms<<" "<<e.what()<<"\n";
+            }
+    std::cout<<"channel variants "<<passed<<" passed, "<<missed<<" failed\n";
+    return failed || mainland || mouths || missed!=0;
 }

@@ -28,6 +28,17 @@ CASES = {
     154328321: ('6:128,246:145,235:350', 'inland', (95, 59, 17, 50, 42, 22, 72, 81, 63, 0)),
 }
 
+# The transport planner changes the physical guide set. Keep the legacy
+# selectors above for its predecessor. Bind current tests to fixed directed
+# sockets, including a complete search at the limit and a withdrawn span.
+TRANSPORT_PORTS = {
+    394109585: '5:182,113:185,120:152',
+    434924067: '2:311,169:327,180:36',
+    1262938059: '17:202,276:206,271:175',
+    1882589419: '3:328,163:338,173:49',
+    154328321: '2:105,115:110,115:132',
+}
+
 
 def command(args, seed):
     _, land, settings = CASES[seed]
@@ -95,7 +106,8 @@ def check_selection(folder, seed, manifest):
 
 
 def verify(args, root, seed, negative):
-    selector, original_serial = CASES[seed][0].rsplit(':', 1)
+    ports = CASES[seed][0] if args.legacy_ports else TRANSPORT_PORTS[seed]
+    selector, original_serial = ports.rsplit(':', 1)
     folder = root / str(seed)
     folder.mkdir()
     frozen = folder / 'frozen'
@@ -123,6 +135,8 @@ def verify(args, root, seed, negative):
               manifest['exit'].replace('\t', ',')]
     if manifest['version'] != '2' or ':'.join(fields) != selector:
         raise AssertionError(f'{seed} wrong recorded request {fields}')
+    if seed == 154328321 and manifest['outcome'] != 'failed':
+        raise AssertionError(f'{seed} missing withdrawal control')
     check_selection(folder, seed, manifest)
     if original_serial != manifest['serial']:
         print(f"INFO {seed} global serial {original_serial} -> {manifest['serial']}, unique pair", flush=True)
@@ -154,6 +168,7 @@ def main():
     parser.add_argument('--tiles', type=Path, default=ROOT.parent / 'Release/MapGenerator-master/Tile资源/温和')
     parser.add_argument('--fa2-root', type=Path, default=ROOT.parent / 'Release')
     parser.add_argument('--game-root', type=Path)
+    parser.add_argument('--legacy-ports', action='store_true', help='use the pre-transport guide set')
     parser.add_argument('--seed', type=int, choices=CASES, action='append')
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)

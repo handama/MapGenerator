@@ -495,7 +495,12 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     if (settings.symmetry && drawing.arrangement.empty()) throw std::runtime_error("no symmetric region plan");
     if (compose) {
         auto& art=drawing.composition;
-        if (settings.symmetry && art.drainage==InlandWater::Parallel) ground.symmetry.riverOrder=art.waterOrder;
+        // The wet contours may repeat less frequently than the player
+        // sectors. Transport the landing pairs by the same action that
+        // drew the channels, including radial channels around a lake.
+        if (settings.symmetry && (art.drainage==InlandWater::Parallel ||
+            (art.drainage==InlandWater::Fan && art.waterOrder<ground.symmetry.order)))
+            ground.symmetry.riverOrder=art.waterOrder;
         if (settings.symmetry && !ground.symmetry.Reflection() && water.regions.size()==1) {
             const auto& river=water.regions.front();
             if (river.equalHeadwaters && !river.course.empty()) {

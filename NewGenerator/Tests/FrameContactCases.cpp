@@ -37,6 +37,47 @@ void Frame(int width,int height,int offset,int angle,int reach)
     if (arcs.size()!=1 || arcs.front().closed!=(reach==0) || top.size()+(reach ? 0 : 3)!=initial ||
         (reach && !top.contains(at+side))) throw std::runtime_error("unpaired frame contact");
 }
+
+// The hidden skirt of a shelf can connect two lobes for the outline
+// while leaving a gap exactly at the edge of the playable diamond.
+void Skirt(int turn,int offset,int length,int condition,bool paired)
+{
+    HeightField map(120,104);
+    if (paired) {
+        map.symmetry.transform=MapSymmetry::Transform::Center;
+        map.symmetry.order=2;
+    }
+    const auto a=Direction[turn],b=Direction[(turn+1)%4],t=a-b;
+    auto center=map.symmetry.center+Point{t.x*offset,t.y*offset};
+    const auto live=[&](Point p) {return map.InsideLocalSize(p,4);};
+    while (live(center-a-b)) center=center-a-b;
+    if (live(center-a)) center=center-a;
+    if (!live(center) || live(center-a) || live(center-b)) throw std::logic_error("skirt frame");
+    std::set<Point> high,blocked,required;
+    const auto image=[&](std::set<Point>& cells,Point p) {
+        cells.insert(p);
+        if (paired) cells.insert(map.symmetry.Map(p));
+    };
+    for (int j=-length-9;j<=length+9;++j) {
+        const auto q=center+Point{t.x*j,t.y*j};
+        const bool mouth=std::abs(j)<=length;
+        if (condition!=1 || !mouth) {
+            image(high,q-a-b);
+            image(high,q-b);
+        }
+        for (int k=0;k<MinimumPlateauSection+2;++k) {
+            const auto p=q+Point{(a.x+b.x)*(k/2),(a.y+b.y)*(k/2)}+(k%2 ? a : Point{});
+            if (!mouth || (condition==2 && k<2)) image(high,p);
+            if (mouth && k<MinimumPlateauSection) image(required,p);
+        }
+    }
+    if (condition==3) blocked.insert(paired ? map.symmetry.Map(center+a) : center+a);
+    const auto added=PlayableFrameSkirts(map,[&](Point p){return high.contains(p);},
+        [&](Point p){return map.Contains(p) && !blocked.contains(p);});
+    const std::set<Point> actual(added.begin(),added.end());
+    if (condition ? !actual.empty() : actual!=required)
+        throw std::runtime_error("skirt gap, forbidden growth or unmatched image");
+}
 }
 
 int main()
@@ -52,5 +93,15 @@ int main()
             }
         }
     std::cout<<"frame variants "<<passed<<" passed, "<<missed<<" failed\n";
-    return missed!=0;
+    int skirts=0,wrong=0;
+    for (int angle=0;angle<4;++angle) for (int offset:{-11,0,13}) for (int width:{1,4,9})
+        for (int condition=0;condition<4;++condition) for (bool paired:{false,true}) {
+            try {Skirt(angle,offset,width,condition,paired);++skirts;}
+            catch (const std::exception& e) {
+                if (++wrong<=4) std::cout<<"FAIL skirt "<<angle<<" "<<offset<<" "<<width
+                    <<" "<<condition<<" "<<paired<<" "<<e.what()<<"\n";
+            }
+        }
+    std::cout<<"skirt variants "<<skirts<<" passed, "<<wrong<<" failed\n";
+    return missed!=0 || wrong!=0;
 }
