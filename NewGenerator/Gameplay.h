@@ -92,6 +92,7 @@ private:
     bool MineralGround(Point p,std::size_t i) const;
     void CommitFacility(Point at,Facility facility);
     void PlaceRequestedFacilities(const AccessCosts& distance);
+    std::vector<Field> SurveyFields(const AccessCosts* distance) const;
     std::vector<Field> RequestedFields(const AccessCosts& distance);
     void CreditFields(std::span<const Field> requested);
     void WriteFields(const std::set<Point>& publicGold);

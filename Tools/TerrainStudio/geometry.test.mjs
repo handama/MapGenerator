@@ -517,6 +517,8 @@ test('v2 saves seed, independent fill choices, attributed ore and both technolog
   assert.match(serialize(priced),/id="ore1" data-type="ore" data-resource="ore" data-value="10000"/);
   priced.shapes[2].pillars=3;
   assert.match(serialize(priced),/data-value="10000" data-pillars="3"/);
+  priced.shapes[2].resource='gems';
+  assert.match(serialize(priced),/data-resource="gems" data-value="10000" data-pillars="3"/);
   priced.shapes[2].exact=false;
   assert.throws(()=>serialize(priced),/圈选范围/);
   priced.shapes[2].exact=true;

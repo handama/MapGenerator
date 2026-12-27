@@ -37,7 +37,7 @@ def verify(args):
         require([s for s in stages if s in expected] == expected, name + ': schedule')
         ini = configparser.ConfigParser(interpolation=None, strict=False)
         ini.read(case / 'map.yrm', encoding='utf-8-sig')
-        if design != terrace:
+        if 'data-players="8"' in design:
             require(len(ini['Waypoints']) == 8 and ini['Waypoints']['0'] == '100100', name + ': player 1')
         buildings = [row.split(',') for row in ini['Structures'].values()] if 'Structures' in ini else []
         deposits = {(i % 512, i // 512): v for i, v in enumerate(overlays(ini, 'OverlayPack'))
@@ -47,6 +47,18 @@ def verify(args):
 
     def inside(x, y, left, top, right, bottom):
         return left <= x-y+160 < right and top <= x+y-160.5 < bottom
+
+    public = (ROOT / 'NewGenerator/Tests/Fixtures/PublicOreAutoStarts.terrain.svg').read_text(encoding='utf8')
+    for rods in (0, 3):
+        case, _, deposits, starts = run('public' + str(rods), public if not rods else
+            public.replace('id="ore2"', 'id="ore2" data-pillars="3"'))
+        require(len(starts) == 4 and all(int(r['area']) == 800 for r in read_rows(case, 'starting-areas')),
+                'public minerals displaced starting capacity')
+        require({(r['id'], int(r['value'])) for r in read_rows(case, 'layout-economy')} ==
+                {('ore1', 30000), ('ore2', 30000)} and (170,61) in deposits, 'lost public field')
+        require(f'ore2 target=30000 actual=30000' in (case / 'run.log').read_text() and
+                any(f'pillars={rods}' in line for line in (case / 'run.log').read_text().splitlines()
+                    if line.startswith('MINERAL ore2 ')), 'wrong gem pillar count')
 
     for area in (100, 200, 800):
         case, _, deposits, starts = run('terrace' + str(area), terrace, '--start-area', str(area))
@@ -139,7 +151,13 @@ def verify(args):
     require(len(deposits) > 100 and all(inside(x,y,133,104,187,145) for x,y in deposits), 'parcel coverage')
     require(sum(row['kind']=='pillar' for row in read_rows(case,'minerals'))==4, 'parcel pillar count')
     run('parcel-value', source.replace('data-cells=', 'data-value='), error='requires point placement')
-    run('gem-pillar', gem.replace('data-cells=', 'data-pillars="1" data-cells='), error='invalid ore pillar')
+    for name, shape in [('gem-pillar', gem), ('gem-parcel', source)]:
+        case, _, deposits, _ = run(name, shape.replace('data-cells=', 'data-pillars="1" data-cells='))
+        rod, = [r for r in read_rows(case, 'minerals') if r['kind']=='pillar']
+        x, y = point_xy = int(rod['x']), int(rod['y'])
+        require(all(27 <= deposits.get((x+dx,y+dy),0) <= 38 for dx in (-1,0,1) for dy in (-1,0,1)
+                    if dx or dy) and point_xy not in deposits, 'missing gem ring')
+        require('data-pillars="1"' in (case / 'export.svg').read_text(), 'lost gem pillar')
     run('no-room', point.replace('data-cells="16"', 'data-cells="5" data-pillars="1"'), error='ore pillars at')
     run('conflicting', point.replace('data-cells=', 'data-value="2000" data-cells='), error='not both')
     run('zero', point.replace('data-cells="16"', 'data-value="0"'), error='invalid mineral value')

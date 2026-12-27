@@ -687,7 +687,7 @@ function readGameplay(el,doc) {
     if(cells!=null&&(!/^\d+$/.test(cells)||+cells<2||+cells>65535)) throw Error(id+' 的矿格数无效。');
     if(value!=null&&cells!=null) throw Error(id+' 的矿量只能指定价值或格数其中一项。');
     if(value!=null&&(!/^\d+$/.test(value)||+value<1||+value>maxOreValue(resource))) throw Error(id+' 的矿值无效。');
-    if(pillars!=null&&(!/^\d+$/.test(pillars)||+pillars>7281||(+pillars&&resource==='gems'))) throw Error(id+' 的矿柱数量无效，矿柱只适用于普通矿。');
+    if(pillars!=null&&(!/^\d+$/.test(pillars)||+pillars>7281)) throw Error(id+' 的矿柱数量无效。');
     if(!exact&&value!=null) doc.legacyOreValue=true;
     s.resource=resource;s.cells=cells==null?null:+cells;s.value=!exact||value==null?null:+value;
     s.pillars=+(pillars??0);
@@ -705,7 +705,6 @@ function gameElement(s) {
   if(s.type==='tech') attrs+=' data-building="'+s.building+'"'+(s.exact?'':' data-count="'+s.count+'"');
   if(s.type==='ore') {
     if(!s.exact&&s.value!=null) throw Error(s.id+' 的圈选范围不能指定价值。');
-    if(s.pillars&&s.resource==='gems') throw Error(s.id+' 的宝石矿不能放矿柱。');
     if(s.value!=null&&s.cells!=null) throw Error(s.id+' 的矿量不能同时指定价值和格数。');
     attrs+=' data-resource="'+s.resource+'"'+(s.value?' data-value="'+s.value+'"':s.cells?' data-cells="'+s.cells+'"':'');
   }

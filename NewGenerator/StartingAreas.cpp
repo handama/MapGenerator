@@ -904,6 +904,12 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         };
         for (const auto& ore : layout->ore)
             if (ore.exact && !ore.player) exclude(ore,ore.sites.front());
+        // Reserve the actual seeded outlines before assigning automatic
+        // plots. A single excluded anchor can be surrounded by one plot.
+        for (const auto& field : SurveyFields(nullptr)) {
+            for (auto p:field.ore) floor[domain.Index(p)]=-1;
+            for (auto p:field.pillars) floor[domain.Index(p)]=-1;
+        }
         for (const auto& tech : layout->tech) if (tech.exact) {
             const auto type=std::ranges::find(TechTypes,tech.building,&TechType::name);
             if (type!=TechTypes.end()) for (auto p : type->Foundation(tech.sites.front())) exclude(tech,p);

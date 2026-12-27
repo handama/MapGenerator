@@ -1727,19 +1727,19 @@ std::vector<int> PlayableMap::UnownedIslands() const
     return offshore;
 }
 
-std::vector<PlayableMap::Field> PlayableMap::RequestedFields(const AccessCosts& distance)
+std::vector<PlayableMap::Field> PlayableMap::SurveyFields(const AccessCosts* distance) const
 {
     std::vector<Field> result;
     std::set<Point> deposits,anchors,priced,rods;
     std::optional<LocalWalkGraph> traffic;
-    if (std::ranges::any_of(layout->ore,[](const auto& r){return r.pillars>0;}))
+    if (distance && std::ranges::any_of(layout->ore,[](const auto& r){return r.pillars>0;}))
         traffic.emplace(Walking());
     for (const auto& r:layout->ore) if (r.exact) {
         anchors.insert(r.sites.front());
         if (r.value) priced.insert(r.sites.front());
     }
     for (bool exact:{true,false}) for (const auto& r:layout->ore) {
-        if (r.exact!=exact) continue;
+        if (r.exact!=exact || (!distance && r.player)) continue;
         const auto origin=r.sites.front();
         const auto salt=StudioRandom(seed,r.id).state;
         const auto eligible=[&](Point p,bool checkAccess=true) {
@@ -1761,9 +1761,9 @@ std::vector<PlayableMap::Field> PlayableMap::RequestedFields(const AccessCosts& 
                 if (owner[i]+1!=r.player || base.InDisk(p) ||
                     (d.x>=-m && d.x<=m+1 && d.y>=-m && d.y<=m+1)) return false;
             } else if (occupied[i]) return false;
-            if (!checkAccess) return true;
-            if (r.player) return distance.at(r.player-1)[i]!=NoRoute;
-            return distance.empty() || Nearest(distance,i)>=0;
+            if (!checkAccess || !distance) return true;
+            if (r.player) return distance->at(r.player-1)[i]!=NoRoute;
+            return distance->empty() || Nearest(*distance,i)>=0;
         };
         const int unit=MineralPrice(r.gems);
         const int target=r.value/unit;
@@ -1811,6 +1811,9 @@ std::vector<PlayableMap::Field> PlayableMap::RequestedFields(const AccessCosts& 
                 cells[domain.Index(p)].elevation==cells[domain.Index(center)].elevation;
         },exact);
         if (int(field.ore.size())>footprint) field.ore.resize(footprint);
+        // The start survey only reports land demand. Access and hard
+        // constraints are checked in plan-economy with real player costs.
+        if (!distance && int(field.ore.size())<(r.cells ? wanted+r.pillars : 2)) continue;
         if (field.ore.empty() && (exact || parcel.empty())) {
             const auto free=std::ranges::count_if(r.sites,[&](Point p){return eligible(p,false);});
             if (free) throw std::runtime_error(r.id+": unreachable ore at "+Where(origin)+
@@ -1829,6 +1832,7 @@ std::vector<PlayableMap::Field> PlayableMap::RequestedFields(const AccessCosts& 
             const MineralOffers book(field.ore,footprint,r.pillars,
                 r.value ? target+MineralOffers::MaxLoss : footprint*MineralOffers::MaxFrame,
                 permit,double(r.value)/unit);
+            if (!distance && int(book.rods.size())!=r.pillars) continue;
             if (int(book.rods.size())!=r.pillars)
                 throw std::runtime_error(r.id+": ore pillars at "+Where(center)+" requested "+
                     std::to_string(r.pillars)+" fitted "+std::to_string(book.rods.size()));
@@ -1844,14 +1848,24 @@ std::vector<PlayableMap::Field> PlayableMap::RequestedFields(const AccessCosts& 
                 MineralGeometry::Distribute(field,permit);
                 rods.insert(field.pillars.begin(),field.pillars.end());
                 const std::vector<Point> blocked(rods.begin(),rods.end());
-                if (!KeepsApproaches(*traffic,blocked))
+                if (traffic && !KeepsApproaches(*traffic,blocked))
                     throw std::runtime_error(r.id+": ore pillars block access at "+Where(center));
-                for (auto p:field.pillars) potentialLots.push_back(p);
             }
             if (r.value) priced.insert(field.ore.begin(),field.ore.end());
         }
         deposits.insert(field.ore.begin(),field.ore.end());
         result.push_back(std::move(field));
+    }
+    return result;
+}
+
+std::vector<PlayableMap::Field> PlayableMap::RequestedFields(const AccessCosts& distance)
+{
+    auto result=SurveyFields(&distance);
+    std::set<Point> deposits;
+    for (const auto& f:result) {
+        deposits.insert(f.ore.begin(),f.ore.end());
+        potentialLots.insert(potentialLots.end(),f.pillars.begin(),f.pillars.end());
     }
     // Neighbouring parcels share smoothing. Leave a one-cell gap to
     // automatic offers so that their separate price books stay valid.
@@ -3007,8 +3021,15 @@ void PlayableMap::PlaceFields(int budget,const AccessCosts& distance,std::vector
             cells[i].elevation==cells[domain.Index(f.center)].elevation &&
             distance[a][i]!=NoRoute;
     },contacts);
-    shelves.Save(stages);
     for (auto& f:prescribed) fields.push_back(std::move(f));
+    // CreditFields may trim or remove automatic fields. Publish the first
+    // final deposit on each shelf using the same indices as minerals.tsv.
+    if (!prescribed.empty()) {
+        for (auto& shelf:shelves.components) shelf.field=-1;
+        for (int k=0;k<int(fields.size());++k)
+            for (auto p:fields[k].ore) shelves.Record(domain.Index(p),k);
+    }
+    shelves.Save(stages);
     WriteFields(publicGold);
 }
 
@@ -3212,9 +3233,10 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
         if (f.island) offshoreValue+=price;
         for (auto p : f.pillars) {
             verifySite(p);
-            if (f.gems || actual.terrain.at(p)!="TIBTRE01" || decoded[domain.Index(p)].overlay!=255)
+            if ((f.gems && !f.request) || actual.terrain.at(p)!="TIBTRE01" || decoded[domain.Index(p)].overlay!=255)
                 throw std::runtime_error("invalid ore pillar "+Where(p));
-            for (int d=0;d<8;++d) if (MapGenOre::OverlayKind(decoded[domain.Index(p+GridStep(d))].overlay)!=MapGenOre::Kind::Ore)
+            const auto ring=f.gems ? MapGenOre::Kind::Gems : MapGenOre::Kind::Ore;
+            for (int d=0;d<8;++d) if (MapGenOre::OverlayKind(decoded[domain.Index(p+GridStep(d))].overlay)!=ring)
                 throw std::runtime_error("incomplete pillar ring "+Where(p));
         }
         if (f.publicGems) {

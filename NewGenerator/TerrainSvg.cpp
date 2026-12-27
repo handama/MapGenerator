@@ -285,7 +285,7 @@ Document Load(const std::filesystem::path& file) {
                     }
                     if (const auto rods=attr(L"data-pillars"); !rods.empty()) {
                         obj.pillars=Integer(rods);
-                        if (obj.pillars<0 || obj.pillars>65535/9 || (obj.pillars && obj.gems))
+                        if (obj.pillars<0 || obj.pillars>65535/9)
                             Fail(id+" invalid ore pillar count");
                     }
                     if (const auto amount=attr(L"data-value"); !amount.empty()) {

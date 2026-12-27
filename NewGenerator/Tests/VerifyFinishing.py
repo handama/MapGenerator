@@ -1056,8 +1056,13 @@ def verify(d, ini, tiles, artifact, *, joined=False):
             near |= any(prior.get((p[0]+dx,p[1]+dy),(-1,))[0] in paths
                         for dy in range(-3,4) for dx in range(-3+abs(dy),4-abs(dy)))
         require(reef or near, f"mark is detached from the original trail {(x,y)}")
-    for p in pillars:
-        require(all(102 <= overlays.get((p[0]+dx,p[1]+dy),(-1,))[0] <= 121
+    kinds = {r["field"]:r["kind"] for r in rows(d,"minerals") if r["kind"]!="pillar"}
+    for row in rows(d,"minerals"):
+        if row["kind"]!="pillar":
+            continue
+        p = point(row)
+        low, high = (27,38) if kinds[row["field"]]=="gems" else (102,121)
+        require(all(low <= overlays.get((p[0]+dx,p[1]+dy),(-1,))[0] <= high
                     for dx in (-1,0,1) for dy in (-1,0,1) if dx or dy), f"invalid pillar at {p}")
     bounds = local_bounds(artifact.parent)
     prices = Counter()

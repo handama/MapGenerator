@@ -207,7 +207,7 @@ function gameControls(shape) {
   const visible={player:type==='start',placement:type!=='start'&&!shape,
     building:type==='tech',count:type==='tech'&&!value.exact,
     resource:type==='ore',quantity:type==='ore'&&value.exact,value:type==='ore'&&value.exact&&!byCells,
-    cells:type==='ore'&&byCells&&(value.exact||!!shape),pillars:type==='ore'&&value.resource==='ore',owner:type!=='start'};
+    cells:type==='ore'&&byCells&&(value.exact||!!shape),pillars:type==='ore',owner:type!=='start'};
   if(type==='start') {
     const ids=shape?Array.from({length:doc.players},(_,i)=>i+1):free;
     $('player').replaceChildren(...ids.map(n=>new Option(n+' 号'+
@@ -245,7 +245,6 @@ for(const input of all('#properties input,#properties select')) input.onchange=(
       if(other) other.player=shape.player;
     }
   }
-  if(key==='resource'&&value==='gems') target.pillars=0;
   if(key==='quantity') target.cells=target.value=null;
   if(key==='cells') target.quantity='cells';
   target[key]=value;draw();
@@ -1016,7 +1015,7 @@ function reportError(message) {
   const unreachable=message.match(/unreachable ore at .*?free cells=(\d+)/);
   const shortage=message.match(/needs (\d+) connected, reachable free land cells; available (\d+)/);
   const rods=message.match(/ore pillars at .*?requested (\d+) fitted (\d+)/);
-  const reason=rods?' 需要 '+rods[1]+' 根矿柱，当前可以放 '+rods[2]+' 根。每根周围须留 8 格普通矿。':
+  const reason=rods?' 需要 '+rods[1]+' 根矿柱，当前可以放 '+rods[2]+' 根。每根周围须留 8 格同种矿石。':
     message.includes('ore pillars block access')?' 矿柱会堵住通道，请移动矿区或减少矿柱。':
     unreachable?' 有 '+unreachable[1]+' 格空地，但出生点无法走到这里。请检查坡口或过水通道。':
     shortage?' 需要 '+shortage[1]+' 格相连且可达的空地，当前可用 '+shortage[2]+' 格。':
