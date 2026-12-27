@@ -11,6 +11,7 @@
 #include "RampPlan.h"
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <map>
 #include <set>
@@ -485,12 +486,69 @@ std::optional<PathGraph::ContactSpace> PathGraph::ContactOf(const PathCurve& lin
     return ContactSpace{m->at,m->origin,m->shape,std::move(m->footprint)};
 }
 
+// Single-cell changes of direction in a sampled curve can put the
+// approach just beside a crossing's socket. Put the two short approaches
+// on their local axes before any intervals, sites or fixed nodes exist.
+// This is a projection of the authored guides only. The common contact
+// planner still determines the fixture, its exact ports and the cuts.
+void PathGraph::AlignDrawnCrossings(const TerrainPlan& terrain)
+{
+    using Station=std::pair<std::size_t,int>;
+    std::map<Point,std::vector<Station>> stations;
+    for (const auto& path:sections_) if (path.drawn_) {
+        const auto g=path.Guide();
+        for (int i=0;i<int(g.size());++i) stations[g[i]].emplace_back(path.Id(),i);
+    }
+    const auto face=[&](Point p){return ReadBoundaryCell(terrain.levels,terrain.wet,p);};
+    constexpr int entry=CliffPortApproach,reach=2*entry+1;
+    using Approach=std::array<Point,2*reach+1>;
+    for (const auto& [at,hits]:stations) {
+        if (hits.size()!=2 || hits[0].first==hits[1].first) continue;
+        const auto ground=face(at);
+        if (ground.waterOwner) continue;
+        const auto straighten=[&](Station hit,Approach& out) -> std::optional<Point> {
+            const auto& path=Part(hit.first);
+            const auto g=path.Guide();
+            const int i=hit.second;
+            if (i<=reach || i+reach+1>=int(g.size()) || g[i]!=at) return {};
+            const auto d=g[i+reach]-g[i-reach];
+            if (std::max(std::abs(d.x),std::abs(d.y))!=2*reach) return {};
+            const Point axis{d.x/(2*reach),d.y/(2*reach)};
+            if (axis.x && axis.y) return {};
+            const Point side{-axis.y,axis.x};
+            for (int k=-reach;k<=reach;++k) {
+                const auto a=g[i+k],end=g[i+(k<0 ? -reach : reach)]-at;
+                const auto original=stations.find(a);
+                if (k && (original==stations.end() || original->second.size()!=1)) return {};
+                const int offset=end.x*side.x+end.y*side.y;
+                if (std::abs(offset)>reach-entry || (path.Profile().directions==4 && offset)) return {};
+                const int v=int(std::lround(double(offset)*std::max(0,std::abs(k)-entry)/(reach-entry)));
+                const auto p=at+Point{axis.x*k+side.x*v,axis.y*k+side.y*v};
+                if (a!=p && (!terrain.levels.Contains(p) || face(a)!=ground || face(p)!=ground ||
+                    stations.contains(p))) return {};
+                out[k+reach]=p;
+            }
+            return axis;
+        };
+        Approach a,b;
+        const auto u=straighten(hits[0],a),v=straighten(hits[1],b);
+        if (!u || !v || u->x*v->x+u->y*v->y) continue;
+        const auto apply=[&](Station hit,const Approach& guide) {
+            auto& line=Part(hit.first).guide_;
+            std::ranges::copy(guide,line.begin()+hit.second-reach);
+        };
+        apply(hits[0],a);
+        apply(hits[1],b);
+    }
+}
+
 // Short, flat runouts are junction clearance, not destinations. Bind
 // the remaining arms before intervals are assigned or sites reserved.
-void PathGraph::BindHighwayEnds(const TerrainPlan& terrain,std::span<const PathFixture> fixtures)
+void PathGraph::BindStreetEnds(const TerrainPlan& terrain,std::span<const PathFixture> fixtures,bool drawn)
 {
     const auto& map=terrain.levels;
     const auto face=[&](Point p){return ReadBoundaryCell(map,terrain.wet,p);};
+    if (drawn) AlignDrawnCrossings(terrain);
     const auto shortEnd=[&](const PathCurve& line,Point at) {
         if (routes_[line.source_].size()!=1 || line.shortcut_) return -1;
         const auto guide=line.Guide();
@@ -515,37 +573,96 @@ void PathGraph::BindHighwayEnds(const TerrainPlan& terrain,std::span<const PathF
         }
         return -1;
     };
+    // A sketched stem ends on the carrier, so there is no fourth arm to
+    // intersect. Its terminal can touch any lane of the straight approach.
+    const auto touchingEnd=[&](const PathCurve& line,const PathCurve& host,Point& at) {
+        const auto guide=host.Guide();
+        for (int end : {0,1}) {
+            const auto& tip=line.Ends()[end];
+            if (!tip.IsStop()) continue;
+            const auto step=GridStep(tip.socket.facing);
+            for (std::size_t k=1;k+1<guide.size();++k) {
+                const auto p=guide[k],axis=p-guide[k-1],offset=p-tip.terminal;
+                if (axis!=guide[k+1]-p || axis.x*step.y==axis.y*step.x ||
+                    axis.x*offset.x+axis.y*offset.y!=0 ||
+                    std::max(std::abs(offset.x),std::abs(offset.y))>(host.Profile().lanes+1)/2) continue;
+                if (face(p)!=face(tip.terminal)) continue;
+                at=p;
+                return end;
+            }
+        }
+        return -1;
+    };
     for (std::size_t i=0;i<sections_.size();++i) for (std::size_t j=0;j<i;++j) {
         auto* a=&sections_[i];
         auto* b=&sections_[j];
-        if (a->source_==b->source_ || !districts_.contains(a->source_) || !districts_.contains(b->source_) ||
-            a->Profile().family!=BoundaryFamily::Highway || b->Profile().family!=BoundaryFamily::Highway) continue;
-        const auto meeting=CrossingFootprint(*a,*b,fixtures);
-        if (!meeting) continue;
-        const auto at=meeting->at;
+        if (a->source_==b->source_) continue;
+        Point at{};
+        int ea=-1,eb=-1;
+        if (drawn) {
+            if (!a->drawn_ || !b->drawn_) continue;
+            ea=touchingEnd(*a,*b,at);
+            if (ea<0) { std::swap(a,b); ea=touchingEnd(*a,*b,at); }
+            if (ea<0) continue;
+        } else {
+            if (!districts_.contains(a->source_) || !districts_.contains(b->source_) ||
+                a->Profile().family!=BoundaryFamily::Highway || b->Profile().family!=BoundaryFamily::Highway) continue;
+            const auto meeting=CrossingFootprint(*a,*b,fixtures);
+            if (!meeting) continue;
+            at=meeting->at;
+            ea=shortEnd(*a,at);
+            eb=shortEnd(*b,at);
+            if (ea<0 && eb<0) continue;
+            if (ea<0) { std::swap(a,b); std::swap(ea,eb); }
+        }
         const auto ground=face(at);
         if (ground.waterOwner) continue;
-        int ea=shortEnd(*a,at),eb=shortEnd(*b,at);
-        if (ea<0 && eb<0) continue;
-        if (ea<0) { std::swap(a,b); std::swap(ea,eb); }
-        const auto left=IncidentArms(*a,at),right=IncidentArms(*b,at);
-        std::vector<JointArm> arms{left[1-ea]};
+        const auto right=IncidentArms(*b,at);
+        std::vector<JointArm> arms{drawn ?
+            JointArm{*a,{at,a->Ends()[ea].socket.facing^2,CliffPort::Center}} : IncidentArms(*a,at)[1-ea]};
         if (eb<0) { arms.push_back(right[0]); arms.push_back(right[1]); }
         else arms.push_back(right[1-eb]);
+        auto fixed=FixedNodes();
+        // The clicked end is consumed by the junction, so only its own
+        // provisional stop may vacate this space.
+        if (drawn) std::erase_if(fixed,[&](const auto& stamp){return stamp.node==a->nodes_[ea];});
+        bool attached=false;
         for (const auto& shape:fixtures) {
             const auto ends=BindMouths(shape,arms);
-            if (ends.empty() || ends[0].Origin()+shape.Anchor()!=at) continue;
+            if (ends.empty() || (!drawn && ends[0].Origin()+shape.Anchor()!=at)) continue;
             if (std::ranges::any_of(shape.frames,[&](const auto& f){
                 const auto p=ends[0].Origin()+f.offset;
                 return !map.Contains(p) || face(p)!=ground;
             })) continue;
-            if (!CheckJoint(map,map.fixtures.Established(),ground.level,FixedNodes(),nextNode_,arms,ends,nullptr).empty()) continue;
+            if (!CheckJoint(map,map.fixtures.Established(),ground.level,fixed,nextNode_,arms,ends,nullptr).empty()) continue;
             const auto trim=[&](PathCurve& line,int end,const PathEnd& tip) {
                 const auto g=line.Guide();
+                const auto step=GridStep(tip.socket.facing);
                 const int k=int(std::ranges::find(g,tip.socket.cell)-g.begin());
-                if (k<=0 || k+1>=int(g.size()) || g[k]-g[k+(end ? -1 : 1)]!=GridStep(tip.socket.facing))
-                    return false;
-                line.KeepGuide(end ? 0 : k,end ? k+1 : g.size());
+                if (k>0 && k+1<int(g.size()) && g[k]-g[k+(end ? -1 : 1)]==step)
+                    line.KeepGuide(end ? 0 : k,end ? k+1 : g.size());
+                else if (drawn && line.Profile().directions==8) {
+                    // Some mixed sockets leave the carriageway diagonally.
+                    // Preserve the stem up to the local approach and align
+                    // its last two steps with the actual mouth.
+                    const int lead=2*CliffPortApproach+1;
+                    if (int(g.size())<=lead+1) return false;
+                    auto& stem=line.guide_;
+                    if (!end) std::ranges::reverse(stem);
+                    stem.resize(stem.size()-lead);
+                    const auto from=stem.back(),delta=tip.socket.cell-step-from;
+                    const int length=std::max(std::abs(delta.x),std::abs(delta.y));
+                    if (!length || length>2*lead || !AlongLeg(step,delta)) return false;
+                    for (int n=1;n<=length;++n) {
+                        const Point p{from.x+int(std::lround(double(delta.x)*n/length)),
+                            from.y+int(std::lround(double(delta.y)*n/length))};
+                        if (!map.Contains(p) || face(p)!=ground ||
+                            std::ranges::find(shape.frames,p-tip.Origin(),&CliffFrame::offset)!=shape.frames.end()) return false;
+                        stem.push_back(p);
+                    }
+                    stem.push_back(tip.socket.cell);
+                    if (!end) std::ranges::reverse(stem);
+                } else return false;
                 line.ends_[end]=tip;
                 line.nodes_[end]=nextNode_;
                 line.reasons_[end].clear();
@@ -569,8 +686,11 @@ void PathGraph::BindHighwayEnds(const TerrainPlan& terrain,std::span<const PathF
             }
             sections_[slot]=std::move(first);
             ++nextNode_;
+            attached=true;
             break;
         }
+        if (drawn && !attached)
+            throw std::runtime_error("no compatible road junction at ("+std::to_string(at.x)+","+std::to_string(at.y)+")");
     }
     for (auto& [id,link] : districts_) {
         const auto& line=sharedHighways_.contains(id) ? sharedHighways_.at(id) : Part(id);

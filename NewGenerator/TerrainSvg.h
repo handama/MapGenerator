@@ -10,6 +10,15 @@ inline constexpr std::array<std::string_view,6> TerrainPreviewPalette{
 };
 inline constexpr auto TerrainDropColor="#73ffff";
 
+struct TerrainSketch {
+    std::vector<Point> ramps;
+    struct Road {
+        bool highway;
+        std::vector<Point> guide;
+    };
+    std::vector<Road> roads;
+};
+
 // The import boundary owns the source geometry. No pixels or palette
 // classifications are available to planning, native selection or fill.
 struct TerrainDesign {
@@ -19,9 +28,11 @@ struct TerrainDesign {
     std::vector<Point> starts;
     int players;
     bool preview;
+    TerrainSketch sketch;
 };
 
-TerrainDesign ReadTerrainSvg(const std::filesystem::path& file);
+TerrainDesign ReadTerrainSvg(const std::filesystem::path& file,const std::filesystem::path& stages={});
 void WriteTerrainSvg(const std::filesystem::path& file,const HeightField& domain,
-    std::span<const RegionGuide> regions,const WaterPlan& water,std::span<const StartPlan::Slot> seats);
+    std::span<const RegionGuide> regions,const WaterPlan& water,std::span<const StartPlan::Slot> seats,
+    const TerrainSketch* sketch=nullptr);
 }

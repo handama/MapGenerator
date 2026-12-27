@@ -9,6 +9,7 @@ namespace NewGenerator
 {
 using WallSpace=std::function<FixedSpace(int outward)>;
 struct BasinSection;
+void PlanDropIslands(const HeightField& map,WaterPlan& water,std::span<const RegionGuide> regions,std::uint32_t seed);
 std::vector<RegionGuide> PlanWaterfalls(const HeightField& domain,WaterPlan& water,const CliffRules& rules,
     int density,std::uint32_t seed,const WallSpace& projected,const BasinSection* basin=nullptr,std::vector<Contour>* valleys=nullptr);
 inline std::vector<RegionGuide> PlanWaterfalls(const HeightField& domain,WaterPlan& water,const CliffRules& rules,

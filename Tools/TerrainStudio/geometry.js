@@ -1,5 +1,5 @@
-// Projected SVG units, viewBox = 0 0 2w 2h. Only geometry and start hints
-// cross the generator boundary. All palette processing stays in the browser.
+// Projected SVG units, viewBox = 0 0 2w 2h. Only vector geometry and
+// start hints cross the generator boundary. Palette processing stays local.
 export const colors=['#25678e','#a6c99a','#ded6a7','#dcae78','#bf805e'];
 const waterColors=[colors[0],'#2887ae','#38a4bc','#52bece'];
 export const fillOf=shape=>shape.water ? waterColors[shape.level] : colors[1+shape.level];
@@ -31,12 +31,13 @@ const svgNumber=n=>+n.toFixed(4);
 export const pathData=rings=>rings.map(r=>'M'+r.map(([x,y])=>
   svgNumber(x)+' '+svgNumber(y)).join('L')+'Z').join('');
 export const layer=(kind,rings)=>({water:kind===0,level:Math.max(0,kind-1),rings});
-export const kindOf=shape=>shape.water ? 0 : shape.level+1;
+export const kindOf=shape=>shape.type??(shape.water ? 0 : shape.level+1);
 
 // Match SVG painter order and even-odd holes, including in the margin.
 export function surfaceAt(shapes,[x,y]) {
   for(let k=shapes.length-1;k>=0;k--) {
     const shape=shapes[k];
+    if(shape.type) continue;
     let inside=false;
     for(const ring of shape.rings) {
       let a=ring.at(-1);
@@ -50,108 +51,170 @@ export function surfaceAt(shapes,[x,y]) {
   return {water:false,level:0};
 }
 
-// Walk a stroke through the visible SVG regions. A lip must have one
-// continuous upper reach and one lower reach. Ignore buried edges and holes
-// which do not change the visible elevation.
-function strokeSteps(shapes,start,end) {
-  const [x,y]=start,dx=end[0]-x,dy=end[1]-y;
-  const cuts=[0,1];
-  for(const {rings} of shapes) for(const ring of rings) {
+export const roadType=k=>k==='highway'||k==='trail';
+const numberList=pts=>pts.map(p=>p.map(svgNumber).join(',')).join(' ');
+const rounded=pts=>pts.map(p=>p.map(svgNumber));
+const maxRoadPoints=8192;
+
+// Interpolating cubic segments keep the clicked nodes on the road. Use
+// the shorter adjacent chord for each tangent to avoid overshooting a
+// short leg. Save the sampled path as well as its editable control points.
+export function roadCurve(points) {
+  if(points.length<3) return points;
+  const curve=[points[0]];
+  const tangent=(prev,p,next)=>{
+    const a=Math.sqrt(distance2(p,prev)),b=Math.sqrt(distance2(p,next));
+    const scale=Math.min(a,b)/(a+b||1);
+    return next.map((v,j)=>(v-prev[j])*scale);
+  };
+  const slopes=points.map((p,i)=>i===0?p.map((v,j)=>points[1][j]-v):
+    i===points.length-1?p.map((v,j)=>v-points[i-1][j]):tangent(points[i-1],p,points[i+1]));
+  // Keep each anchor verbatim, distributing the remaining sample budget
+  // by chord length. The exported points must fit the native reader too.
+  const extras=points.slice(1).map((p,i)=>clamp(Math.ceil(Math.sqrt(distance2(points[i],p))/2)-1,1,1023));
+  const total=extras.reduce((sum,n)=>sum+n,0);
+  const scale=clamp((maxRoadPoints-points.length)/total,0,1);
+  for(let i=1;i<points.length;i++) {
+    const a=points[i-1],b=points[i],steps=1+Math.floor(extras[i-1]*scale);
+    for(let s=1;s<steps;s++) {
+      const t=s/steps,r=1-t,u=t*t*(1+2*r);
+      curve.push(a.map((v,j)=>v+(b[j]-v)*u+t*r*(r*slopes[i-1][j]-t*slopes[i][j])));
+    }
+    curve.push(b);
+  }
+  return curve;
+}
+
+export function projectPoint(p,a,b) {
+  const dx=b[0]-a[0],dy=b[1]-a[1];
+  const t=clamp(((p[0]-a[0])*dx+(p[1]-a[1])*dy)/(dx*dx+dy*dy||1),0,1);
+  return [a[0]+t*dx,a[1]+t*dy];
+}
+
+// Snap only to a visible, single-tier dry edge. A covered land boundary
+// or a clifftop meeting water is not an available ramp.
+export function cliffAt(shapes,p,limit) {
+  let best=limit**2,match=null;
+  for(const s of shapes) if(!s.type&&!s.water) for(const ring of s.rings) {
     let a=ring.at(-1);
     for(const b of ring) {
-      const u=b[0]-a[0],v=b[1]-a[1],det=dx*v-dy*u;
-      if(det) {
-        const t=((a[0]-x)*v-(a[1]-y)*u)/det,s=((a[0]-x)*dy-(a[1]-y)*dx)/det;
-        if(t>0&&t<1&&s>=0&&s<=1) cuts.push(t);
+      const q=projectPoint(p,a,b),d=distance2(p,q);
+      if(d<best) {
+        const dx=b[0]-a[0],dy=b[1]-a[1],length=Math.hypot(dx,dy);
+        if(length) {
+          const side=k=>surfaceAt(shapes,[q[0]-k*dy/length,q[1]+k*dx/length]);
+          const l=side(.65),r=side(-.65);
+          if(!l.water&&!r.water&&Math.abs(l.level-r.level)===1) {
+            const angle=Math.atan2(dy,dx)*180/Math.PI+(l.level>r.level?180:0);
+            best=d;match={point:q,angle};
+          }
+        }
       }
       a=b;
     }
   }
-  cuts.sort((a,b)=>a-b);
-  const steps=[];
-  for(let i=1;i<cuts.length;i++) {
-    if(cuts[i]-cuts[i-1]<1e-7) continue;
-    const t=(cuts[i]+cuts[i-1])*.5;
-    const level=surfaceAt(shapes,[x+dx*t,y+dy*t]).level;
-    if(level!==steps.at(-1)?.level) steps.push({level,start:cuts[i-1]});
-    if(steps.length>2) break;
-  }
-  return steps;
+  return match;
 }
 
-// A river segment is drawn away from the shared edge. Both sides keep a
-// straight throat before widening into a pool centred on the dragged end.
-function reachRing(project,side,offset,length,half,padding=0) {
-  const radius=half+7+padding,neck=half+padding;
-  const point=(x,y)=>project(x,side*y);
-  const wall=sign=>[0,.24,.42,.58,.75,.9,1].map(t=>{
-    const bend=clamp((t-.24)/.76,0,1),flare=clamp((t-.42)/.58,0,1);
-    const smooth=k=>k*k*(3-2*k);
-    return point(offset*smooth(bend)+sign*(neck+(radius-neck)*smooth(flare)),t*length);
-  });
-  const cap=Array.from({length:7},(_,i)=>{
-    const a=Math.PI*(i+1)/8;
-    return point(offset-radius*Math.cos(a),length+radius*Math.sin(a));
-  });
-  return [...wall(-1),...cap,...wall(1).reverse()];
+function readPoints(data) {
+  const words=data.trim().split(/[\s,]+/);
+  if(words.length<4||words.length%2||words.length>2*maxRoadPoints||
+    !words.every(v=>Number.isFinite(+v)&&Math.abs(+v)<=100000)) throw Error('道路线条需要至少两个有效的坐标点。');
+  const points=[];
+  for(let i=0;i<words.length;i+=2) points.push([+words[i],+words[i+1]]);
+  return points;
 }
 
-// Only editable land and water contours cross the SVG boundary. The native
-// planner still owns all waterfall ends, approaches, clearances and pieces.
-export function waterfallStroke({shapes,w,h},from,to,width=9) {
-  // Ignore screen transform roundoff at integer and half-cell boundaries.
-  from=from.map(svgNumber);to=to.map(svgNumber);
-  if(distance2(from,to)<16*16) return {error:'拖远一些，让水流两端都有空间。'};
-  if(!Number.isInteger(width)||width<2||width>20) return {error:'瀑布宽度应为 2 至 20 格。'};
-  const steps=strokeSteps(shapes,from,to);
-  if(steps.length>2||Math.abs(steps[0].level-steps.at(-1).level)>1)
-    return {error:'一笔只能跨一级台地。请在中间台地停下，再画下一段。'};
-  const create=steps.length===1;
-  const low=Math.min(steps[0].level,steps.at(-1).level),high=low+1;
-  if(high>maxLevel) return {error:'已在最高台地，请拖向相邻的二级台地。'};
-  const t=create ? .5 : steps[1].start;
-  const center=from.map((v,i)=>v+(to[i]-v)*t);
-  if(steps[0].level<steps.at(-1).level) [from,to]=[to,from];
-  if(create&&surfaceAt(shapes,from).water) return {error:'平地起笔会新增上游台地，请从陆地起笔或跨过一级台地。'};
-  // In projected SVG space a unit step on either native axis is (±1, ±1).
-  // Snap the lip between rows, with an integer number of wet cell centres.
-  const dx=Math.sign(to[0]-from[0])||1,dy=Math.sign(to[1]-from[1])||1;
-  const across=([x,y])=>(-dy*x+dx*(y+.5))/2;
-  const along=([x,y])=>(dx*x+dy*(y+.5))/2;
-  const half=width/2,u=Math.round(across(center)-half+.5)+half-.5,v=Math.floor(along(center))+.5;
-  const project=(a,b)=>[dx*(v+b)-dy*(u+a),dy*(v+b)+dx*(u+a)-.5];
-  const lip=[project(-half,0),project(half,0)];
-  const land=[],water=[];
-  for(const [side,target,level] of [[-1,from,high],[1,to,low]]) {
-    const length=Math.max(22+half,side*(along(target)-v));
-    const offset=across(target)-u;
-    const ring=reachRing(project,side,offset,length,half);
-    const reach={water:true,level,rings:[ring]};
-    water.push(reach);
-    // Give both dry shoulders the height of their reach, including when
-    // the existing cliff crosses the stroke obliquely. Do not paint over
-    // an established pool at the far end of the stroke.
-    const probes=reachRing(project,side,offset,length,half,6);
-    probes[0]=project(-half-6,.5*side);probes[probes.length-1]=project(half+6,.5*side);
-    const needsBank=(create&&side<0)||probes.some(p=>surfaceAt(shapes,p).level!==level);
-    if(needsBank) {
-      const wetEnd=surfaceAt(shapes,target).water;
-      const bank=wetEnd?reachRing(project,side,0,10,half,8):reachRing(project,side,offset,length,half,13);
-      land.push(layer(level+1,[bank]));
+// Only the preview uses these intervals. Intersect the visible, even-odd
+// water polygons with native scanlines and compare adjacent spans. A
+// hidden edge, separate pools and equal water levels give no flow arrow.
+export function waterFlows({shapes,w,h}) {
+  if(new Set(shapes.filter(s=>s.water).map(s=>s.level)).size<2) return [];
+  const rows=Array.from({length:w+h+1},()=>[]);
+  const native=([u,v])=>[(u+v+.5)/2,(v+.5-u)/2+w];
+  let budget=2000000;
+  for(const [id,shape] of shapes.entries()) if(!shape.type) for(const ring of shape.rings) {
+    let a=native(ring.at(-1));
+    for(const pt of ring) {
+      const b=native(pt),[p,q]=a[1]<b[1]?[a,b]:[b,a];
+      const end=Math.min(rows.length,Math.ceil(q[1]));
+      for(let y=Math.max(1,Math.ceil(p[1]));y<end;y++) {
+        if(!budget--) return [];
+        const x=Math.ceil(p[0]+(q[0]-p[0])*(y-p[1])/(q[1]-p[1]));
+        rows[y].push([x,id]);
+      }
+      a=b;
     }
   }
-  const inset=([x,y])=>x>=8&&y>=8&&x<=w*2-8&&y<=h*2-8;
-  if(!lip.every(inset)||!water.every(s=>s.rings[0].every(inset)))
-    return {error:'瀑布离地图边缘太近。请向内移动，给两侧水岸留出空间。'};
-  return {shapes:[...land,...water],lip,from,to,high,low,create};
+  const pairs=new Map();
+  function meet(a,b,p,q) {
+    if(a===b||!shapes[a]?.water||!shapes[b]?.water||shapes[a].level===shapes[b].level) return;
+    if(shapes[a].level<shapes[b].level) { [a,b]=[b,a];[p,q]=[q,p]; }
+    const key=a+','+b;
+    if(!pairs.has(key)) pairs.set(key,{high:shapes[a],low:shapes[b],min:[Infinity,Infinity],max:[-Infinity,-Infinity],flow:[0,0]});
+    const t=pairs.get(key);
+    for(let k=0;k<2;k++) {
+      t.min[k]=Math.min(t.min[k],p[k],q[k]);t.max[k]=Math.max(t.max[k],p[k],q[k]);
+      t.flow[k]+=q[k]-p[k];
+    }
+  }
+  let prev=[];
+  for(let y=1;y<rows.length;y++) {
+    const active=new Set(),current=[],lo=Math.max(y-w+1,w+1-y),hi=Math.min(w+y,w+2*h+1-y);
+    let from=lo,last=-1,k=0;
+    for(const [x,id] of rows[y].sort((a,b)=>a[0]-b[0])) {
+      const past=Math.min(x,hi);
+      if(from<past) {
+        let top=-1;
+        for(const j of active) if(j>top) top=j;
+        meet(last,top,[from-1,y],[from,y]);
+        while(k<prev.length&&prev[k].past<=from) k++;
+        if(shapes[top]?.water) {
+          for(let i=k;i<prev.length&&prev[i].from<past;i++) {
+            const range=prev[i];
+            for(let u=Math.max(from,range.from);u<Math.min(past,range.past);u++)
+              meet(range.id,top,[u,y-1],[u,y]);
+          }
+          current.push({from,past,id:top});
+        }
+        last=top;from=past;
+      }
+      if(active.has(id)) active.delete(id);else active.add(id);
+    }
+    prev=current;
+  }
+  const flows=[];
+  for(const {high,low,min,max,flow} of pairs.values()) {
+    const axis=Math.abs(flow[1])>Math.abs(flow[0])?1:0;
+    if(!flow[axis]) continue;
+    const d=Math.sign(flow[axis]),down=axis?[-d,d]:[d,d];
+    const center=cellCenter(min.map((v,i)=>(v+max[i])/2),w);
+    const width=clamp(max[1-axis]-min[1-axis]+1,2,20);
+    const lip=[-.5,.5].map(k=>[center[0]-k*down[1]*width,center[1]+k*down[0]*width]);
+    flows.push({high,low,down,lip,invalid:high.level-low.level!==1});
+  }
+  return flows;
 }
 
 export function serialize({w,h,players,shapes,starts}) {
   const lines=['<svg xmlns="http://www.w3.org/2000/svg" data-terrain-version="1" data-width="'+w+
     '" data-height="'+h+'" data-players="'+players+'" viewBox="0 0 '+2*w+' '+2*h+'">',
     '<rect data-type="background" width="100%" height="100%" fill="'+colors[1]+'"/>'];
-  for(const s of shapes) lines.push('<path data-type="'+(s.water?'water':'land')+'" data-level="'+s.level+
-    '" fill="'+fillOf(s)+'" fill-rule="evenodd" d="'+pathData(s.rings)+'"/>');
+  for(const s of shapes) {
+    if(s.type==='ramp') {
+      const [u,v]=rounded(s.rings[0])[0],[x,y]=mapCell([u,v],w);
+      lines.push('<circle data-type="ramp" data-x="'+x+'" data-y="'+y+'" cx="'+u+'" cy="'+v+
+        '" r="2" fill="#ffbc67" stroke="#664022"/>');
+    } else if(roadType(s.type)) {
+      const highway=s.type==='highway',nodes=rounded(s.rings[0]);
+      if(nodes.length>maxRoadPoints) throw Error('道路节点超过 8192 个，请分段绘制。');
+      const anchors=s.linear?'':' data-nodes="'+numberList(nodes)+'"';
+      lines.push('<polyline data-type="'+s.type+'"'+anchors+' points="'+numberList(s.linear?nodes:roadCurve(nodes))+
+        '" fill="none" stroke="'+(highway?'#545e65':'#996540')+'" stroke-width="'+(highway?4:2)+
+        '" stroke-linecap="round" stroke-linejoin="round"/>');
+    } else lines.push('<path data-type="'+(s.water?'water':'land')+'" data-level="'+s.level+
+      '" fill="'+fillOf(s)+'" fill-rule="evenodd" d="'+pathData(s.rings)+'"/>');
+  }
   for(const p of starts) {
     const [u,v]=cellCenter(p,w);
     lines.push('<circle data-type="start" data-x="'+p[0]+'" data-y="'+p[1]+'" cx="'+u+'" cy="'+v+
@@ -227,6 +290,15 @@ export function parseDesign(text) {
       for(const rings of separate(parsePath(el.getAttribute('d')||'')))
         doc.shapes.push({water:type==='water',level:Math.min(+level,maxLevel),rings});
       if(doc.shapes.length>4096) throw Error('区域数量超过 4096。');
+    } else if(el.localName==='circle'&&type==='ramp') {
+      if(![+x,+y].every(Number.isInteger)||Math.abs(x-y)>=w||+x + +y<=w||+x + +y>w+2*h)
+        throw Error('坡口超出地图。');
+      const p=['cx','cy'].map(k=>+el.getAttribute(k));
+      const point=mapCell(p,w).join() === [+x,+y].join()?p:cellCenter([+x,+y],w);
+      doc.shapes.push({type,rings:[[point]]});
+    } else if(el.localName==='polyline'&&roadType(type)) {
+      const linear=!el.dataset.nodes,points=readPoints(el.dataset.nodes||el.getAttribute('points')||'');
+      doc.shapes.push({type,rings:[points],linear});
     } else if(el.localName==='circle'&&type==='start') {
       if(![+x,+y].every(Number.isInteger)||Math.abs(x-y)>=w||+x + +y<=w||+x + +y>w+2*h)
         throw Error('出生位置超出地图。');
@@ -238,17 +310,17 @@ export function parseDesign(text) {
 }
 
 export function segmentDistance2(p,a,b) {
-  const dx=b[0]-a[0],dy=b[1]-a[1];
-  const t=clamp(((p[0]-a[0])*dx+(p[1]-a[1])*dy)/(dx*dx+dy*dy||1),0,1);
-  return distance2(p,[a[0]+t*dx,a[1]+t*dy]);
+  return distance2(p,projectPoint(p,a,b));
 }
 
-// Iterative Douglas-Peucker on two chains of a closed ring.
-export function simplify(ring,tolerance) {
-  if(ring.length<4||!tolerance) return ring;
+// Iterative Douglas-Peucker on an open stroke or two chains of a closed ring.
+export function simplify(ring,tolerance,open=false) {
+  if(ring.length<(open?3:4)||!tolerance) return ring;
   let pivot=1;
   for(let i=2;i<ring.length;i++) if(distance2(ring[0],ring[i])>distance2(ring[0],ring[pivot])) pivot=i;
-  const pts=[...ring,ring[0]],keep=new Set([0,pivot]),stack=[[0,pivot],[pivot,ring.length]];
+  if(open) pivot=ring.length-1;
+  const pts=open?ring:[...ring,ring[0]],keep=new Set([0,pivot]),stack=[[0,pivot]];
+  if(!open) stack.push([pivot,ring.length]);
   while(stack.length) {
     const [a,b]=stack.pop();
     let cut=-1,max=tolerance*tolerance;
@@ -258,7 +330,7 @@ export function simplify(ring,tolerance) {
     }
     if(cut!==-1) {keep.add(cut);stack.push([a,cut],[cut,b]);}
   }
-  return keep.size>=3 ? ring.filter((_,i)=>keep.has(i)) : ring;
+  return open||keep.size>=3 ? ring.filter((_,i)=>keep.has(i)) : ring;
 }
 
 const colorDistance=(a,b)=>2*(a[0]-b[0])**2+4*(a[1]-b[1])**2+3*(a[2]-b[2])**2;

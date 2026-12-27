@@ -142,9 +142,9 @@ def generate(args, name, design, *extra, seed=101, stop=None):
     return case
 
 
-def verify_case(args, case, expected, source):
+def verify_case(args, case, expected, source, **schedule):
     d, yrm = case / 'stages', case / 'map.yrm'
-    check_phases(d, False)
+    check_phases(d, False, **schedule)
     verify_preview(yrm, None)
     verify_finishing(d, args.ini, args.tiles, yrm)
     verify_walk(d, yrm, args.frames, main_floors=True, exact_goals=True)
@@ -171,6 +171,11 @@ def rejected_inputs(args):
     cases = [
         ('<!DOCTYPE svg>' + valid, [], 'DTD'),
         ('<svg/>', [], 'not a NewGenerator'),
+        (root + '<path data-type="water" data-level="0" d="M25 25L25.01 25L25 25.01Z"/></svg>',
+         [], 'too small'),
+        (root + '<circle data-type="ramp" data-x="-3" data-y="8"/></svg>', [], 'ramp outside map'),
+        (root + '<polyline data-type="highway" points="22,34 22,34"/></svg>', [], 'two distinct points'),
+        (root + '<polyline data-type="trail" points="22,34 120,20"/></svg>', [], 'road outside map'),
         (valid.replace('70Z', '70'), [], 'coordinate'),
         (valid.replace('level="1"', 'level="2"'), [], 'unseparated cliff tiers'),
         (valid.replace('<path ', '<path transform="translate(1)" '), [], 'flat terrain elements'),
@@ -241,7 +246,10 @@ def outside_coast(args):
                 '<path data-type="water" data-level="0" d="{}"/></svg>')
     coast = 'L95 12L90 26L75 48L65 60L49 72L28 76'
     source = args.out / 'outside.terrain.svg'
-    source.write_text(template.format('M-14 -11L95 -11' + coast + 'L-14 84Z'), encoding='utf-8')
+    # A second contour left entirely in the editable margin contributes no water.
+    source.write_text(template.format('M-14 -11L95 -11' + coast + 'L-14 84Z').replace(
+        '</svg>', '<path data-type="water" data-level="0" d="M-18 -7L-8 -7L-8 -2Z"/></svg>'),
+        encoding='utf-8')
     case = generate(args, 'outside', source, '--slopes', '50', '--hills', '0')
     verify_case(args, case, None, None)
     clipped = case / 'clipped.terrain.svg'
@@ -300,13 +308,18 @@ def run(args):
     print(f'PASS terrain SVG regression at {args.out}')
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
+def argument_parser(description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument('out', type=Path, help='new output directory')
     parser.add_argument('--cli', type=Path, default=ROOT / 'Release/NewGenerator/Win32/Release/NewGeneratorCli.exe')
     parser.add_argument('--ini', type=Path, default=ROOT / '相关INI/temperatmd.ini')
     parser.add_argument('--tiles', type=Path, required=True)
     parser.add_argument('--checker', type=Path, default=ROOT / 'Tools/CheckTerrain.py',
                         help='CheckTerrain.py in a tree with the independent native checker')
+    return parser
+
+
+if __name__ == '__main__':
+    parser = argument_parser(__doc__)
     parser.add_argument('--maps', type=Path, help='use the five archived previews and a legacy guide from Release/Maps')
     run(parser.parse_args())

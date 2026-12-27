@@ -1,7 +1,7 @@
 // Run with Node 22.7 or later. No browser or third-party packages required.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {materials, maxLevel, linkedImageSize, surfaceAt, waterfallStroke, cellCenter, mapCell, snapEdge, separate, simplify, outlines, parsePath, pathData, paletteOf,
+import {materials, maxLevel, linkedImageSize, surfaceAt, waterFlows, roadCurve, cliffAt, distance2, cellCenter, mapCell, snapEdge, separate, simplify, outlines, parsePath, pathData, paletteOf,
         vectorize, fillOf, layer, serialize, example} from './geometry.js';
 
 test('linked import dimensions use either axis of the original image',()=>{
@@ -86,39 +86,71 @@ test('water picks the visible level at the first point, through holes and over o
     [1,2,1,3,0,0]);
 });
 
-test('waterfall stroke places a grid-aligned common edge in all directions',()=>{
-  const doc={w:180,h:170,shapes:[]};
-  for(const dx of [-1,1]) for(const dy of [-1,1]) for(const width of [2,9,16,20]) {
-    const from=[180-44*dx,170-44*dy],to=[180+44*dx,170+44*dy];
-    const {shapes,lip,create}=waterfallStroke(doc,from,to,width);
-    assert.equal(create,true);
-    assert.deepEqual(shapes.map(s=>[s.water,s.level]),[[false,1],[true,1],[true,0]]);
-    const [a,b]=lip;
-    assert.equal(Math.abs(b[0]-a[0]),width);
-    assert.equal(Math.abs(b[1]-a[1]),width);
-    for(const [x,y] of lip) {
-      assert.ok(Number.isInteger((x+y+1.5)/2));
-      assert.ok(Number.isInteger((y-x+1.5)/2));
-    }
-    for(const s of shapes.slice(-2)) assert.deepEqual([s.rings[0][0],s.rings[0].at(-1)],lip);
-    assert.equal(surfaceAt(shapes,from).level,1);
-    assert.equal(surfaceAt(shapes,to).level,0);
+const water=(level,...rings)=>({water:true,level,rings});
+test('flow uses visible adjacent faces regardless of order, overlap or edge angle',()=>{
+  const upper=water(1,[[120,58],[165,52],[184,73],[178,113],[160,124],[142,118],[120,96]]);
+  const lower=water(0,[[200,151],[175,180],[124,168],[132,127],[148,109],[162,105],[183,113]]);
+  for(const shapes of [[upper,lower],[lower,upper]]) {
+    const doc={w:160,h:124,players:4,starts:[],shapes};
+    const before=structuredClone(doc),flows=waterFlows(doc);
+    assert.equal(flows.length,1);
+    const {high,low,invalid,lip,down}=flows[0];
+    assert.equal(high,upper);assert.equal(low,lower);assert.equal(invalid,false);
+    assert.equal(down[1],1);
+    assert.equal((lip[1][0]-lip[0][0])*down[0]+(lip[1][1]-lip[0][1])*down[1],0);
+    const xml=serialize(doc);
+    assert.doesNotMatch(xml,/data-.*fall/);
+    assert.equal(xml.match(/<path /g).length,2);
+    assert.deepEqual(doc,before);
   }
-  assert.deepEqual(doc.shapes,[]);
 });
 
-test('an existing cliff sets flow in either drag direction, rejecting multiple steps',()=>{
-  const doc={w:160,h:124,shapes:[layer(2,[box(55,30,185,85)])]};
-  const a=[142,67],b=[175,173],plan=waterfallStroke(doc,a,b);
-  assert.deepEqual(waterfallStroke(doc,b,a),plan);
-  assert.equal(plan.create,false);
-  assert.equal(plan.high,1);
-  assert.deepEqual(plan.from,a);
-  assert.ok(waterfallStroke(doc,a,a).error);
-  assert.ok(waterfallStroke(doc,[1,1],[15,15]).error);
-  doc.shapes.push(layer(3,[box(112,44,50,40)]));
-  assert.ok(waterfallStroke(doc,a,b).error);
-  assert.equal(doc.shapes.length,2);
+test('a level join needs water on both sides, and a multi-tier drop is flagged',()=>{
+  const hi=water(1,box(30,25,42,45)),lo=water(0,box(30,70,42,44));
+  const flow=(...shapes)=>waterFlows({w:90,h:83,shapes});
+  assert.equal(flow(hi,lo).length,1);
+  assert.equal(flow(hi,{...lo,level:1}).length,0);
+  assert.equal(flow(hi,water(0,box(30,75,42,44))).length,0);
+  assert.equal(flow(hi,lo,layer(1,[box(27,64,50,11)])).length,0);
+  assert.equal(flow({...hi,level:2},lo)[0].invalid,true);
+  assert.equal(flow(water(1,box(-40,6,34,28)),water(0,box(-40,34,34,50))).length,0);
+});
+
+test('ramp anchors use a visible single dry step, with no interference from roads',()=>{
+  const hi=layer(2,[box(20,30,90,55)]);
+  const road={type:'highway',rings:[[[11,11],[70,120],[113,16]]]};
+  assert.deepEqual(cliffAt([hi,road],[49,86],3).point,[49,85]);
+  assert.equal(cliffAt([hi],[49,91],3),null);
+  assert.equal(cliffAt([hi,water(0,box(31,85,40,12))],[49,85],3),null);
+  assert.equal(cliffAt([hi,layer(1,[box(31,72,40,25)])],[49,85],3),null);
+  assert.equal(cliffAt([{...hi,level:2}],[49,85],3),null);
+  assert.equal(surfaceAt([hi,road],[48,46]).level,1);
+});
+
+test('road splines pass through all anchors and keep open ends through simplification and save',()=>{
+  const controls=[[37,56],[81,30],[117,60],[149,51]];
+  const curve=roadCurve(controls);
+  assert.deepEqual(curve[0],controls[0]);assert.deepEqual(curve.at(-1),controls.at(-1));
+  assert.ok(curve.length>30);
+  for(const p of controls) assert.ok(curve.some(q=>distance2(p,q)<1e-9));
+  assert.ok(curve.some(p=>p[1]<36&&p[0]<71));
+  assert.deepEqual(simplify([[1,1],[3,3],[4,4],[7,7]],1,true),[[1,1],[7,7]]);
+  for(const type of ['trail','highway']) {
+    const shapes=[{type,rings:[controls]},{type:'ramp',rings:[[[70,90]]]}];
+    const xml=serialize({w:92,h:82,players:0,starts:[],shapes});
+    assert.ok(xml.includes('<polyline data-type="'+type+'" data-nodes="37,56 81,30 117,60 149,51"'));
+    assert.ok(xml.includes('<circle data-type="ramp" data-x="80" data-y="102"'));
+    assert.doesNotMatch(xml,/<path |data-divide-falls/);
+  }
+});
+
+test('dense road guides preserve each editable anchor within the native point budget',()=>{
+  const anchors=Array.from({length:800},(_,i)=>[i%2?288:23,25+.2*i]);
+  const curve=roadCurve(anchors);
+  assert.ok(curve.length<=8192);
+  assert.deepEqual(curve.filter(p=>p[0]===23||p[0]===288),anchors);
+  const refs=new Set(curve);
+  assert.ok(anchors.every(p=>refs.has(p)));
 });
 
 test('linear paths preserve subpaths and reject partial or unsupported commands',()=>{

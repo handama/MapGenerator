@@ -2354,11 +2354,13 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
     const int home=fronts.at(id);
     const ApproachIntervals intervals(ground.symmetry,home,contour,originalAxis);
     const int sector=turn*ground.symmetry.AccessOrder(home)/ground.symmetry.order;
-    const bool guided=!intervals.targets.empty();
+    const bool targeted=originalAxis && !ground.symmetry.Enabled();
+    const bool guided=targeted || !intervals.targets.empty();
     if (anchor) {
         high=ground.symmetry.Map(anchor->origin+anchor->shape->upperLanding,turn);
         low=ground.symmetry.Map(anchor->origin+anchor->shape->lowerLanding,turn);
-    } else if (guided) high=low=intervals.targets.at(sector);
+    } else if (targeted) high=low=*originalAxis;
+    else if (guided) high=low=intervals.targets.at(sector);
     const auto drift=[&](const PlannedRamp& r) {
         if (!anchor && !guided) return 0;
         const auto a=r.origin+r.shape->upperLanding,b=r.origin+r.shape->lowerLanding;
@@ -2442,6 +2444,8 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
                 for (int offset=-normal; offset<=normal; ++offset) for (int along=-slide; along<=slide; ++along) {
                     const auto start=edge.high+Offset(Direction[outward],offset)+Offset(tangent,along-(aligned ? 0 : length/2));
                     const auto end=start+Offset(tangent,length-1);
+                    if (targeted && std::max(std::abs(start.x+end.x-2*high.x),
+                        std::abs(start.y+end.y-2*high.y))>2*CliffPortApproach) continue;
                     PlannedRamp ramp{{&shape,start-shape.ports[0].cell,
                         contour.low,outward,id,first,first},{}};
                     if (!InLandingDistrict(ground.symmetry,home,ramp)) continue;
@@ -3608,7 +3612,7 @@ std::map<std::size_t,std::vector<RampPlacement>> SurveyGradeFrontage(const Heigh
 RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
     const CliffRules& rules,int connectivity,int slopes,std::uint32_t seed,const std::vector<bool>& waterReserve,
     const CurveRegionValues& wet,std::vector<PlannedRamp> fixed,bool preferTrail,const PathBridges* bridges,
-    const FixedSpace& bankSeats)
+    const FixedSpace& bankSeats,std::span<const Point> requested)
 {
     auto held=ground.fixtures.GroundSpace();
     held.Add(bankSeats);
@@ -3617,6 +3621,38 @@ RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
     std::vector<MainCliffAccess> unavailable;
     std::vector<std::string> diagnostics;
     std::optional<RampSurvey> survey;
+    // Resolve drawn openings on the real dry faces, after road crossings
+    // and before distributing the remaining access. A click on a crossing
+    // already served by a road uses that same grade.
+    for (Point target : requested) {
+        const auto onSeat=[&](const PlannedRamp& r) {
+            const auto a=r.origin+r.shape->ports[0].cell,b=r.origin+r.shape->ports[1].cell;
+            return std::max(std::abs(a.x+b.x-2*target.x),std::abs(a.y+b.y-2*target.y))<=2*CliffPortApproach;
+        };
+        if (std::ranges::any_of(fixed,onSeat)) continue;
+        const auto land=PlayableLand(ground,wet);
+        std::optional<AccessSeat> seat;
+        int nearest=4*CliffPortApproach*CliffPortApproach+1;
+        for (std::size_t id=0;id<contours.size();++id) for (auto edge:contours[id].Edges()) {
+            const auto a=edge.high,b=edge.Low();
+            const int dx=a.x+b.x-2*target.x,dy=a.y+b.y-2*target.y;
+            const int distance=dx*dx+dy*dy;
+            if (distance>=nearest) continue;
+            const int upper=land.At(ground,a),lower=land.At(ground,b);
+            if (upper<0 || lower<0 || upper==lower) continue;
+            seat=AccessSeat{{upper,lower},id};
+            nearest=distance;
+        }
+        const auto where=" at ("+std::to_string(target.x)+","+std::to_string(target.y)+")";
+        if (!seat) throw std::runtime_error("no dry cliff for drawn ramp"+where);
+        RampClaims claims(land.labels.size(),contours.size());
+        for (const auto& ramp:fixed) claims.Mark(ground,ramp,true);
+        std::string detail;
+        if (!FitRequiredSeat(ground,contours,rules,land,wet,waterReserve,seat->first,seat->second,
+            held,claims,fixed,clearance,detail,nullptr,0,{},0,false,target,preferTrail))
+            throw std::runtime_error("no landing space for drawn ramp"+where+detail);
+        held.Add(RampFrames(fixed.back()));
+    }
     const bool allBanks=Connectivity::Main(connectivity);
     const auto alreadyFixed=fixed.size();
     const bool occupied=connectivity && std::ranges::any_of(ground.residences,[&](Point p) {

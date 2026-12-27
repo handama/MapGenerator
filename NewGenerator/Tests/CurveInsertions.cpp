@@ -1575,6 +1575,17 @@ void CheckOrderedReturns()
                 theta.Witnesses(1).size()==2 && theta.Witnesses(2).size()==1 &&
                 theta.Witnesses(0).front()!=theta.Witnesses(2).front(),
                 "lost the bounded faces between three parallel arms");
+            // Subdividing the short return removes the common endpoint
+            // pair but must not turn the enclosing arm into a shortcut.
+            const auto& seam=arms[1].Edges();
+            const auto half=seam.begin()+seam.size()/2;
+            const std::array divided{arms[0],
+                Contour(0,false,std::vector<RimEdge>(seam.begin(),half),1,4),
+                Contour(0,false,std::vector<RimEdge>(half,seam.end()),1,4),arms[2]};
+            const CurveArrangement split(map,divided);
+            Check(!split.CheckSides() && std::ranges::equal(split.Witnesses(0),theta.Witnesses(0))
+                && std::ranges::equal(split.Witnesses(3),theta.Witnesses(2)),
+                "subdivision lost an enclosing arm on a dry or wet face");
         }
         const auto ab=make("30011122303"),ba=make("10122333001");
         const auto a=ba.front().Start(),b=ba.back().End();

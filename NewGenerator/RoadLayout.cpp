@@ -2981,7 +2981,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
         }
     }
     nextNode_=2*routes_.size();
-    BindHighwayEnds(terrain,rules.PathFixtures());
+    BindStreetEnds(terrain,rules.PathFixtures(),false);
     for (auto& [id,n,axis,lane,turn,cost,support,served,controls] : surveys) {
         const auto& line=sharedHighways_.contains(id) ? sharedHighways_.at(id) : Part(id);
         for (int end : {0,1}) {

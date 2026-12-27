@@ -1,4 +1,5 @@
 #include "TerrainSvg.h"
+#include "TerrainRules/CliffRules.h"
 
 #define NOMINMAX
 #include <windows.h>
@@ -81,6 +82,8 @@ struct Document {
     std::vector<std::pair<Point,int>> waterLevels;
     std::vector<std::pair<double,double>> markers;
     std::string viewBox;
+    std::vector<Point> ramps;
+    std::vector<std::pair<bool,std::string>> roads;
 };
 
 Document Load(const std::filesystem::path& file) {
@@ -194,6 +197,14 @@ Document Load(const std::filesystem::path& file) {
                 const int tier=Integer(attr(L"data-level"));
                 if (tier<0 || tier>4) Fail("level must be 0..4");
                 doc.layers.push_back({kind=="water",tier,attr(L"d")});
+            } else if (name==L"circle" && attr(L"data-type")=="ramp") {
+                if (doc.ramps.size()>=256) Fail("too many ramp requests");
+                doc.ramps.push_back({Integer(attr(L"data-x")),Integer(attr(L"data-y"))});
+            } else if (name==L"polyline") {
+                const auto kind=attr(L"data-type");
+                if (kind!="highway" && kind!="trail") Fail("unknown road material");
+                if (doc.roads.size()>=256) Fail("too many road requests");
+                doc.roads.emplace_back(kind=="highway",attr(L"points"));
             } else if (name==L"circle" && attr(L"data-type")=="start") {
                 doc.markers.emplace_back(Integer(attr(L"data-x")),Integer(attr(L"data-y")));
             } else if (name!=L"rect" || attr(L"data-type")!="background")
@@ -241,14 +252,33 @@ Rows PreviewRows(const MapDomain& map,Numbers p) {
 // Intersect projected polygons with map scanlines at cell centres.
 // Half-open edges and even-odd parity give a single shared interface
 // for holes, adjacent polygons and vertices on a scanline.
-Rows PolygonRows(const MapDomain& map,Numbers p,std::size_t& budget) {
+Rows PolygonRows(const MapDomain& map,Numbers p,std::size_t& budget,int layer) {
     struct Vertex { double x,y; };
     auto point=[&]() {
         const auto u=p.Read(),v=p.Read()+1.5;
         return Vertex{(u+v)*.5,(v-u)*.5+map.Width()};
     };
+    // The editable margin may contain entire contours. Ignore them in
+    // the map intersection, but continue to diagnose sub-cell strokes
+    // inside the paper. Clip a segment against the open viewBox.
+    const auto crosses=[&](Vertex a,Vertex b) {
+        double begin=0,end=1;
+        const auto clip=[&](double v,double delta,int size) {
+            if (delta==0) return v>0 && v<size;
+            auto first=-v/delta,past=(size-v)/delta;
+            if (first>past) std::swap(first,past);
+            begin=std::max(begin,first);
+            end=std::min(end,past);
+            return begin<end;
+        };
+        const double dx=b.x-a.x,dy=b.y-a.y;
+        return clip(a.x-a.y+map.Width(),dx-dy,2*map.Width()) &&
+            clip(a.x+a.y-map.Width()-1.5,dx+dy,2*map.Height());
+    };
+    bool onPaper=false;
     std::vector<std::vector<double>> cuts(map.Extent());
     auto edge=[&](Vertex a,Vertex b) {
+        onPaper=onPaper || crosses(a,b);
         if (a.y>b.y) std::swap(a,b);
         const int stop=std::min(map.Extent(),int(std::ceil(b.y-.5)));
         for (int y=std::max(1,int(std::ceil(a.y-.5)));y<stop;++y) {
@@ -285,6 +315,7 @@ Rows PolygonRows(const MapDomain& map,Numbers p,std::size_t& budget) {
             if (first<past) rows.push_back({y,first,past});
         }
     }
+    if (rows.empty() && onPaper) Fail("path "+std::to_string(layer)+" misses the map or is too small");
     return UnionRegionSpans(std::move(rows));
 }
 
@@ -301,8 +332,7 @@ Faces Overlay(const Document& doc,const MapDomain& map) {
     if (doc.layers.size()>4096) Fail("too many layers");
     for (int i=0;i<int(doc.layers.size());++i) {
         const auto& layer=doc.layers[i];
-        const auto rows=doc.preview ? PreviewRows(map,{layer.d}) : PolygonRows(map,{layer.d},budget);
-        if (!doc.preview && rows.empty()) Fail("path "+std::to_string(i+1)+" misses the map or is too small");
+        const auto rows=doc.preview ? PreviewRows(map,{layer.d}) : PolygonRows(map,{layer.d},budget,i+1);
         for (auto r:rows) {
             lines[r.y].push_back({r.first,i,1});
             lines[r.y].push_back({r.past,i,-1});
@@ -401,11 +431,10 @@ void RecoverLevels(Faces& faces,const Document& doc,const MapDomain& map) {
 // Both document formats now have the same water faces. Use their shared
 // rims as the sole source of drops, including several outlets of one cut.
 // Only actual river terminals survive a preview, not the old centreline.
-void LinkReaches(const MapDomain& map,WaterPlan& water,std::span<const RimEdge> expected) {
+auto WaterContacts(const MapDomain& map,const WaterPlan& water) {
     using Pair=std::pair<std::size_t,std::size_t>;
     std::map<RimEdge,std::size_t> incident;
     std::map<Pair,std::vector<RimEdge>> cuts;
-    std::set<RimEdge> actual;
     for (std::size_t id=0;id<water.regions.size();++id) {
         const auto& body=water.regions[id];
         for (const auto& rim:body.rims) for (auto e:rim.Edges()) if (e.InMap(map)) {
@@ -416,11 +445,138 @@ void LinkReaches(const MapDomain& map,WaterPlan& water,std::span<const RimEdge> 
                 const auto lo=peer->second;
                 if (body.level!=water.regions[lo].level+4) Fail("invalid water step"+At(e.Low()));
                 cuts[{id,lo}].push_back(back);
-                actual.insert(back);
             }
             incident.emplace(e,id);
         }
     }
+    return cuts;
+}
+
+// A freehand seam can cross several grid directions or cover only
+// one edge. Partition the two visible faces about the middle of their
+// contact, leaving a straight opening and dry shoulders for the ordinary
+// drop planner. The source rings in the editable SVG are never rewritten.
+void AlignWaterContacts(const MapDomain& map,WaterPlan& water,Faces& faces,const std::filesystem::path& stages)
+{
+    using Rims=std::vector<Contour>;
+    using enum RimOperation;
+    const auto combine=[](const Rims& a,const Rims& b,RimOperation op) {
+        return CombineRegionRims(a,b,op);
+    };
+    const auto cuts=WaterContacts(map,water);
+    std::ofstream report;
+    if (!stages.empty() && !cuts.empty()) {
+        report.exceptions(std::ios::badbit|std::ios::failbit);
+        report.open(stages/"svg-water-contacts.tsv");
+        report<<"upper\tlower\tphase\tface\ty\tfirst\tpast\n";
+    }
+    for (const auto& [pair,edges]:cuts) {
+        auto& upper=water.regions[pair.first];
+        auto& lower=water.regions[pair.second];
+        auto& terrace=faces.terraces[upper.level/4-1];
+        terrace=UnionRegionSpans(std::move(terrace));
+        const auto record=[&](const char* phase) {
+            if (!report.is_open()) return;
+            const auto write=[&](const char* face,const Rows& rows) {
+                for (auto [y,a,b]:rows) report<<pair.first+1<<'\t'<<pair.second+1<<'\t'<<phase<<'\t'<<face
+                    <<'\t'<<y<<'\t'<<a<<'\t'<<b<<'\n';
+            };
+            write("upper",MapInterior(map,upper.rims));
+            write("lower",MapInterior(map,lower.rims));
+            write("shelf",terrace);
+        };
+        record("drawn");
+        Point normal{};
+        // The stored lip points from e.high down to e.Low(). Measure
+        // the longitudinal coordinate in the opposite (upstream) direction.
+        for (auto e:edges) normal=normal-Direction[e.outward];
+        if (!normal.x && !normal.y) Fail("water levels need an open contact"+At(edges.front().high));
+        const bool horizontal=std::abs(normal.y)>std::abs(normal.x);
+        const int sign=(horizontal ? normal.y : normal.x)>0 ? 1 : -1;
+        const auto across=[&](Point p) { return horizontal ? p.x : p.y; };
+        const auto up=[&](Point p) { return sign*(horizontal ? p.y : p.x); };
+        int left=map.Extent(),past=0,minV=map.Extent(),maxV=-map.Extent();
+        for (auto e:edges) for (auto p:{e.high,e.Low()}) {
+            left=std::min(left,across(p));
+            past=std::max(past,across(p)+1);
+            minV=std::min(minV,up(p));
+            maxV=std::max(maxV,up(p));
+        }
+        // Respect existing straight openings, including a hand-drawn
+        // island. On an exposed upper shore only the dry apron is missing.
+        const bool straight=maxV==minV+1 && std::ranges::all_of(edges,[&](RimEdge e) {
+            return up(e.high)>up(e.Low());
+        });
+        const bool separated=straight && int(edges.size())<past-left;
+        const bool fit=straight && (separated || (past-left>=MinimumDropChannel && past-left<=MaximumDropChannel));
+        const auto exposed=[&](const Rims& rims) {
+            for (const auto& r:rims) for (auto e:r.Edges())
+                if (map.Contains(e.high) && !Covers(terrace,e.high) && !Covers(lower.rims,e.high))
+                    return true;
+            return false;
+        };
+        if (fit && !exposed(upper.rims)) continue;
+
+        const int plane=minV+(maxV-minV+1)/2;
+        const int width=fit ? past-left : std::clamp(past-left,2*MinimumDropChannel,MaximumDropChannel);
+        const int start=left+(past-left-width)/2;
+        const int stop=start+width;
+        constexpr int bank=MinimumPlateauSection;
+        const auto at=[&](int u,int v) {
+            const int n=sign*(plane+v);
+            return horizontal ? Point{u,n} : Point{n,u};
+        };
+        const auto box=[&](int first,int end,int begin,int last) {
+            const auto a=at(first,begin),b=at(end-1,last-1);
+            Rows rows;
+            for (int y=std::max(1,std::min(a.y,b.y));y<=std::min(map.Extent()-1,std::max(a.y,b.y));++y) {
+                const auto [lo,hi]=map.AxisRange(y);
+                const int l=std::max(lo,std::min(a.x,b.x)),r=std::min(hi,std::max(a.x,b.x));
+                if (l<=r) rows.push_back({y,l,r+1});
+            }
+            return OutlineRegionSpans(rows,true);
+        };
+        const int lo=std::min(start,left)-bank,hi=std::max(stop,past)+bank;
+        const int reach=std::max({bank,plane-minV+1,maxV-plane+2});
+        if (!map.Contains(at(start-1,-1)) || !map.Contains(at(stop,0)))
+            Fail("water contact too near map boundary"+At(edges.front().high));
+        const auto top=box(lo,hi,0,reach),bottom=box(lo,hi,-reach,0);
+        if (!fit) {
+            // Trim each basin on its own side. Transferring the entire
+            // overlap across the plane would produce isolated pockets at
+            // oblique shoulders, especially when the drawing order changes.
+            const auto rejoin=[&](WaterBody& region,const Rims& other,int v) {
+                const auto neck=box(lo,hi,std::min(0,v*bank),std::max(0,v*bank));
+                const auto channel=box(start,stop,std::min(0,v*reach),std::max(0,v*reach));
+                const auto outside=combine(region.rims,combine(other,neck,Join),Subtract);
+                region.rims=CombineRegionRims(outside,channel,Join,false);
+            };
+            rejoin(upper,bottom,1);
+            rejoin(lower,top,-1);
+        }
+        // Only the separating tier changes. Retain the original land away
+        // from the two shores, including the rest of the parent terrace.
+        auto shelf=OutlineRegionSpans(terrace,true);
+        const auto shoulders=ExpandRegionRims(map,upper.rims,bank,false);
+        shelf=combine(shelf,combine(shoulders,top,Join),Join);
+        shelf=combine(shelf,bottom,Subtract);
+        // A tilted upper bank can extend around the back of the adjusted
+        // shoulder. Retain the dry apron there up to the lip itself.
+        shelf=combine(shelf,ExpandRegionRims(map,upper.rims,CliffPortApproach,false),Join);
+        const auto apron=box(start-CliffPortApproach,stop+CliffPortApproach,-reach,0);
+        shelf=combine(shelf,combine(apron,lower.rims,Join),Subtract);
+        terrace=MapInterior(map,shelf);
+        record("joined");
+        for (const auto* body:{&upper,&lower})
+            if (RegionComponents(MapInterior(map,body->rims)).size()!=1)
+                Fail("water contact would separate a basin"+At(edges.front().high));
+    }
+}
+
+void LinkReaches(const MapDomain& map,WaterPlan& water,std::span<const RimEdge> expected) {
+    auto cuts=WaterContacts(map,water);
+    std::set<RimEdge> actual;
+    if (!expected.empty()) for (const auto& [pair,edges]:cuts) actual.insert(edges.begin(),edges.end());
     if (!expected.empty() && (actual.size()!=expected.size() || !std::ranges::all_of(expected,
         [&](auto e){return actual.contains(e);}))) Fail("source and recovered waterfall seams disagree");
     std::vector<std::vector<Point>> inlets(water.regions.size());
@@ -473,27 +629,12 @@ void LinkReaches(const MapDomain& map,WaterPlan& water,std::span<const RimEdge> 
 }
 } // namespace
 
-TerrainDesign ReadTerrainSvg(const std::filesystem::path& file) {
+TerrainDesign ReadTerrainSvg(const std::filesystem::path& file,const std::filesystem::path& stages) {
     const auto doc=Load(file);
     const MapDomain map(doc.width,doc.height);
     auto faces=Overlay(doc,map);
     RecoverLevels(faces,doc,map);
-    int base=0;
-    std::vector<RegionGuide> regions{{0,0,{}}};
-    std::set<RimEdge> boundaries;
-    for (auto& tier:faces.terraces) {
-        if (tier.empty()) break;
-        auto rows=UnionRegionSpans(std::move(tier));
-        if (RegionArea(map,rows)==(2*map.Width()-1)*map.Height()) { base+=4; continue; }
-        auto rims=OutlineRegionSpans(rows,true);
-        if (rims.empty()) Fail("ambiguous highland boundary");
-        for (const auto& rim:rims) for (const auto e:rim.Edges())
-            if (e.InMap(map) && !boundaries.insert(e).second)
-                Fail("unseparated cliff tiers"+At(e.high));
-        regions.push_back({regions.size()-1,4,std::move(rims)});
-    }
-    TerrainDesign result{HeightField(doc.width,doc.height,base),std::move(regions),{},{},doc.players,doc.preview};
-    auto& water=result.water;
+    WaterPlan water;
     for (int k=0;k<int(faces.water.size());++k) {
         const auto rows=UnionRegionSpans(std::move(faces.water[k]));
         for (const auto& part:RegionComponents(rows)) {
@@ -510,16 +651,49 @@ TerrainDesign ReadTerrainSvg(const std::filesystem::path& file) {
             water.regions.push_back(std::move(body));
         }
     }
+    if (!doc.preview && water.regions.size()>1) AlignWaterContacts(map,water,faces,stages);
+    int base=0;
+    std::vector<RegionGuide> regions{{0,0,{}}};
+    std::set<RimEdge> boundaries;
+    for (auto& tier:faces.terraces) {
+        if (tier.empty()) break;
+        auto rows=UnionRegionSpans(std::move(tier));
+        if (RegionArea(map,rows)==(2*map.Width()-1)*map.Height()) { base+=4; continue; }
+        auto rims=OutlineRegionSpans(rows,true);
+        if (rims.empty()) Fail("ambiguous highland boundary");
+        for (const auto& rim:rims) for (const auto e:rim.Edges())
+            if (e.InMap(map) && !boundaries.insert(e).second)
+                Fail("unseparated cliff tiers"+At(e.high));
+        regions.push_back({regions.size()-1,4,std::move(rims)});
+    }
     const auto owners=DescribeWaterOwners(map,water);
     for (const auto& body:water.regions) if (body.level)
         for (const auto& rim:body.rims) for (auto e:rim.Edges())
             if (e.InMap(map) && !owners[map.Index(e.high)] && boundaries.contains({e.Low(),e.outward^2}))
                 Fail("water above adjacent land"+At(e.Low()));
     LinkReaches(map,water,doc.lips);
+    TerrainDesign result{HeightField(doc.width,doc.height,base),std::move(regions),{},{},doc.players,doc.preview,{}};
     water.sharedEdges=water.SharedBanks(map,result.regions);
     RebuildWaterGuides(result.domain,water);
     if (!water.regions.empty() && water.shores.empty()) Fail("water covers the whole map");
     water.target=water.area;
+    result.water=std::move(water);
+    for (auto at : doc.ramps) {
+        if (!map.Contains(at)) Fail("ramp outside map"+At(at));
+        result.sketch.ramps.push_back(at);
+    }
+    for (const auto& [highway,points] : doc.roads) {
+        Numbers coords{points};
+        auto& road=result.sketch.roads.emplace_back(TerrainSketch::Road{highway,{}});
+        while (!coords.End()) {
+            const auto u=coords.Read(),v=coords.Read()+.5;
+            const Point p{int(std::floor((u+v)*.5+.5)),int(std::floor((v-u)*.5+.5))+map.Width()};
+            if (!map.Contains(p)) Fail("road outside map"+At(p));
+            if (road.guide.empty() || road.guide.back()!=p) road.guide.push_back(p);
+            if (road.guide.size()>8192) Fail("road guide too long");
+        }
+        if (road.guide.size()<2) Fail("a road needs two distinct points");
+    }
     for (auto [u,v]:doc.markers) {
         Point p{int(u),int(v)};
         if (doc.preview) {
@@ -534,13 +708,14 @@ TerrainDesign ReadTerrainSvg(const std::filesystem::path& file) {
 }
 
 void WriteTerrainSvg(const std::filesystem::path& file,const HeightField& map,
-    std::span<const RegionGuide> regions,const WaterPlan& water,std::span<const StartPlan::Slot> seats) {
+    std::span<const RegionGuide> regions,const WaterPlan& water,std::span<const StartPlan::Slot> seats,const TerrainSketch* sketch) {
     if (!file.parent_path().empty()) std::filesystem::create_directories(file.parent_path());
     std::ofstream out(file);
     out.exceptions(std::ios::badbit|std::ios::failbit);
     const int w=map.Width(),h=map.Height();
     out<<"<svg xmlns=\"http://www.w3.org/2000/svg\" data-terrain-version=\"1\" data-width=\""<<w
-       <<"\" data-height=\""<<h<<"\" data-players=\""<<seats.size()<<"\" viewBox=\"0 0 "<<2*w<<" "<<2*h<<"\">\n"
+       <<"\" data-height=\""<<h<<"\" data-players=\""<<seats.size()<<"\""
+       <<" viewBox=\"0 0 "<<2*w<<" "<<2*h<<"\">\n"
        <<"<rect data-type=\"background\" width=\"100%\" height=\"100%\" fill=\""<<palette[1]<<"\"/>\n";
     auto paint=[&](std::span<const Contour> rims,int level,bool wet) {
         if (level<0 || level>16 || level%4) Fail("cannot export non-tiered elevation");
@@ -567,6 +742,17 @@ void WriteTerrainSvg(const std::filesystem::path& file,const HeightField& map,
         paint(regions[i].rims,levels[i],false);
     }
     for (const auto& body:water.regions) paint(body.rims,body.level,true);
+    if (sketch) {
+        for (const auto& road:sketch->roads) {
+            out<<"<polyline data-type=\""<<(road.highway ? "highway" : "trail")
+               <<"\" fill=\"none\" stroke=\""<<(road.highway ? "#61656b" : "#a77749")<<"\" points=\"";
+            for (const auto& [x,y]:road.guide) out<<x-y+w<<','<<x+y-w-.5<<' ';
+            out<<"\"/>\n";
+        }
+        for (const auto& [x,y]:sketch->ramps)
+            out<<"<circle data-type=\"ramp\" data-x=\""<<x<<"\" data-y=\""<<y<<"\" cx=\""<<x-y+w
+               <<"\" cy=\""<<x+y-w-.5<<"\" r=\"2\" fill=\"#ffbc67\"/>\n";
+    }
     for (const auto& seat:seats) {
         const auto [x,y]=seat.target;
         out<<"<circle data-type=\"start\" data-x=\""<<x<<"\" data-y=\""<<y<<"\" cx=\""<<x-y+w

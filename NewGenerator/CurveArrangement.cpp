@@ -483,6 +483,9 @@ void CurveArrangement::IndexWitnesses(const MapDomain& domain)
     // the outer arc from a shortcut through the bounded face. Use one
     // geometric representative of each such face for this edit only.
     std::map<std::pair<Point,Point>,std::vector<Id>> bundles;
+    std::vector<Id> perimeter(faces_.size());
+    for (const auto& side:sides_) ++perimeter.at(side.face);
+    std::set<Id> lenses;
     for (Id i=0;i<paths_.size();++i) if (kinds_[i]==Kind::Open && !Path(i).empty()) {
         const auto a=Edge(Path(i).front()).Start(),b=Edge(Path(i).back()).End();
         // Two degree-two cuts only subdivide one ring. Treating the
@@ -490,8 +493,19 @@ void CurveArrangement::IndexWitnesses(const MapDomain& domain)
         if (a==b || Ends(a).size()<2 || Ends(b).size()<2 ||
             (Ends(a).size()==2 && Ends(b).size()==2)) continue;
         bundles[std::minmax(a,b)].push_back(i);
+        // The short side of a return can itself be split by one or
+        // more junctions. Its endpoints then differ from those of the
+        // outer arm. A single arm longer than the rest of a bounded
+        // face still needs the same orientation witness: projecting a
+        // terminal to the far bend could otherwise erase the whole lobe.
+        std::map<Id,Id> lengths;
+        for (auto h:Path(i)) {
+            const auto left=Half(h).face,right=Half(Twin(h)).face;
+            if (left!=right) { ++lengths[left]; ++lengths[right]; }
+        }
+        for (const auto& [face,length]:lengths)
+            if (face && 2*length>perimeter[face]) lenses.insert(face);
     }
-    std::set<Id> lenses;
     for (const auto& [ends,arms] : bundles) if (arms.size()>1) {
         std::map<Id,std::size_t> common;
         for (auto i : arms) {

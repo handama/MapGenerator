@@ -23,21 +23,34 @@ def check_node_reservations(d):
             f'missing {sorted(live - held)[:3]}')
 
 
-def check_phases(d, empty):
+def check_phases(d, empty, *, roads=True, automatic=True, boundaries=True):
     check_node_reservations(d)
     phases = rows(d, 'pipeline')
     order = ['water-plan', 'plan-waterfalls', 'plan-guides', 'region-levels', 'road-plan',
              'path-clearance', 'finalize-guides', 'plan-ramps', 'plan-water-bridges',
              'plan-wood-bridges', 'plan-trails', 'plan-ground-bridges',
              'confirm-structure', 'stage-key-terrain']
+    # Explicit test inputs determine the schedule. Do not infer expected
+    # stages from a possibly incomplete pipeline.
+    all_stages = set(order)
+    roads = roads and not empty
+    automatic = automatic and roads
+    if not roads or not boundaries:
+        order.remove('finalize-guides')
+        order.insert(order.index('region-levels'), 'finalize-guides')
+        order.remove('path-clearance')
+    if not roads:
+        require(not rows(d, 'confirmed-path-sections') and
+                [p['status'] for p in phases if p['stage'] == 'road-plan'] == ['unimplemented'],
+                'unexpected road survey on a design with no network')
+    if not automatic:
+        order.remove('plan-wood-bridges')
+        order.remove('plan-trails')
     if empty:
-        order = ['water-plan', 'plan-waterfalls', 'plan-guides', 'finalize-guides', 'region-levels',
-                 'road-plan', 'plan-ramps', 'plan-water-bridges', 'plan-ground-bridges',
-                 'confirm-structure', 'stage-key-terrain']
         require(not rows(d, 'confirmed-fixtures') and not rows(d, 'confirmed-water') and
                 not rows(d, 'confirmed-path-sections') and not rows(d, 'regional-seats'),
                 'unexpected structures on a blank map')
-    require([r['stage'] for r in phases if r['stage'] in order] == order,
+    require([r['stage'] for r in phases if r['stage'] in all_stages] == order,
             'structural planning order or missing phase')
     if (d.parent / 'map.yrm').exists():
         finish = ['stage-key-terrain', 'solve-contours', 'fill-structure-surface', 'commit-structure',
@@ -52,13 +65,15 @@ def check_phases(d, empty):
         expected = [(s, 'skipped' if skipped.get(s) else 'done') for s in finish]
         actual = [(r['stage'], r['status']) for r in phases if r['stage'] in finish]
         require(actual == expected, f'{d}: paving, fill, commit or readback differs: {actual} vs {expected}')
-    blank = (d / ('plan-ramps-unfilled.state' if empty else 'road-plan-unfilled.state')).read_bytes()
+    blank = (d / ('road-plan-unfilled.state' if roads else 'plan-ramps-unfilled.state')).read_bytes()
     lines = blank.splitlines()[1:]
     require(lines and all(r.endswith(b' 0 0 0 0') and r.count(b' ') == 5 for r in lines),
             'road survey committed a surface')
     needed = ['plan-ramps', 'plan-water-bridges']
-    if not empty:
-        needed += ['path-clearance', 'plan-wood-bridges']
+    if roads and boundaries:
+        needed.append('path-clearance')
+    if automatic:
+        needed += ['plan-wood-bridges', 'plan-trails']
     for phase in needed:
         require((d / (phase + '-unfilled.state')).read_bytes() == blank, phase)
     for snapshot in d.glob('*-unfilled.state'):

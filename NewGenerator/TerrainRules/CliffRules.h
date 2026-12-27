@@ -17,6 +17,8 @@ namespace NewGenerator
 inline constexpr int MaximumBoundaryDirectionLength=6;
 inline constexpr int MaximumShoreOffsetRun=2;
 inline constexpr int CliffPortApproach=3;
+// Wet cells between the two end caps of a native waterfall.
+inline constexpr int MinimumDropChannel=2,MaximumDropChannel=20;
 // Outward rows measured from the high wing of the fixed ramp.
 inline constexpr std::array RampWingWidths{5,5,3};
 

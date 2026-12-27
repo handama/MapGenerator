@@ -3,6 +3,7 @@
 #include "TerrainRules/AccessGroups.h"
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <set>
 #include <stdexcept>
@@ -11,6 +12,77 @@ namespace NewGenerator
 {
 namespace
 {
+// Convert an open vector stroke into ordered guide stations. Only the
+// stroke and the material's directions/turn spacing enter this projection.
+// The network still owns all crossings, end pieces and grade changes.
+std::vector<Point> SketchStations(std::span<const Point> knots,const PathProfile& profile)
+{
+    std::vector<Point> line;
+    auto append=[&](Point p,int) {
+        if (!line.empty() && p==line.back()) return;
+        if (line.size()>1 && p==line[line.size()-2]) line.pop_back();
+        else line.push_back(p);
+        if (line.size()>16384) throw std::runtime_error("drawn road too long");
+    };
+    // Sample at unit stations so a long straight leg and a densely
+    // sampled curve carry equal weight per unit of physical distance.
+    std::vector<Point> samples;
+    int length=0;
+    for (std::size_t i=1;i<knots.size();++i) {
+        const Point a=knots[i-1],d=knots[i]-a;
+        const int dx=std::abs(d.x),dy=std::abs(d.y),steps=std::max(dx,dy);
+        length+=dx+dy;
+        if (length>16384) throw std::runtime_error("drawn road too long");
+        for (int j=0;j<steps;++j)
+            samples.push_back({a.x+int(std::lround(double(d.x)*j/steps)),a.y+int(std::lround(double(d.y)*j/steps))});
+    }
+    samples.push_back(knots.back());
+    if (profile.directions==8) {
+        for (auto p:samples) append(p,0);
+    } else {
+        // Project to alternating axis runs. Keep a single straight
+        // section as long as its transverse spread fits the same band.
+        // Unlike equally spaced corners, the band never forces a bend
+        // where the drawing already follows the native road direction.
+        const int pitch=std::max(1,profile.cellsPerBend);
+        const int radius=std::max(profile.lanes,(pitch+3)/4);
+        const auto initial=samples[std::min(int(samples.size())-1,pitch)]-samples.front();
+        const bool alongX=std::abs(initial.x)>=std::abs(initial.y);
+        bool horizontal=alongX;
+        std::vector<int> tracks;
+        for (std::size_t i=0;i<samples.size() && int(tracks.size())<=length/pitch;) {
+            const auto across=[&](Point p) { return horizontal ? p.y : p.x; };
+            int lo=across(samples[i]),hi=lo;
+            const int spread=tracks.empty() ? radius : 2*radius;
+            do {
+                const int v=across(samples[i]);
+                if (std::max(v,hi)-std::min(v,lo)>spread) break;
+                lo=std::min(lo,v);
+                hi=std::max(hi,v);
+                ++i;
+            } while (i<samples.size());
+            const int middle=(lo+hi)/2,end=across(samples.back());
+            int coord=tracks.empty() ? across(samples.front()) : middle;
+            if (!tracks.empty() && (i==samples.size() || int(tracks.size())==length/pitch ||
+                std::abs(coord-end)<profile.lanes*2)) coord=end;
+            tracks.push_back(coord);
+            horizontal=!horizontal;
+        }
+        auto from=knots.front();
+        horizontal=alongX;
+        for (std::size_t i=1;i<tracks.size();++i) {
+            const Point to=horizontal ? Point{tracks[i],from.y} : Point{from.x,tracks[i]};
+            VisitGridLegs(from,to,horizontal,append);
+            horizontal=!horizontal;
+            from=to;
+        }
+        VisitGridLegs(from,knots.back(),horizontal,append);
+        append(knots.back(),0);
+    }
+    if (line.size()<4) throw std::runtime_error("drawn road needs room for both terminals");
+    return line;
+}
+
 // Use the separation of the opposite targets for the transverse span.
 std::vector<Point> CircuitGuide(const MapDomain& domain,CliffPort from,CliffPort opposite)
 {
@@ -140,7 +212,7 @@ PathGraph PathGraph::Plan(const HeightField& domain,std::span<const PathDemand> 
             if (const auto* link=std::get_if<DistrictLink>(&demand.source)) {
                 graph.districts_.emplace(id,*link);
                 curve.ReadTerminalLevels(domain);
-            }
+            } else if (curve.drawn_) curve.ReadTerminalLevels(domain);
             graph.routes_.push_back({{id}});
             graph.sections_.push_back(std::move(curve));
         }
@@ -393,15 +465,19 @@ PathCurve PathCurve::ReadDemand(const MapDomain& domain,std::size_t id,const Pat
     const auto& profile=demand.profile;
     std::ifstream in;
     const auto* link=std::get_if<DistrictLink>(&demand.source);
-    if (!link) in.open(std::get<std::filesystem::path>(demand.source));
-    if (!link && (in>>std::ws).peek()=='b') {
+    const auto* sketch=std::get_if<std::vector<Point>>(&demand.source);
+    const auto* file=std::get_if<std::filesystem::path>(&demand.source);
+    if (file) in.open(*file);
+    if (file && (in>>std::ws).peek()=='b') {
         std::string type;
         std::size_t route;
         if (!(in>>type>>route) || type!="branch") throw std::runtime_error("expected branch and target route");
         target=route;
     }
     PathCurve result(id,profile);
-    result.allowSupport_=link && !demand.access;
+    result.allowSupport_=(link || sketch) && !demand.access;
+    result.drawn_=sketch!=nullptr;
+    if (sketch) result.guide_=SketchStations(*sketch,profile);
     const std::size_t count=target ? 1 : 2;
     for (std::size_t i=0; i<count; ++i) {
         auto& end=result.ends_[i].socket;
@@ -409,6 +485,18 @@ PathCurve PathCurve::ReadDemand(const MapDomain& domain,std::size_t id,const Pat
             result.exits_[i].movable=true;
             end=link->ends[i];
             result.ends_[i].terminal=end.cell;
+            continue;
+        }
+        if (sketch) {
+            const auto& guide=result.guide_;
+            const auto p=i ? guide.back() : guide.front();
+            const auto step=p-(i ? guide[guide.size()-2] : guide[1]);
+            int facing=0;
+            while (facing<profile.directions && GridStep(facing)!=step) ++facing;
+            if (facing==profile.directions) throw std::logic_error("non-adjacent drawn road terminal");
+            end={p,facing,CliffPort::Center};
+            result.ends_[i].terminal=p;
+            result.reasons_[i]="drawn";
             continue;
         }
         int inward,level;
@@ -421,7 +509,7 @@ PathCurve PathCurve::ReadDemand(const MapDomain& domain,std::size_t id,const Pat
         else if (level!=result.level_) result.finishLevel_=level;
     }
     std::string option;
-    while (!link && in>>option) {
+    while (file && in>>option) {
         if (option=="loop") result.closed_=true;
         else if (option=="allow-support") result.allowSupport_=true;
         else if (option=="level-only") {
@@ -486,7 +574,14 @@ PathCurve PathCurve::ReadDemand(const MapDomain& domain,std::size_t id,const Pat
         node=PathEnd::ToBoundary(domain,node.terminal,end.facing,profile.lanes);
     }
     if (target) return result;
-    result.guide_=OpenGuide(result.Entry(),result.Exit());
+    if (sketch) {
+        // A stop's mouth is the clicked terminal. Its adjacent station
+        // is the start of the ordinary, editable section.
+        result.guide_.erase(result.guide_.begin());
+        result.guide_.pop_back();
+        if (result.guide_.front()!=result.Entry().cell || result.guide_.back()!=result.Exit().cell)
+            throw std::logic_error("drawn road misses terminal socket");
+    } else result.guide_=OpenGuide(result.Entry(),result.Exit());
     return result;
 }
 

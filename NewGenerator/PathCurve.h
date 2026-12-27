@@ -79,7 +79,7 @@ struct DistrictLink {
 };
 
 struct PathDemand {
-    std::variant<std::filesystem::path,DistrictLink> source;
+    std::variant<std::filesystem::path,DistrictLink,std::vector<Point>> source;
     PathProfile profile;
     bool access=false; // walking goals, no promised road between them
 };
@@ -249,7 +249,7 @@ private:
     std::vector<Point> guide_;
     std::vector<Point> excluded_;
     std::optional<std::size_t> via_;
-    bool closed_=false,levelOnly_=false,allowSupport_=false;
+    bool closed_=false,levelOnly_=false,allowSupport_=false,drawn_=false;
     int level_=0, range_=2;
     std::optional<int> finishLevel_;
 };
@@ -302,6 +302,7 @@ public:
         std::span<const Contour> rims,PathBridges& spans,const CliffRules& rules,const std::filesystem::path& directory);
     void PlanWaterExits(const HeightField& ground,const CurveRegionValues& wet,const CliffRules& rules,
         const std::filesystem::path& directory);
+    void BindStreetEnds(const TerrainPlan& terrain,std::span<const PathFixture> fixtures,bool drawn);
     void PlanJunctionSites(HeightField& domain,std::span<const PathFixture> fixtures,
         const std::filesystem::path& directory);
     void CheckRoadSpace(const TerrainPlan& terrain,const CliffRules& rules,
@@ -363,6 +364,7 @@ private:
     } islandRoads_;
     static std::optional<PathCurve> BankArm(const TerrainPlan& terrain,const PathBridge& link,
         std::size_t side,const FixedSpace& other,const std::set<Point>& clearance,const CliffRules& rules);
+    void AlignDrawnCrossings(const TerrainPlan& terrain);
     bool BindJunction(const MapDomain& map,std::span<PathCurve> arms,std::span<const PathFixture> fixtures) const;
     void AddBankArm(TerrainPlan& terrain,PathCurve& arm,PathBridge& link,
         std::set<Point>& clearance,const CliffRules& rules);
@@ -447,7 +449,6 @@ private:
         std::span<const PathEnd> joins,std::optional<PathUse> shared={});
     Change ShareSection(const MapDomain& domain,const PathCurve& line,const PathCurve& incoming,
         std::array<Point,2> limits,std::span<const PathFixture> fixtures);
-    void BindHighwayEnds(const TerrainPlan& terrain,std::span<const PathFixture> fixtures);
     Change InsertJunction(const MapDomain& domain,Proposal& proposal,std::span<const PathFixture> fixtures);
     std::size_t nextNode_=0;
     std::vector<PathCurve> sections_;

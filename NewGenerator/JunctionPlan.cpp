@@ -211,6 +211,24 @@ static std::vector<std::vector<RimEdge>> Outlets(std::vector<RimEdge> edges)
     return result;
 }
 
+static Mouth DropMouth(std::span<const RimEdge> lip)
+{
+    const auto [wet,dir]=lip.front();
+    Mouth mouth{wet,dir,int(lip.size())};
+    if (mouth.Front()) mouth.origin=wet+Direction[dir];
+    return mouth;
+}
+
+static std::vector<Point>& ReceivingChannel(WaterBody& receiver,Point entry)
+{
+    if (receiver.joinedRivers.empty() || receiver.course.front()==entry) return receiver.course;
+    const auto match=std::ranges::find_if(receiver.joinedRivers,[&](const auto& path) {
+        return !path.empty() && path.front()==entry;
+    });
+    if (match==receiver.joinedRivers.end()) throw std::logic_error("drop lost its receiving channel");
+    return *match;
+}
+
 void BindDrops(const HeightField& map,WaterPlan& water,const CliffRules& rules,
     const WallSpace& space,JointSources& sources,const CurveArrangement& faces,std::span<const Contour> guides,
     std::span<const RimEdge> retained={})
@@ -234,9 +252,8 @@ void BindDrops(const HeightField& map,WaterPlan& water,const CliffRules& rules,
         // opening off the cross section. Give that opening its closest
         // available seat before the free one claims its socket room.
         for (const auto& lip : openings) {
-            const auto [wet,dir]=lip.front();
-            Mouth mouth{wet,dir,int(lip.size())};
-            if (mouth.Front()) mouth.origin=wet+Direction[dir];
+            const auto mouth=DropMouth(lip);
+            const auto dir=mouth.direction;
             const auto& shapes=rules.Waterfalls();
             const auto it=std::ranges::find_if(shapes,[&](const JunctionShape& shape) {
                 return shape.direction==dir && shape.width==mouth.width+2;
@@ -291,17 +308,9 @@ void BindDrops(const HeightField& map,WaterPlan& water,const CliffRules& rules,
             const auto mid=mouth.Edge(mouth.width/2);
             if (&lip==&*primary) {
                 auto& inlet=water.regions.at(upper).course.back();
-                auto& receiver=water.regions.at(lower);
-                auto* outlet=&receiver.course;
-                if (!receiver.joinedRivers.empty() && outlet->front()!=inlet+Direction[dir]) {
-                    const auto match=std::ranges::find_if(receiver.joinedRivers,[&](const auto& path) {
-                        return !path.empty() && path.front()==inlet+Direction[dir];
-                    });
-                    if (match==receiver.joinedRivers.end()) throw std::logic_error("drop lost its receiving channel");
-                    outlet=&*match;
-                }
+                auto& outlet=ReceivingChannel(water.regions.at(lower),inlet+Direction[dir]);
                 inlet=mid.high;
-                outlet->front()=mid.Low();
+                outlet.front()=mid.Low();
             }
             for (int u=-1; u<=mouth.width; ++u) {
                 const bool channel=u>=0 && u<mouth.width;
@@ -447,18 +456,19 @@ void PlanDropIsland(const HeightField& map,const Mouth& mouth,const Spans& footp
     if (island.size()!=1) return;
     const int axis=start>=mouth.width-past ? start/2 : (past+mouth.width)/2;
     auto above=upper,below=lower;
+    auto& downstream=ReceivingChannel(below,above.course.back()+Direction[mouth.direction]);
     for (auto* region : {&above,&below}) {
         region->rims=CombineRegionRims(region->rims,island,RimOperation::Subtract,false);
         // Keep the sampled centreline on the wider branch. Both openings
         // are independently represented by full, directed common seams.
-        for (auto& at : region->course) {
-            const int v=mouth.V(at);
-            if (v>=begin && v<end) at=mouth.XY(axis,v);
+        for (auto& at : region==&above ? above.course : downstream) {
+            const int v=mouth.V(at),u=mouth.U(at);
+            if (v>=begin && v<end && u>=0 && u<mouth.width) at=mouth.XY(axis,v);
         }
         if (!WaterBodyConnected(map,*region)) return;
     }
     above.course.back()=mouth.Edge(axis).high;
-    below.course.front()=mouth.Edge(axis).Low();
+    downstream.front()=mouth.Edge(axis).Low();
     sources.push_back(std::move(island.front()));
     upper=std::move(above);
     lower=std::move(below);
@@ -855,6 +865,26 @@ static void SurveyInletDrops(const HeightField& map,WaterPlan& water,std::vector
     valleys=std::move(cuts);
     water.regions=std::move(bodies);
     for (std::size_t i=0;i<n;++i) water.drops.emplace_back(n+i,i);
+}
+
+void PlanDropIslands(const HeightField& map,WaterPlan& water,std::span<const RegionGuide> regions,std::uint32_t seed)
+{
+    const auto before=water.dropIslands.size();
+    for (auto [high,low]:water.drops) {
+        const auto lips=Outlets(water.DropLine(high,low));
+        if (lips.size()!=1) continue; // preserve a divider already in the drawing
+        auto& upper=water.regions.at(high);
+        auto& lower=water.regions.at(low);
+        auto footprint=RegionInterior(upper.rims,map.Extent());
+        const auto tail=RegionInterior(lower.rims,map.Extent());
+        footprint.insert(footprint.end(),tail.begin(),tail.end());
+        PlanDropIsland(map,DropMouth(lips.front()),UnionRegionSpans(std::move(footprint)),lower,upper,
+            seed,water.dropIslands);
+    }
+    if (before==water.dropIslands.size()) return;
+    water.sharedEdges=water.SharedBanks(map,regions);
+    RebuildWaterGuides(map,water);
+    water.target=water.area;
 }
 
 std::vector<RegionGuide> PlanWaterfalls(const HeightField& map,WaterPlan& water,const CliffRules& rules,

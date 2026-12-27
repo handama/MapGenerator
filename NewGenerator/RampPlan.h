@@ -66,7 +66,7 @@ struct PathBridges;
 RampPlan PlanRamps(HeightField& ground, std::vector<Contour>& contours,
     const CliffRules& rules,int connectivity,int slopes,std::uint32_t seed,const std::vector<bool>& waterReserve,
     const CurveRegionValues& wet,std::vector<PlannedRamp> pinned={},bool preferTrail=false,
-    const PathBridges* bridges=nullptr,const FixedSpace& bankSeats={});
+    const PathBridges* bridges=nullptr,const FixedSpace& bankSeats={},std::span<const Point> requested={});
 RampPlacement ProjectCrossing(const Contour& contour,std::size_t id,std::size_t edge,const RampShape& shape);
 PlannedRamp PlaceCrossing(const Contour& contour,RampPlacement placement,Point offset,CurveCut window);
 RampPlan ReadStraightRamps(const std::filesystem::path& path,const HeightField& ground,

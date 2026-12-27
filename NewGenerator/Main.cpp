@@ -454,7 +454,11 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     std::optional<TerrainDesign> design;
     if (!settings.design.empty()) {
         stage="read-design";
-        design=ReadTerrainSvg(settings.design);
+        design=ReadTerrainSvg(settings.design,settings.stages);
+        if (!settings.straightRamps.empty() && !design->sketch.ramps.empty())
+            throw std::runtime_error("cannot override drawn ramps with --straight-ramps");
+        for (const auto& line:design->sketch.roads)
+            settings.demands.push_back({line.guide,line.highway ? CliffRules::Highway() : CliffRules::Trail()});
         settings.width=design->domain.Width();
         settings.height=design->domain.Height();
         if (!settings.playersSpecified) settings.play.players=settings.traffic.players=design->players;
@@ -571,7 +575,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     }
     if (settings.regionsOnly) {
         if (design && !settings.exportDesign.empty())
-            WriteTerrainSvg(settings.exportDesign,ground,importedRegions,water,water.settlement.slots);
+            WriteTerrainSvg(settings.exportDesign,ground,importedRegions,water,water.settlement.slots,&design->sketch);
         if (snapshots) {
             drawing.Save(settings.stages);
             drawing.composition.SaveSurveys(settings.stages);
@@ -582,17 +586,20 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
 
     stage="read-native-rules";
     auto density=settings.traffic;
-    if (settings.demands.empty() || density.highways || density.trails) density.walking=settings.connectivity;
+    if (design || settings.demands.empty() || density.highways || density.trails) density.walking=settings.connectivity;
     auto materials=PathGraph::Materials(settings.demands);
     materials.highway|=density.Highways()>0;
     materials.trail|=density.Trails()>0 || density.walking>0;
     const auto rules=CliffRules::Load(settings.ini,settings.tiles,
-        settings.connectivity>0 || settings.hills>0 || !settings.straightRamps.empty() || materials.highway || materials.trail,
+        settings.connectivity>0 || settings.hills>0 || !settings.straightRamps.empty() ||
+            (design && !design->sketch.ramps.empty()) || materials.highway || materials.trail,
         !water.regions.empty(),settings.density>0 || importedRegions.size()>1 || (materials.highway && !water.regions.empty()),materials);
     recordTime(stage);
     originalBanks=water.shores;
     water.openContacts=(generateGuides || design) && (!water.regions.empty() || materials.highway || materials.trail);
     stage="plan-waterfalls";
+    if (design && !design->preview && !water.drops.empty())
+        PlanDropIslands(ground,water,importedRegions,settings.seed);
     auto terraces=generateGuides ? PlanWaterfalls(ground,water,rules,settings.density,settings.seed,
         FixedSpace{},drawing.section ? &*drawing.section : nullptr,
         drawing.composition.valley.divided ? &drawing.composition.valley.cuts : nullptr)
@@ -726,7 +733,7 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
             RegisterLakeObjectives(ground,water,regions,originalBanks);
     }
     if (!settings.exportDesign.empty())
-        WriteTerrainSvg(settings.exportDesign,ground,regions,water,water.settlement.slots);
+        WriteTerrainSvg(settings.exportDesign,ground,regions,water,water.settlement.slots,design ? &design->sketch : nullptr);
     // Trail-only layouts may bind natural bank contacts immediately.
     // Explicit demands and all highway densities defer that decision.
     // A local highway can create the same shared bank as a through
@@ -853,6 +860,13 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
         // already attached shoreline. Preserve both sides of its edge.
         for (const auto& bank : water.shores) for (auto e : bank.Edges())
             for (auto p : {e.high,e.Low()}) if (ground.Contains(p)) protectedCells[ground.Index(p)]=true;
+        // A drawn access refers to the original cliff. Keep its two sides
+        // together during style edits only. The ramp survey below owns the
+        // actual cut, the footprint and both landing checks.
+        if (design) for (Point p:design->sketch.ramps) {
+            protectedCells[ground.Index(p)]=true;
+            for (auto d:Direction) if (ground.Contains(p+d)) protectedCells[ground.Index(p+d)]=true;
+        }
         if (generateGuides) ShapeParallelLedges(ground,contours,protectedCells,settings.seed);
         // Ledge shaping can change station numbers before a fixed
         // opening. Rebind the original cuts before measuring its two arms.
@@ -1009,6 +1023,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
             fixtures<<name<<'\t'<<path->FixedNodes().size()<<'\t'<<pendingPassages.size()<<'\t'<<state.drops.size()
                 <<'\t'<<state.junctions.size()-turns<<'\t'<<turns<<'\t'<<state.junctionOwner.size()<<std::endl;
         };
+        if (design && design->sketch.roads.size()>1)
+            path->BindStreetEnds(landscape,rules.PathFixtures(),true);
         path->PlanJunctionSites(ground,rules.PathFixtures(),settings.stages);
         if (joint) {
             path->PlanWaterExits(ground,wet,rules,settings.stages);
@@ -1114,7 +1130,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     }
     if (settings.straightRamps.empty())
         plan=PlanRamps(ground,contours,rules,settings.connectivity,settings.slopes,settings.seed,rampReserve,wet,
-            std::move(plan.ramps),density.Trails()>0,&pathBridges,bankSeats);
+            std::move(plan.ramps),density.Trails()>0,&pathBridges,bankSeats,
+            design ? std::span<const Point>(design->sketch.ramps) : std::span<const Point>{});
     if (snapshots && !plan.ramps.empty())
         SaveRamps(settings.stages/"planned-ramps.txt",{plan.ramps.begin(),plan.ramps.end()});
     if (!settings.rampMoves.empty()) ReadRampMoves(settings.rampMoves,ground.Extent(),contours,plan.ramps);

@@ -305,7 +305,7 @@ void LoadWaterfalls(std::vector<JunctionShape>& shapes,const std::array<TileSet,
             if (size!=at(i==1 ? 1 : 2,depth) || parts[i].size()!=static_cast<std::size_t>(size.x*size.y))
                 throw std::runtime_error("incomplete waterfall template");
         }
-        for (int width=4; width<=22; ++width) {
+        for (int width=MinimumDropChannel+2; width<=MaximumDropChannel+2; ++width) {
             JunctionShape shape{drop,width,depth,{},{}};
             const auto add=[&](int slot,int u) {
                 for (const auto& frame : parts[slot]) {

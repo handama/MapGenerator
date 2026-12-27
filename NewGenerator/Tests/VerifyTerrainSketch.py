@@ -1,0 +1,150 @@
+"""Check freely drawn water contacts, a clicked ramp and open roads on temperate YRMs."""
+from collections import Counter
+import subprocess
+import xml.etree.ElementTree as ET
+
+import VerifyTerrainSvg as svg
+from VerifyBoundaryFill import state
+from VerifyDryCliffs import require
+from VerifyFinishing import rows
+from VerifyJunctions import verify_dividers
+
+
+PLATEAU = '<path data-type="land" data-level="1" d="M55 30L240 30L240 115L55 115Z"/>'
+UPPER = '<path data-type="water" data-level="1" d="M120 58L165 52L184 73L178 113L160 124L142 118L120 96Z"/>'
+LOWER = '<path data-type="water" data-level="0" d="M200 151L175 180L124 168L132 127L148 109L162 105L183 113Z"/>'
+RAMP = '<circle data-type="ramp" data-x="{}" data-y="{}"/>'
+HIGHWAY = '<polyline data-type="highway" points="48,32 237,221"/>'
+BRANCH = '<polyline data-type="trail" points="56,208 140,124"/>'
+CROSS = '<polyline data-type="trail" points="56,208 235,29"/>'
+
+
+def drawing(args, name, *shapes):
+    path = args.out / (name + '.terrain.svg')
+    path.write_text('\n'.join(['<svg xmlns="http://www.w3.org/2000/svg" data-terrain-version="1" '
+                               'data-width="160" data-height="124" data-players="4" viewBox="0 0 320 248">',
+                               *shapes, '</svg>']), encoding='utf-8')
+    return path
+
+
+def verify_ramp(case, target):
+    d = case / 'stages'
+    seats = (d / 'confirmed-ramps.txt').read_text(encoding='ascii').splitlines()[1:]
+    require(len(seats) == 1, f'{case}: expected exactly one ramp')
+    hx, hy, lx, ly = map(int, seats[0].split()[-4:])
+    require(max(abs(hx + lx - 2 * target[0]), abs(hy + ly - 2 * target[1])) <= 6,
+            f'{case}: landing moved away from {target}')
+    held = {svg.point(r) for r in rows(d, 'confirmed-fixtures') if r['kind'] == 'ramp' and r['role'] == 'body'}
+    stamps = state(d / 'ramp-stamps.state')
+    cells = svg.decoded(case / 'map.yrm')
+    require(held and all(stamps[p][0] and stamps[p][:3] == cells[p][:3] for p in held),
+            f'{case}: lost native ramp cells')
+    print(f'PASS {case} ramp {target}, {len(held)} confirmed cells in YRM')
+
+
+def contacts(args):
+    # Both pools have oblique boundaries. The source contains neither a
+    # waterfall mark nor an island. Only the generated details may vary.
+    target = (103, 173)
+    design = drawing(args, 'contact', PLATEAU, UPPER, LOWER, RAMP.format(*target))
+    snapshots, islands, outlets = [], [], []
+    for seed in (101, 202):
+        case = svg.generate(args, f'contact-{seed}', design, '--hills', '0', '--connectivity', '35', seed=seed)
+        d = case / 'stages'
+        svg.verify_case(args, case, None, None)
+        svg.verify_junctions(d, args.ini, args.read, {'fall': 2, 'transition': 2}, tiles=args.tiles)
+        verify_dividers(d, 1)
+        verify_ramp(case, target)
+        contacts = rows(d, 'svg-water-contacts')
+        require({r['phase'] for r in contacts} == {'drawn', 'joined'}, f'{case}: missing contact geometry')
+        snapshots.append(contacts)
+        islands.append((d / 'waterfall-islands.txt').read_bytes())
+        outlets.append(svg.lips(case / 'map.plan.svg'))
+    require(snapshots[0] == snapshots[1], 'the seed changed the two input basins or their shared opening')
+    require(islands[0] != islands[1] and outlets[0] != outlets[1], 'no divider or outlet variation')
+    print('PASS two unmarked pools, identical contact, different islands and outlets')
+
+
+def verify_roads(case, arms):
+    d = case / 'stages'
+    svg.verify_mouths(case, int(bool(arms)))
+    require(len(rows(d, 'confirmed-path-mouths')) == arms, f'{case}: expected {arms} mixed arms')
+    sections = {r['section']: r['kind'] for r in rows(d, 'confirmed-path-sections')}
+    native, actual = rows(d, 'native-path'), rows(d, 'readback-path')
+
+    def pieces(records):
+        return Counter((r['section'], r['tile'], r['origin-x'], r['origin-y']) for r in records)
+
+    require(set(sections.values()) == {'highway', 'trail'} and pieces(native) == pieces(actual),
+            f'{case}: missing road or changed native piece')
+    for key in sections:
+        route = [r for r in actual if r['section'] == key]
+        require(route and all((a['exit-x2'], a['exit-y2']) == (b['entry-x2'], b['entry-y2'])
+                              for a, b in zip(route, route[1:])), f'{case}: gap in section {key}')
+        if not arms:
+            headings = {(int(r['exit-x2']) - int(r['entry-x2']), int(r['exit-y2']) - int(r['entry-y2']))
+                        for r in route}
+            require(len(headings) > 1, f'{case}: flattened {sections[key]} curve')
+    print(f'PASS {case} {arms} junction arms and {len(actual)} road pieces in YRM')
+
+
+def verify_lower_lake(d):
+    # At seed 202 the wet bank returned close to its start. Projecting a
+    # junction onto that bend removed almost all of the downstream pool.
+    # Allow shore adjustments while checking the core and footprint.
+    core = (158, 208)
+    basins = []
+    for phase in ('planned', 'confirmed', 'paved'):
+        water = {svg.point(r): r['region'] for r in rows(d, phase + '-water')}
+        require(core in water, f'{d}: {phase} dropped the center of the lower lake')
+        basin = {p for p, region in water.items() if region == water[core]}
+        basins.append(basin)
+        require(4 * len(basin & basins[0]) >= 3 * len(basins[0]),
+                f'{d}: {phase} cut across the returning bank of the lower lake')
+    print(f'PASS {d} lower lake in plan, confirmed and paved: {list(map(len, basins))}')
+
+
+def run(args):
+    args.out.mkdir(parents=True)
+    args.read = svg.native_catalog(args.ini, args.tiles)
+    args.frames = svg.native_water_frames(args.ini, args.tiles)[-1](with_paths=True)
+    contacts(args)
+    target = (130, 146)
+    request = drawing(args, 'ramp', PLATEAU, RAMP.format(*target))
+    case = svg.generate(args, 'ramp', request, '--slopes', '0', '--connectivity', '0', '--hills', '0')
+    svg.verify_case(args, case, None, None, roads=False)
+    verify_ramp(case, target)
+    curves = ('<polyline data-type="highway" points="48,120 106,81 162,70 213,112 267,165"/>',
+              '<polyline data-type="trail" points="48,164 98,137 149,129 216,169 250,205"/>')
+    for name, arms, shapes in [('curves', 0, curves), ('tee', 3, (HIGHWAY, BRANCH)),
+                               ('tee-reversed', 3, (BRANCH, HIGHWAY)), ('cross', 4, (HIGHWAY, CROSS))]:
+        case = svg.generate(args, name, drawing(args, name, *shapes), '--hills', '0')
+        svg.verify_case(args, case, None, None, boundaries=False)
+        verify_roads(case, arms)
+        previous = case / 'design.terrain.svg'
+        again = case / 'reloaded.terrain.svg'
+        subprocess.run([args.cli, '--design', previous, '--regions-only', '--export-design', again], check=True)
+        lines = ET.parse(again).findall('{*}polyline')
+        require(len(lines) == len(shapes) and previous.read_bytes() == again.read_bytes(),
+                f'{case}: road guide export is not stable')
+    for seed in (101, 202):
+        # The sampled trail turned one cell just before the crossing. Its
+        # former detached route passed the terrain audit but missed the road.
+        case = svg.generate(args, f'valley-{seed}', svg.EXAMPLES / 'valley.terrain.svg',
+                            '--connectivity', '35', '--slopes', '50', '--hills', '0', '--ore', '40', seed=seed)
+        d = case / 'stages'
+        svg.verify_case(args, case, None, None)
+        svg.verify_junctions(d, args.ini, args.read, {'fall': 2, 'transition': 2}, tiles=args.tiles)
+        verify_dividers(d, 1)
+        verify_ramp(case, (103, 223))
+        verify_roads(case, 4)
+        drawn = rows(d, 'requested-path-guide')
+        highway, trail = ({svg.point(r) for r in drawn if r['section'] == key} for key in ('0', '1'))
+        junctions = {svg.point(r) for r in rows(d, 'confirmed-path-nodes') if r['kind'] == 'junction'}
+        require(junctions == highway & trail == {(231, 179)}, 'native crossing moved away from the drawing')
+        verify_lower_lake(d)
+    print(f'PASS terrain sketch regression at {args.out}')
+
+
+if __name__ == '__main__':
+    run(svg.argument_parser(__doc__).parse_args())
