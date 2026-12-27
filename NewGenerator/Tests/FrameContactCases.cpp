@@ -117,7 +117,7 @@ void Vertex(int side,int offset,bool gap,bool paired)
 
 // The hidden skirt of a shelf can connect two lobes for the outline
 // while leaving a gap exactly at the edge of the playable diamond.
-void Skirt(int turn,int offset,int length,int condition,bool paired)
+void Skirt(int turn,int offset,int length,int condition,bool paired,int setback=0,int lip=8)
 {
     HeightField map(120,104);
     if (paired) {
@@ -138,14 +138,12 @@ void Skirt(int turn,int offset,int length,int condition,bool paired)
     for (int j=-length-9;j<=length+9;++j) {
         const auto q=center+Point{t.x*j,t.y*j};
         const bool mouth=std::abs(j)<=length;
-        if (condition!=1 || !mouth) {
-            image(high,q-a-b);
-            image(high,q-b);
-        }
-        for (int k=0;k<MinimumPlateauSection+2;++k) {
-            const auto p=q+Point{(a.x+b.x)*(k/2),(a.y+b.y)*(k/2)}+(k%2 ? a : Point{});
-            if (!mouth || (condition==2 && k<2)) image(high,p);
-            if (mouth && k<MinimumPlateauSection) image(required,p);
+        for (int k=-setback-2;k<MinimumPlateauSection+2;++k) {
+            const int steps=(k-(k&1))/2;
+            const auto p=q+Point{(a.x+b.x)*steps,(a.y+b.y)*steps}+((k&1) ? a : Point{});
+            if ((mouth && ((condition!=1 && k < -setback) || (condition==2 && k<2))) ||
+                (!mouth && (j>length || k<lip))) image(high,p);
+            if (mouth && k>=-setback && k<MinimumPlateauSection) image(required,p);
         }
     }
     if (condition==3) blocked.insert(paired ? map.symmetry.Map(center+a) : center+a);
@@ -177,6 +175,14 @@ int main()
             catch (const std::exception& e) {
                 if (++wrong<=4) std::cout<<"FAIL skirt "<<angle<<" "<<offset<<" "<<width
                     <<" "<<condition<<" "<<paired<<" "<<e.what()<<"\n";
+            }
+        }
+    for (int side=0;side<4;++side) for (int half:{1,4,9}) for (int setback:{2,4})
+        for (int lip:{2,4,8}) for (int condition=0;condition<4;++condition) for (bool paired:{false,true}) {
+            try { Skirt(side,5,half,condition,paired,setback,lip); ++skirts; }
+            catch (const std::exception& e) {
+                if (++wrong<=4) std::cout<<"FAIL recessed frame "<<side<<" "<<setback<<" "<<lip<<" "
+                    <<condition<<" "<<paired<<" "<<e.what()<<'\n';
             }
         }
     std::cout<<"skirt variants "<<skirts<<" passed, "<<wrong<<" failed\n";

@@ -1,0 +1,29 @@
+"""Check compact water bodies, registered shores, projected ramps and protected landing planes."""
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+
+from VerifyPathCurves import instrumented_cli
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    src = Path(__file__).resolve().parents[1]
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--ini', type=Path, default=src.parent / '相关INI/temperatmd.ini')
+    parser.add_argument('--tiles', type=Path, default=src.parents[1] / 'Release/MapGenerator-master/Tile资源/温和')
+    args = parser.parse_args()
+    cli = src.parent / 'Release/NewGenerator/Win32/Release/NewGeneratorCli.exe'
+    for case, unit, catalog in (
+            ('CompactPool', 'HeightField', False),
+            ('ValleyFront', 'HeightField', False),
+            ('ChannelShelf', None, False),
+            ('ProjectedRamp', 'RampPlan', True),
+            ('LandingPlane', 'ContourSolver', True)):
+        source = (src / 'Tests' / f'{case}Cases.cpp').read_text(encoding='utf-8-sig')
+        # When the fixture includes a private implementation, omit its production object.
+        replace = {Path(unit + '.cpp'): ''} if unit else None
+        test = instrumented_cli(args.out / case, cli, 'Main.cpp', source, replacements=replace)
+        subprocess.run([test, args.ini, args.tiles] if catalog else [test], check=True)
+    subprocess.run([sys.executable, '-B', src / 'Tests/VerifyFrameFragments.py'], check=True)

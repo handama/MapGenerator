@@ -2340,7 +2340,10 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
     };
     std::unordered_map<Site,Survey,decltype(hash)> sites;
     const auto check=[&](const PlannedRamp& ramp) {
-        if (!RampWalkInsideLocalSize(ground,ramp)) return Support::Outside;
+        // The cut transports the wall. A landing presently on the low
+        // side can leave LocalSize when the new top is four levels up.
+        // Project every tread and both landings at their native levels.
+        if (!RampWalkLength(ground,ramp)) return Support::Outside;
         if (!VisitRampFootprint(ground,ramp,[&](Point at) {
             const auto i=ground.Index(at);
             return (wet.empty() || !wet[i]) && !claims.occupied[i];

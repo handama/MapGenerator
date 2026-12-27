@@ -91,43 +91,59 @@ inline std::vector<Point> PlayableFrameSkirts(const MapDomain& map,const auto& h
         while (live(p-a-b)) p=p-a-b;
         if (live(p-a)) p=p-a;
         while (live(p-t)) p=p-t;
-        bool shoulder=false,gap=false;
-        std::vector<Point> fill;
+        // Both alternating diagonals must carry the same visible lip.
+        // The uninterrupted outer strip may be several rows back, as
+        // the projection of the high side is farther from the frame.
+        const auto cell=[&](Point q,int depth) {
+            const int odd=depth%2!=0;
+            const int rows=(depth-odd)/2;
+            return q+Point{(a.x+b.x)*rows,(a.y+b.y)*rows}+(odd ? a : Point{});
+        };
+        std::vector<Point> span;
         for (;live(p);p=p+t) {
-            // Two adjacent diagonals visit both parities of the frame.
-            if (!high(p-a-b) || !high(p-b)) {
-                shoulder=false;
-                gap=false;
-                fill.clear();
-                continue;
-            }
-            bool full=true;
-            auto q=p;
-            for (int depth=0;depth<MinimumPlateauSection;++depth) {
-                if (!high(q)) {
-                    full=false;
-                    if (shoulder) fill.push_back(q);
-                    gap|=depth<2;
-                }
-                q=q+(depth%2 ? b : a);
-            }
-            if (!full) continue;
-            if (shoulder && gap) {
-                const auto size=added.size();
-                bool fits=true;
-                for (auto at:fill) {
-                    for (int i=0;i<action.order;++i) {
-                        const auto image=action.Map(at,i);
-                        if (high(image)) continue;
-                        if (!support(image)) {fits=false; break;}
-                        added.push_back(image);
+            const bool shoulder=high(p) && high(p+a);
+            if (!span.empty()) span.push_back(p);
+            if (!shoulder) continue;
+            if (span.size()>2) {
+                // Keep the two shoulders connected through their own
+                // existing strip. Never bridge independent shelves, even
+                // where their hidden portions approach within one cell.
+                for (int top=-2; ;top-=2) {
+                    if (std::ranges::any_of(span,[&](Point q){return !map.Contains(cell(q,top));})) break;
+                    const auto strip=[&](Point q){return high(cell(q,top)) && high(cell(q,top+1));};
+                    if (!strip(span.front()) || !strip(span.back())) break;
+                    if (!std::ranges::all_of(span,strip)) continue;
+                    // Carry the whole section to full-width shoulders
+                    // where they exist. A one-cell join can be cut apart
+                    // again by the mandatory width of a native cliff.
+                    const auto anchor=[&](Point p,Point step) {
+                        for (auto edge=p;live(edge) && strip(edge);edge=edge+step) {
+                            int depth=top+2;
+                            while (depth<MinimumPlateauSection && high(cell(edge,depth))) ++depth;
+                            if (depth==MinimumPlateauSection) return edge;
+                        }
+                        return p;
+                    };
+                    const auto begin=anchor(span.front(),b-a),end=anchor(span.back(),a-b);
+                    const auto size=added.size();
+                    bool fits=true;
+                    for (auto q=begin+t;q!=end && fits;q=q+t) {
+                        for (int depth=top+2;depth<MinimumPlateauSection && fits;++depth) {
+                            const auto at=cell(q,depth);
+                            if (high(at)) continue;
+                            for (int i=0;i<action.order;++i) {
+                                const auto image=action.Map(at,i);
+                                if (high(image)) continue;
+                                if (!support(image)) {fits=false; break;}
+                                added.push_back(image);
+                            }
+                        }
                     }
-                    if (!fits) {added.resize(size);break;}
+                    if (!fits) added.resize(size);
+                    break;
                 }
             }
-            shoulder=true;
-            gap=false;
-            fill.clear();
+            span.assign(1,p);
         }
     }
     return added;

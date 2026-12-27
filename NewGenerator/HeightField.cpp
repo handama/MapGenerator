@@ -658,7 +658,13 @@ public:
             // A channel can carry the quota longitudinally. Rank by
             // common inscribed radius first, then by the stroke score.
             // The requested equivalent disk need not fit across it.
-            const int minimum=SupportWidth()/2;
+            // At the minimum area a disk can have many cells but no
+            // complete square section. Rank a whole supported core as a
+            // single level set before distributing the remaining cells.
+            const int narrow=std::max(SupportWidth(),int(std::sqrt(MinimumConnectedRegionArea)));
+            const int wide=(MinimumConnectedRegionArea+narrow-1)/narrow;
+            const bool core=quota<=action.order*(wide+1)*(wide+1);
+            const int minimum=core ? wide/2 : SupportWidth()/2;
             std::pair<int,double> best{minimum-1,0.};
             for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
                 const Point p{x,y};
@@ -680,11 +686,23 @@ public:
                     const Point p{x,y};
                     if (!Has(support,p)) continue;
                     int d=columns_*columns_+rows_*rows_;
+                    bool nucleus=false;
                     for (int k=0;k<action.order;++k) {
                         const auto q=projected(focus,k)-p;
                         d=std::min(d,q.x*q.x+q.y*q.y);
+                        if (!core || std::max(std::abs(q.x),std::abs(q.y))>wide/2) continue;
+                        if (action.Exact()) {
+                            // Rotate the half-cell bias with the pool.
+                            const auto v=projected(p,(action.order-k)%action.order)-focus;
+                            nucleus|=std::abs(v.x)<=narrow/2 && v.y>=-wide/2 && v.y<(wide+1)/2;
+                        } else {
+                            // Match the rounded support used by oblique turns.
+                            const int r=SupportWidth()/2;
+                            const int dx=std::max(0,std::abs(q.x)-1),dy=std::max(0,std::abs(q.y)-1);
+                            nucleus|=dx*dx+dy*dy<=r*r;
+                        }
                     }
-                    scores[Index(p)]=-d+.25*std::tanh(scores[Index(p)]/1.e7);
+                    scores[Index(p)]=nucleus ? 1. : -d+.25*std::tanh(scores[Index(p)]/1.e7);
                     if (map.Contains(p+origin)) ranked.push_back(scores[Index(p)]);
                 }
             }
@@ -2569,7 +2587,8 @@ int PlanUpland(FreeComposition& art,HeightField& map,std::uint32_t seed,int dens
         // A wholly wet bottom has only the lake witness. Demanding
         // a second dry rim here would also demand ramps into water.
         const auto id=int(action.fronts.size());
-        action.fronts.push_back({center,center,id,4*tier,action.order,false,0,action.order,-1,enclosing});
+        const int period=action.riverOrder && Covers(shore,center) ? action.riverOrder : action.order;
+        action.fronts.push_back({center,center,id,4*tier,action.order,false,0,period,-1,enclosing});
         enclosing=id;
     }
     art.descentLevels=depth;
@@ -2579,6 +2598,35 @@ int PlanUpland(FreeComposition& art,HeightField& map,std::uint32_t seed,int dens
 
 int PlanUpperBanks(FreeComposition& art,HeightField& map,
     const ContactPlanner::Spans& valley,const ContactPlanner& contacts,std::vector<RegionGuide>& regions);
+
+void RegisterValleyFronts(HeightField& map,const std::vector<Contour>& cuts,bool divided)
+{
+    auto& group=map.symmetry;
+    const auto first=int(group.fronts.size());
+    // Open walls have no face slot. Resolve both ends of the
+    // permutation in the compact sequence of actual closed cuts.
+    std::vector<const Contour*> closed;
+    for (const auto& rim:cuts)
+        if (std::ranges::all_of(rim.Edges(),[&](auto e){return e.InMap(map);})) closed.push_back(&rim);
+    for (int i=0;i<int(closed.size());++i) {
+        const auto p=RoomCentre(MapInterior(map,{*closed[i]}),group.center,MinimumPlateauSection);
+        if (!p) throw std::runtime_error("missing valley interior");
+        // An island left inside the low cut is an upper face.
+        const bool hill=TwiceDirectedArea(closed[i]->Edges())<0;
+        int next=first+i;
+        // A connected floor can leave several distinct islands. The
+        // floor's divider flag describes the low side alone.
+        if (hill || (divided && !group.Reflection())) {
+            const auto target=group.Map(*p);
+            const auto peer=std::ranges::find_if(closed,[&](const auto* rim) {
+                return (TwiceDirectedArea(rim->Edges())<0)==hill && Covers(std::span(rim,1),target);
+            });
+            if (peer==closed.end()) throw std::runtime_error("unpaired valley tip");
+            next=first+int(peer-closed.begin());
+        }
+        group.fronts.push_back({*p,*p,next,0,next!=first+i ? 1 : group.order,hill,0,group.order});
+    }
+}
 
 // The valley, its water bodies and the inner rock are different faces.
 // A gap in the water does not raise the floor. Only disjoint low cuts
@@ -2612,24 +2660,7 @@ int PlanValleyRelief(FreeComposition& art,HeightField& map,const ContactPlanner:
         // same ownership, frontage and approach survey as a wet gorge.
         PlanUpperBanks(art,map,MapInterior(map,cuts),contacts,regions);
     } else {
-        const auto first=int(group.fronts.size());
-        for (int i=0;i<int(cuts.size());++i) {
-            // Open walls are paired by their actual exposed arcs.
-            if (std::ranges::any_of(cuts[i].Edges(),[&](auto e){return !e.InMap(map);})) continue;
-            const auto p=RoomCentre(MapInterior(map,{cuts[i]}),group.center,MinimumPlateauSection);
-            if (!p) throw std::runtime_error("missing valley interior");
-            const bool paired=valley.divided && !group.Reflection();
-            int next=first+i;
-            if (paired) {
-                const auto target=group.Map(*p);
-                const auto peer=std::ranges::find_if(cuts,[&](const auto& rim) {
-                    return Covers(std::span(&rim,1),target);
-                });
-                if (peer==cuts.end()) throw std::runtime_error("unpaired valley tip");
-                next=first+int(peer-cuts.begin());
-            }
-            group.fronts.push_back({*p,*p,next,0,paired ? 1 : group.order,false,0,group.order});
-        }
+        RegisterValleyFronts(map,cuts,valley.divided);
         auto upper=CombineRegionRims(MapRims(map),cuts,RimOperation::Subtract);
         if ((art.drainage==InlandWater::Parallel || art.wet==FreeComposition::Through ||
             art.wet==FreeComposition::Fork) && art.shoreContact && contacts.coast) {
@@ -3109,7 +3140,12 @@ int FreeComposition::GrowRanges(HeightField& map,int density,std::uint32_t seed,
                 const auto at=RoomCentre(MapInterior(map,{rim}),action.center,1);
                 if (!at) throw std::runtime_error("empty common cut");
                 const int id=int(action.fronts.size());
-                action.fronts.push_back({*at,*at,id,0,action.order,false,0,action.order});
+                // A common cut around a central basin follows the actual
+                // exchange of its banks. Several adjacent home sectors
+                // can descend to the same arm of the lower floor.
+                const int period=action.riverOrder && banks.Contains(action.center) &&
+                    Covers(std::span(&rim,1),action.center) ? action.riverOrder : action.order;
+                action.fronts.push_back({*at,*at,id,0,action.order,false,0,period});
             }
             const auto frameId=regions.size();
             regions.push_back({0,4,std::move(rims)});

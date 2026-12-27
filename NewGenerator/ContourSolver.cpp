@@ -923,6 +923,15 @@ struct CurvePavingWork {
             if (domain.Contains(end.at)) requirements.insert_or_assign(domain.Index(end.at),end.level);
         return requirements;
     }();
+    // The path can use a single lane of a fixed landing. Its other
+    // lanes must keep the same walkable plane when a boundary meets
+    // the socket. The road itself is free to occupy that surface.
+    void RequireLandingPlanes() {
+        const auto& planes=domain.fixtures.All().landings;
+        landingRequirements.reserve(planes.size()+landingRequirements.size());
+        for (auto [at,level]:planes.Cells())
+            if (domain.Contains(at)) landingRequirements.emplace(domain.Index(at),level);
+    }
     // A negative index only. RequiresFrame and Blocks still resolve
     // every declared contact against the current port and live owners.
     // ReserveNativeContacts can add declarations, so build this only
@@ -6693,6 +6702,7 @@ static std::vector<BoundaryPlacement> SolveNativeBoundaries(const MapDomain& gro
     ApproachOrder approaches(order.size());
     OrderJunctionApproaches(contours,draft.junctions,approaches);
     CurvePavingWork work{ground,rules,draft,owners,result,joinedWindows,projectedArcs,cornerMerges,{},connections};
+    work.RequireLandingPlanes();
     if (!stages.empty()) { work.frozenDir=stages/"frozen-window"; work.stagesDir=stages; }
     std::vector<FixedPortSeats> fixedPortSeats;
     for (const auto id : order) if (!keys[id].empty()) {

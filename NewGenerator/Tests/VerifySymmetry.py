@@ -13,7 +13,7 @@ import math
 from pathlib import Path
 
 from VerifyBoundaryFill import edge_vertices
-from VerifyDryCliffs import require
+from VerifyDryCliffs import inside_local_size, local_bounds, require
 from VerifyFinishing import point, rows, verify_pipeline
 from VerifyLakeIslands import interior
 from VerifyWater import DIRECTIONS, contours
@@ -143,6 +143,8 @@ class Action:
         ini = configparser.ConfigParser(interpolation=None)
         ini.read(d.parent/'map.yrm', encoding='utf-8-sig')
         _, _, self.width, self.height = map(int, ini['Map']['Size'].split(','))
+        self.frame_fragments = {}
+        self.playable = local_bounds(d.parent)
         if self.frame_order:
             require(self.kind == 'rotate' and self.frame_order >= 2 and
                     self.frame_order == math.gcd(self.n, 4 if self.width == self.height else 2),
@@ -176,7 +178,37 @@ class Action:
             require(i == first, f'{name}: wrong order at {first}')
 
 
-def regions(action, data, label, water=None):
+def exterior_fragments(action, data, mapping, parts, attached):
+    """Unmatched subdivisions of one joined face beyond both playable planes."""
+    # Keep the actual cycles, including any balanced exterior cuts. Only
+    # the tails entering those cycles can be extra frame subdivisions.
+    core = set(mapping)
+    while True:
+        image = {mapping[i] for i in core}
+        if image == core:
+            break
+        require(image <= core, 'missing physical or logical peer')
+        core = image
+    extra = set(mapping)-core
+    if not extra:
+        return extra
+    joined = {i for face, arcs in parts.items() if face in core and arcs & core for i in arcs}
+    for i in sorted(extra):
+        closed, z, edges = data[i]
+        require(i >= 0 and not closed and i in joined and i not in attached,
+                f'unpaired structural cliff {i}')
+        for u, v in (edge_vertices(edges[0])[0], edge_vertices(edges[-1])[1]):
+            require(any(not action.contains((x,y)) for x in (u-1,u) for y in (v-1,v)),
+                    f'unpaired interior endpoint on {i}')
+        for x,y,d in edges:
+            dx,dy = DIRECTIONS[d]
+            for p, level in (((x,y),z+4), ((x+dx,y+dy),z)):
+                require(not inside_local_size(p,level,0,action.playable),
+                        f'unpaired playable cliff {i} at {p}')
+    return extra
+
+
+def regions(action, data, label, water=None, *, parts=None, attached=()):
     """Match owners by occupied interior, without relying on contour numbering."""
     areas, ports, kinds = {}, {}, defaultdict(list)
     for i, (closed, level, edges) in data.items():
@@ -281,6 +313,11 @@ def regions(action, data, label, water=None):
                     j = min(indices,key=lambda k: math.dist(target,centre(areas[k])))
                 cover.append(fraction)
             mapping[i] = j
+    if parts is not None and label.endswith('_cliff'):
+        extra = exterior_fragments(action, data, mapping, parts, attached)
+        action.frame_fragments[label] = extra
+        for i in extra:
+            del mapping[i]
     action.permutation(mapping, label)
     # An incidental dry hollow ends in its own parent shelf. Check
     # that exact parent at all three stages. A child, island or a new
@@ -487,10 +524,17 @@ def boundary_stages(d, action, report):
             if kind == 'shore' and len(action.basins) > 1:
                 stage = 'planned' if name == 'source' else name
                 wet = {(int(r['x']), int(r['y'])): int(r['region']) for r in rows(d, stage+'-water')}
-            mapping, cover, error = regions(action, {**curves, **logical}, key, wet)
+            attached = set()
+            if kind == 'cliff' and name != 'source':
+                attached = {int(r['curve']) for r in rows(d, name+'-curve-ends')
+                            if r['family']=='boundary' and r['status']!='edge'}
+            mapping, cover, error = regions(action, {**curves, **logical}, key, wet,
+                                            parts=parts, attached=attached)
             action.stream_parts = contact_rings
             report[key] = dict(curves=len(curves), min_overlap=round(cover, 5) if cover is not None else None,
                                max_port_gap=round(error, 3))
+            if action.frame_fragments.get(key):
+                report[key]['outside_subdivisions'] = sorted(action.frame_fragments[key])
             if name == 'confirmed':
                 offset = n if kind == 'shore' else 0
                 confirmed.update({i+offset if i >= 0 else i:j+offset if j >= 0 else j for i,j in mapping.items()})
@@ -503,13 +547,17 @@ def boundary_stages(d, action, report):
             action.parts = parts
         if name in ('confirmed', 'paved'):
             mapping = confirmed if name == 'confirmed' else owners
+            outside = action.frame_fragments[name+'_cliff']
             for i, arcs in parts.items():
-                require({mapping[j] for j in arcs} == parts.get(mapping[i]),
+                require(mapping[i] in parts and
+                        {mapping[j] for j in arcs-outside} == parts[mapping[i]]-outside,
                         f'{name}: changed incident curves of joined face {i}')
                 if name == 'paved' and i in action.ramp_order:
                     for j in arcs:
                         if j < n:
                             action.ramp_order[j] = action.ramp_order[i]
+    require(action.frame_fragments['confirmed_cliff'] == action.frame_fragments['paved_cliff'],
+            'paving changed an exterior subdivision into a structural arc')
     require(owners == confirmed, f'paving changed face correspondence: {confirmed} -> {owners}')
     return owners
 
@@ -540,7 +588,7 @@ def interfaces(d, action, owners, paved):
         i,end = int(r['curve']),int(r['end'])
         if r['kind'] == 'junction':
             joins[r['source'],r['part']].add((i,end))
-        elif r['status'] == 'edge':
+        elif r['status'] == 'edge' and i not in action.frame_fragments['paved_cliff']:
             edges = paved[i][2]
             x,y = edge_vertices(edges[-1] if end else edges[0])[end]
             border[i,end] = x-.5,y-.5

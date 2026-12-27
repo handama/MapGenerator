@@ -38,6 +38,9 @@ TRANSPORT_PORTS = {
     1882589419: '3:328,163:338,173:49',
     154328321: '2:105,115:110,115:132',
 }
+# Recessed ledges alter the source contours on this map. Keep a fixed
+# failed span and assert reconnection to its original end from an earlier port.
+FRAME_PORTS = {**TRANSPORT_PORTS, 154328321: '3:321,206:323,217:189'}
 
 
 def command(args, seed):
@@ -106,7 +109,8 @@ def check_selection(folder, seed, manifest):
 
 
 def verify(args, root, seed, negative):
-    ports = CASES[seed][0] if args.legacy_ports else TRANSPORT_PORTS[seed]
+    ports = CASES[seed][0] if args.legacy_ports else (
+        TRANSPORT_PORTS if args.transport_ports else FRAME_PORTS)[seed]
     selector, original_serial = ports.rsplit(':', 1)
     folder = root / str(seed)
     folder.mkdir()
@@ -168,7 +172,9 @@ def main():
     parser.add_argument('--tiles', type=Path, default=ROOT.parent / 'Release/MapGenerator-master/Tile资源/温和')
     parser.add_argument('--fa2-root', type=Path, default=ROOT.parent / 'Release')
     parser.add_argument('--game-root', type=Path)
-    parser.add_argument('--legacy-ports', action='store_true', help='use the pre-transport guide set')
+    archived = parser.add_mutually_exclusive_group()
+    archived.add_argument('--legacy-ports', action='store_true', help='use the pre-transport guide set')
+    archived.add_argument('--transport-ports', action='store_true', help='use the original transport guide set')
     parser.add_argument('--seed', type=int, choices=CASES, action='append')
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
