@@ -701,10 +701,29 @@ void BridgeSpan::ReserveHead(FixedSpace& space,RimEdge bank,const FixedTerrainPi
     space.landings.Add(level,std::move(landing));
 }
 
+// The two diagonal sight lines apply to every lane, including roads.
+// Walking restrictions on susceptible surfaces use separate probes.
+template<class Visit>
+static void VisitLandingViews(const BridgeSpan& span,const MapDomain& domain,const Visit& visit)
+{
+    for (int end : {0,span.Length()}) if (!span.Open(end)) {
+        const auto landing=span.Landing(end);
+        for (int lane=-1; lane<=1; ++lane) {
+            const auto [x,y]=landing.ApronCell(lane);
+            MapGenHills::HasCliffBackAbove(x,y,landing.z,[&](int a,int b,int top) {
+                const Point at{a,b};
+                if (domain.Contains(at)) visit(at,top);
+                return -1;
+            });
+        }
+    }
+}
+
 FixedSpace BridgeSpan::Space(const CliffRules& rules,const MapDomain& domain,const PathSurface& surface,
     const PathFixture* passage) const
 {
     FixedSpace space;
+    VisitLandingViews(*this,domain,[&](Point at,int top) { space.landingViews.emplace_back(at,top); });
     for (int row : {0,Length()}) {
         if (Open(row)) continue;
         if (elevated) {
@@ -1033,17 +1052,9 @@ void PathBridges::Save(const std::filesystem::path& file) const
 template<class Visit>
 static void VisitBridgeView(const BridgeSpan& span,const MapDomain& domain,const Visit& visit)
 {
-    for (int end : {0,span.Length()}) if (!span.Open(end)) {
-        const auto landing=span.Landing(end);
-        for (int lane=-1; lane<=1; ++lane) {
-            const auto [x,y]=landing.ApronCell(lane);
-            MapGenHills::HasCliffBackAbove(x,y,landing.z,[&](int a,int b,int top) {
-                const Point at{a,b};
-                if (domain.Contains(at)) visit(at,top,&FrameCeiling::cliffBack);
-                return -1;
-            });
-        }
-    }
+    VisitLandingViews(span,domain,[&](Point at,int top) {
+        visit(at,top,&FrameCeiling::cliffBack);
+    });
     for (int row=span.DeckFirst(); row<span.DeckPast(); ++row) for (int lane=-1; lane<=1; ++lane) {
         const auto p=span.At(row,lane);
         if (!domain.Contains(p)) continue;

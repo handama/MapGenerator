@@ -142,6 +142,20 @@ struct FixedSpaceProjection {
     // An outside turn spans both contact faces plus the flat apron.
     // Only real surface bodies compete for this optional room.
     static constexpr int TurnReach=2+FlatApronReach;
+    // A moving stop and a moving bank see the same turn at the same
+    // distance. An occupied overlay can share the shore. Its dry
+    // landing and any actual surface frames still need room.
+    static bool CrowdsTurn(const MapDomain& map,Point p,const auto& occupied) {
+        bool hit=false;
+        VisitClearanceVicinity(map,p,[&](Point q){if (!hit && occupied(q)) hit=true;},TurnReach);
+        return hit;
+    }
+    static bool CrowdsTurn(const MapDomain& map,const SocketRoom& room,const FixedSpace& fixed) {
+        if (fixed.body.empty() && fixed.landings.empty()) return false;
+        return std::ranges::any_of(room.flatArms,[&](Point p){
+            return CrowdsTurn(map,p,[&](Point q){return fixed.SurfaceBody(q) || fixed.landings.contains(q);});
+        });
+    }
     Spans TurnOffsets(const MapDomain& map,const FixedSpace& space) const {
         if (space.room.flatArms.empty() || solid.empty()) return {};
         std::set<Point> turns;

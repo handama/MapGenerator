@@ -101,6 +101,14 @@ struct MapSymmetry {
     };
     std::vector<Front> fronts;
     int riverOrder=0; // open banks and their bridge groups
+    // Equal tributaries exchange about the downstream axis. The dry
+    // sectors can still rotate independently of that reflection.
+    Point riverAxis{};
+    bool Reverses(std::size_t waterRegion) const {
+        return Reflection() || (waterRegion && riverAxis!=Point{});
+    }
+    std::pair<double,double> ProjectRim(double x,double y,std::size_t waterRegion,int step) const;
+    Point RimImage(Point p,std::size_t waterRegion,int step) const;
     // A previously chosen crossing splits the incident rim into ordered
     // intervals. Addresses survive edits to ordinary edges before it.
     struct Approach {

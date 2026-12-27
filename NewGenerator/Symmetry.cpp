@@ -92,6 +92,21 @@ Point MapSymmetry::Plot(Point p,int k) const
 
 Point MapSymmetry::Map(Point p,int k) const { return Foundation(p,1,1,k); }
 
+std::pair<double,double> MapSymmetry::ProjectRim(double x,double y,std::size_t waterRegion,int step) const
+{
+    if (!waterRegion || riverAxis==Point{}) return Project(x,y,step);
+    if (!(step%order)) return {x,y};
+    const double a=riverAxis.x,b=riverAxis.y;
+    const double projection=2*((x-center.x)*a+(y-center.y)*b)/(a*a+b*b);
+    return {2*center.x-x+projection*a,2*center.y-y+projection*b};
+}
+
+Point MapSymmetry::RimImage(Point p,std::size_t waterRegion,int step) const
+{
+    const auto [x,y]=ProjectRim(p.x,p.y,waterRegion,step);
+    return {int(std::lround(x)),int(std::lround(y))};
+}
+
 // Project the unrounded travel vector. Oblique turns can be exactly
 // halfway between two playable axes. Both are legal, turning back or
 // crossing the projected approach at right angles is not.
@@ -331,11 +346,13 @@ std::vector<std::size_t> MapSymmetry::RimPeers(std::span<const Contour> rims) co
             })==2;
         const int step=riverOrder && rims[i].waterRegion ? order/riverOrder :
             pair ? order/2 : order/AccessOrder(places[i]);
-        const auto [x,y]=Project(centres[i].x,centres[i].y,step);
+        const auto water=rims[i].waterRegion;
+        const auto reverse=Reverses(water);
+        const auto [x,y]=ProjectRim(centres[i].x,centres[i].y,water,step);
         const auto& source=rims[i].Edges();
         const auto first=source.front().Start(),last=source.back().End();
         const auto gap=[&](Point a,Point b) {
-            const auto [u,v]=Project(a.x-.5,a.y-.5,step);
+            const auto [u,v]=ProjectRim(a.x-.5,a.y-.5,water,step);
             return std::max(std::abs(u-(b.x-.5)),std::abs(v-(b.y-.5)));
         };
         double best=std::numeric_limits<double>::max();
@@ -343,8 +360,8 @@ std::vector<std::size_t> MapSymmetry::RimPeers(std::span<const Contour> rims) co
             if (places[j]!=places[i] || role(i)!=role(j) || rims[j].Edges().empty()) continue;
             const auto& edges=rims[j].Edges();
             const double error=rims[i].closed ? std::hypot(x-centres[j].x,y-centres[j].y) :
-                std::max(gap(Reflection() ? last : first,edges.front().Start()),
-                    gap(Reflection() ? first : last,edges.back().End()));
+                std::max(gap(reverse ? last : first,edges.front().Start()),
+                    gap(reverse ? first : last,edges.back().End()));
             if (error<best) { best=error; nearest[i]=j; }
         }
     }

@@ -178,6 +178,7 @@ struct WaterPlan {
         void EachLeg(const auto& visit) const { visit(first,bend); visit(bend,last); }
     };
     std::vector<BankTurn> bankTurns;
+    int BankOrder(const MapDomain& map) const;
     using BankSurvey=std::function<void(const WaterPlan&,std::span<const BankApproach>)>;
     void SurveyApproaches(const HeightField& map,int highways=0,const BankSurvey& trace={});
     // Components are labelled from the directed dry faces at bridge

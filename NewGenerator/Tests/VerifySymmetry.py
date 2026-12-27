@@ -33,6 +33,23 @@ def rounded(p):
     return tuple(math.floor(v+.5) for v in p)
 
 
+def bank_order(d, order):
+    # Infer the action from the published islands, independently of the
+    # selected decks. A central hub is fixed, relay mouths follow the decks.
+    islands = [r for r in rows(d, 'primary-islands') if not int(r.get('relay-peer', 0))]
+    size = len(islands) // order
+    if not size or order == 1:
+        return order
+    labels = [int(r['link']) for r in islands]
+    moving = size * order
+
+    def same_partition(shift):
+        turned = labels[shift:moving] + labels[:shift] + labels[moving:]
+        return all((a == b) == (c == e) for a,c in zip(labels,turned) for b,e in zip(labels,turned))
+
+    return next(order//k for k in range(1, order+1) if order%k == 0 and same_partition(k*size))
+
+
 class Action:
     def __init__(self, d):
         meta, = rows(d, 'symmetry')
@@ -41,13 +58,24 @@ class Action:
         self.frame_order = 0
         if (d/'composition.tsv').exists():
             self.frame_order = int(rows(d, 'composition')[0].get('frame-order', 0))
-        self.water_order = self.n
+        self.headwaters = ()
+        self.bank_order = bank_order(d, self.n)
+        self.water_order = self.bank_order
         self.shore_ids = set()
         if (d/'composition.tsv').exists():
             plan = rows(d, 'composition')[0]
             if plan.get('topology') in ('single', 'parallel') and plan['water'] in ('through', 'reaches'):
                 self.water_order = int(plan['water-order'])
                 require(self.water_order > 0 and self.n % self.water_order == 0, 'invalid water order')
+            if plan['water'] == 'fork' and not self.mirror:
+                bodies = rows(d, 'water-regions')
+                arms = rows(d, 'river-branches')
+                if len(bodies) == 1 and arms:
+                    trunk = bodies[0]['centreline'].split()
+                    require(len(arms) == 1 and self.n%2 == 0, 'unpaired tributaries')
+                    self.water_order = 2
+                    self.headwaters = tuple(tuple(map(int, s.split(','))) for s in
+                                            (trunk[0], arms[0]['centreline'].split()[0], trunk[-1]))
         self.stream_stride = 1
         self.stream_parts = set()
         if (d/'composition.tsv').exists() and (d/'junction-seams.tsv').exists():
@@ -121,6 +149,14 @@ class Action:
 
     def __call__(self, p, k=1):
         return image(p, self.kind, self.size, self.n, k)
+
+    def shore(self, p, step):
+        if not self.headwaters:
+            return self(p, step)
+        x,y = p
+        a,b = (v - self.size/2 for v in self.headwaters[2])
+        k = ((2*x-self.size)*a + (2*y-self.size)*b) / (a*a+b*b)
+        return self.size-x+k*a, self.size-y+k*b
 
     def contains(self, p):
         x, y = p
@@ -214,10 +250,11 @@ def regions(action, data, label, water=None):
                     step = action.n // action.water_order
                 if action.frame_order and label.endswith('_cliff') and data[i][1] >= 4:
                     step = action.n // action.frame_order
-                ends = tuple(action(p, step) for p in ports[i])
+                turn = action.shore if label.endswith('_shore') else action
+                ends = tuple(turn(p, step) for p in ports[i])
                 if label == 'paved_cliff' and step > 1:
                     action.ramp_order[i] = action.n // step
-                if action.mirror:
+                if action.mirror or (label.endswith('_shore') and action.headwaters):
                     ends = ends[::-1]
                 error, j = min((max(map(gap, ends, ports[j])), j) for j in indices)
                 # Endpoints identify the nearest candidate, not a
@@ -225,6 +262,8 @@ def regions(action, data, label, water=None):
                 errors.append(error)
             else:
                 step = action.stream_stride if i in action.stream_parts else 1
+                if label.endswith('_shore') and action.bank_order < action.n:
+                    step = action.n // action.bank_order
                 votes = Counter(rounded(action(p, step)) for p in areas[i])
                 overlap, j = max((sum(votes[p] for p in votes.keys() & areas[j]), j) for j in indices)
                 fraction = overlap / len(areas[i])
@@ -501,7 +540,7 @@ def interfaces(d, action, owners, paved):
             x,y = edge_vertices(edges[-1] if end else edges[0])[end]
             border[i,end] = x-.5,y-.5
     def exchanged(i,end):
-        return owners[i],end ^ int(action.mirror)
+        return owners[i],end ^ int(action.mirror or (bool(action.headwaters) and i in action.shore_ids))
     sets = Counter(frozenset(v) for v in joins.values())
     require(sets == Counter(frozenset(exchanged(*p) for p in v) for v in joins.values()),
             f'changed junction connectivity: {sets}')
@@ -520,7 +559,18 @@ def interfaces(d, action, owners, paved):
             result[side].append((value,key))
         return {s:[k for _,k in sorted(values)] for s,values in result.items()}
     exterior_count = len(border)
-    if action.water_order < action.n:
+    if action.headwaters:
+        # Identify each physical mouth by the surveyed tributary rather
+        # than the nearest side of the square. Reflection about an oblique
+        # stem can take a frame corner into the middle of another side.
+        mouths = {k:min(range(3), key=lambda j:math.dist(p,action.headwaters[j]))
+                  for k,p in border.items() if k[0] in action.shore_ids}
+        require(Counter((i,k[1]) for k,i in mouths.items()) ==
+                Counter((i,j) for i in range(3) for j in range(2)), 'lost fork mouth')
+        require(all(mouths.get(exchanged(*k)) == (1,0,2)[i] for k,i in mouths.items()),
+                'exchanged downstream and upstream mouths')
+        border = {k:p for k,p in border.items() if k not in mouths}
+    elif action.water_order < action.n:
         # Check both endpoint families and their interleaving under the
         # first common turn. Full-order cliffs still advance one sector below.
         step = action.n // action.water_order
@@ -583,7 +633,8 @@ def territories(d, action, owners, paved):
         require(not seats[action.paved_rims[index]], f'spawn inside terminal hollow {index}')
     for i, home in seats.items():
         peer = owners[i]
-        image = {(k+n//action.n)%n for k in home}
+        order = action.bank_order if i in action.shore_ids else action.n
+        image = {(k+n//order)%n for k in home}
         require(image == seats[peer],
                 f'home on wrong side of {i} -> {peer}, expected {image}, got {seats[peer]}')
     return sum(bool(v) for v in seats.values())
@@ -613,7 +664,7 @@ def water_faces(d, action):
         # image on the board. Water-to-land mismatches on the board count.
         comparable = Counter()
         for p,i in owner.items():
-            q = rounded(action(p, action.n // action.water_order))
+            q = rounded(action.shore(p, action.n // action.water_order))
             if not action.contains(q):
                 continue
             comparable[i] += 1
@@ -785,7 +836,8 @@ def crossings(d, action, owners, paved, add):
                 station = bridge_station(paved[i][2], head, other)
                 add(i, station, head, role, ('bridge', r['node']))
             step = action.n // action.water_order if i in action.shore_ids else 1
-            a,b = (action(p, step) for p in pair(r))
+            turn = action.shore if i in action.shore_ids else action
+            a,b = (turn(p, step) for p in pair(r))
             err = min(min(max(gap(a,p),gap(b,q)), max(gap(a,q),gap(b,p))) for p,q in map(pair,members))
             worst = max(worst,err)
     return dict(groups=len(groups), count=sum(map(len,groups.values())),
@@ -793,7 +845,9 @@ def crossings(d, action, owners, paved, add):
 
 
 def journeys(d, action):
-    n = len(rows(d, 'starting-areas'))
+    seats = rows(d, 'starting-areas')
+    n = len(seats)
+    split = len(rows(d, 'primary-islands')) > 1
     pairs = {(a,b) for a in range(n) for b in range(a+1,n)}
     data = rows(d, 'symmetry-trips')
     times = {(int(r['first']),int(r['last'])): int(r['steps']) for r in data}
@@ -802,7 +856,13 @@ def journeys(d, action):
     for r in data:
         a,b = int(r['first']),int(r['last'])
         peer = int(r['peer-first']),int(r['peer-last'])
-        expected = tuple(sorted((i+n//action.n)%n for i in (a,b)))
+        expected = tuple(sorted((i+n//action.bank_order)%n for i in (a,b)))
+        if split and 'connectivity' in seats[a]:
+            u,v = seats[a],seats[b]
+            rate = int(u['connectivity'])
+            allies = int(u['team']) and u['team'] == v['team']
+            linked = u['island'] == v['island'] or rate >= 80 or (rate > 50 and bool(allies))
+            require((times[a,b] > 0) == linked, f'wrong inter-island journey {r}')
         require(peer == expected and int(r['peer-steps']) == times[peer], f'wrong journey image {r}')
         x,y = times[a,b],times[peer]
         require((x == y == -1) or min(x,y)>0, f'changed player connectivity {r}')
@@ -840,7 +900,8 @@ def verify(case, *, compatible=None):
         require(len(links) <= 1 and all(link[0] == 'ramp' for link in links),
                 f'terminal hollow {rim} became a through route {links}')
         result['terminals'].append((rim, action.paved_rims[parent], len(links)))
-    match = port_action(ports, owners, action.n, action.mirror, opened, compatible=compatible)
+    match = port_action(ports, owners, action.n, action.mirror, opened, compatible=compatible,
+                        reflected_rims=action.shore_ids if action.headwaters else ())
     result['bridges']['peers'] = {ports[i].link[1]:ports[j].link[1] for i,j in match.items()
                                   if ports[i].link[0]=='bridge'}
     result['ports'] = dict(darts=len(match), occupied=len({p.owner for p in ports}),

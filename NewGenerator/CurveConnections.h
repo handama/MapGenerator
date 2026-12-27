@@ -181,6 +181,9 @@ struct FixedSpace {
     // Only the actual clear steps of a fixed walk need the six
     // cliff-back probes. A projected road surface may be immune.
     std::vector<std::pair<Point,int>> treads;
+    // Projected sight limits on bridge landings, including paved lanes.
+    // A cell at or above this height would cover the landing.
+    std::vector<std::pair<Point,int>> landingViews;
     // A crossing requires contact anywhere on the interval. Its
     // station follows the edited curve until the final connection.
     std::vector<CurveCrossing> crossings;
@@ -260,6 +263,7 @@ struct FixedSpace {
         overhead.Include(space.overhead);
         exposed.insert(exposed.end(),space.exposed.begin(),space.exposed.end());
         treads.insert(treads.end(),space.treads.begin(),space.treads.end());
+        landingViews.insert(landingViews.end(),space.landingViews.begin(),space.landingViews.end());
         crossings.insert(crossings.end(),space.crossings.begin(),space.crossings.end());
         faces.Include(space.faces);
         approaches.Include(space.approaches);

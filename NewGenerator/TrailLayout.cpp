@@ -890,7 +890,7 @@ std::vector<PathGraph::WoodSurvey::Group> PathGraph::WoodSurvey::Groups(const Te
         // ordered, non-crossing spans must each map to themselves: an
         // exchange of consecutive decks would invert the order on one
         // bank. A meander need not centre either mouth on the axis.
-        if (action.Reflection() && from!=to && !rims[from].closed && !rims[to].closed
+        if (action.Reverses(rims[from].waterRegion) && from!=to && !rims[from].closed && !rims[to].closed
             && peers.at(from)==to && peers.at(to)==from) {
             groups.push_back({i});
             continue;
@@ -906,7 +906,8 @@ std::vector<PathGraph::WoodSurvey::Group> PathGraph::WoodSurvey::Groups(const Te
             const auto bucket=catalogue.find(role(source,from,to));
             if (bucket==catalogue.end()) break;
             const int turn=k*action.order/turns;
-            const auto a=action.Map(s.At(-1),turn),b=action.Map(s.At(s.Length()+1),turn);
+            const auto a=action.RimImage(s.At(-1),rims[from].waterRegion,turn);
+            const auto b=action.RimImage(s.At(s.Length()+1),rims[to].waterRegion,turn);
             const auto distance=[&](std::size_t j) {
                 const auto& target=candidates[j].bridge;
                 const auto& t=target.span;

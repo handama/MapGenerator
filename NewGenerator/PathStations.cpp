@@ -149,6 +149,66 @@ bool DivideHighReach(const PathCurve& path,const CliffRules& rules,CurveCut cut,
         const auto space=platformSpace(p);
         return !occupied.PlacementConflict(domain,space);
     };
+    if (straightWater && !platforms.empty()) {
+        // Two individually well-centred landings can leave a new cliff
+        // against a low island, with no room for the required descent.
+        // Account for the nine-row shoulder used by FollowPath, its two
+        // optional edge rows, and the abutments at both ends. Only an
+        // actual lower, dry bank competes for this clearance.
+        const Point step=reach[1]-reach[0];
+        std::vector<int> coast(last+2);
+        for (int i=0;i<=last;++i) {
+            coast[i+1]=coast[i];
+            VisitCrossSection(reach[i],step,2*ShoreClearance+1,[&](Point p) {
+                if (!domain.Contains(p)) return;
+                const auto floor=surface(p);
+                if (!floor.waterOwner && floor.level<level) ++coast[i+1];
+            });
+        }
+        const auto pressure=[&](Platform p){return coast[p.b+2]-coast[p.a-1];};
+        const auto nominal=[&](auto pair){return describe(pair.first,pair.second);};
+        if (std::ranges::any_of(platforms,[&](auto pair){return pressure(nominal(pair))>0;})) {
+            // Price the ordered chain once. At a fixed end station the
+            // feasible suffix is independent of earlier shoulders. Keep
+            // the old span count, hard anchors and native length limits.
+            using Cost=std::pair<int,int>;
+            struct State { Cost cost; int previous,shift; };
+            std::vector<std::map<int,State>> chain(platforms.size()+1);
+            chain.front().emplace(0,State{});
+            for (std::size_t k=0;k<platforms.size();++k) {
+                const auto ideal=nominal(platforms[k]);
+                const int width=ideal.b-ideal.a;
+                for (int a=MinSpan;a+width+MinSpan<=last;++a) {
+                    const Platform p{a,a+width};
+                    const int shift=a-ideal.a;
+                    const auto& prior=chain[k];
+                    auto best=prior.end();
+                    for (auto it=prior.lower_bound(a-BridgeSpan::MaximumHighLength);
+                        it!=prior.end() && it->first<=a-MinSpan;++it) {
+                        if (a-it->first<=capacity(it->first,a) &&
+                            (best==prior.end() || it->second.cost<best->second.cost)) best=it;
+                    }
+                    if (best==prior.end() || !clear(p)) continue;
+                    const auto [overlap,loss]=best->second.cost;
+                    chain[k+1].emplace(p.b,State{{overlap+pressure(p),loss+shift*shift},best->first,shift});
+                }
+            }
+            std::optional<std::pair<Cost,int>> choice;
+            for (const auto& [end,state]:chain.back()) if (last-end<=capacity(end,last)) {
+                const auto option=std::pair{state.cost,end};
+                if (!choice || option<*choice) choice=option;
+            }
+            if (choice) {
+                int end=choice->second;
+                for (auto k=platforms.size();k>0;--k) {
+                    const auto& seat=chain[k].at(end);
+                    platforms[k-1].first+=seat.shift;
+                    platforms[k-1].second+=seat.shift;
+                    end=seat.previous;
+                }
+            }
+        }
+    }
     std::vector<Platform> placed;
     // Project the interval along its original straight run. The two
     // bank positions constrain the legal domain, not its midpoint.

@@ -44,7 +44,7 @@ bool AppendApproaches(const MapSymmetry& action,std::span<const Contour> rims,st
 
 // A closed rim may choose its seam anywhere. An open rim may not.
 // Reflection exchanges predecessor and successor on both banks.
-bool Ordered(bool reflect,std::span<const Contour> curves,std::span<const PassagePort> ports)
+bool Ordered(const MapSymmetry& action,std::span<const Contour> curves,std::span<const PassagePort> ports)
 {
     const auto count=ports.size();
     std::vector<std::size_t> order(count);
@@ -54,6 +54,7 @@ bool Ordered(bool reflect,std::span<const Contour> curves,std::span<const Passag
     for (std::size_t begin=0;begin<count;) {
         auto end=begin+1;
         const auto id=ports[order[begin]].contour;
+        const bool reflect=action.Reverses(curves[id].waterRegion);
         while (end<count && ports[order[end]].contour==id) ++end;
         int wraps=0;
         for (auto i=begin;i<end;++i) {
@@ -118,7 +119,7 @@ OrderPrediction PassageOrder::PredictRamps(const MapSymmetry& action,std::span<c
 bool PassageOrder::Contacts(const MapSymmetry& action,std::span<const Contour> rims,
     std::span<const PassagePort> ports)
 {
-    return Ordered(action.Reflection(),rims,ports);
+    return Ordered(action,rims,ports);
 }
 
 bool PassageOrder::Ramps(const MapSymmetry& action,std::span<const Contour> curves,
@@ -127,7 +128,7 @@ bool PassageOrder::Ramps(const MapSymmetry& action,std::span<const Contour> curv
     if (!action.Enabled() || ramps.empty()) return true;
     std::vector<PassagePort> ports;
     return AppendRamps(action,fronts,ramps,ports) && AppendApproaches(action,curves,ports) &&
-        Ordered(action.Reflection(),curves,ports);
+        Ordered(action,curves,ports);
 }
 
 void PassageOrder::BindApproaches(MapSymmetry& action,std::span<const Contour> rims,
@@ -174,7 +175,7 @@ PassageOrder::PassageOrder(const MapSymmetry& action,std::span<const Contour> ri
         if (fronts[i]>=0 && action.fronts[fronts[i]].terminalOf>=0) peers_[i]=rims.size();
     if (!AppendRamps(action,fronts,ramps,ports_) ||
         (domain==Domain::WithRelief && !AppendApproaches(action,rims,ports_)) ||
-        !Ordered(action.Reflection(),rims,ports_))
+        !Ordered(action,rims,ports_))
         throw std::logic_error("unbound approach order before bridge planning");
 }
 
@@ -205,7 +206,7 @@ bool PassageOrder::MatchesInterval(const PassagePort& from,const PassagePort& to
     };
     auto prior=neighbour(from,false);
     for (int i=0;i<turns && prior<ports_.size();++i) prior=ports_[prior].next;
-    return prior==neighbour(to,action_.Reflection() && turns%2);
+    return prior==neighbour(to,action_.Reverses(rims_[from.contour].waterRegion) && turns%2);
 }
 
 // Solve the two ends together. Once an endpoint has an image, its
@@ -239,8 +240,6 @@ bool PassageOrder::Insert(std::span<const Deck> group)
         start=end;
     }
     const auto mate=[&](auto i){return fixed+((i-fixed)^1u);};
-    const auto& left=action_.Reflection() ? after : before;
-    const auto& right=action_.Reflection() ? before : after;
     std::vector<std::size_t> assigned;
     std::vector<bool> used(count);
     const auto bind=[&](auto&& self,std::size_t i,std::size_t j)->bool {
@@ -250,7 +249,9 @@ bool PassageOrder::Insert(std::span<const Deck> group)
         assigned.push_back(i);
         ports[i].next=j;
         used[j]=true;
-        return self(self,mate(i),mate(j)) && self(self,before[i],left[j]) && self(self,after[i],right[j]);
+        const auto reverse=action_.Reverses(rims_[ports[i].contour].waterRegion);
+        return self(self,mate(i),mate(j)) && self(self,before[i],reverse ? after[j] : before[j])
+            && self(self,after[i],reverse ? before[j] : after[j]);
     };
     const auto solve=[&](auto&& self)->bool {
         auto i=fixed;
@@ -277,7 +278,9 @@ bool PassageOrder::Insert(std::span<const Deck> group)
                 const auto& port=ports[at];
                 return rims_[port.contour].Edges().at(port.first).high;
             };
-            const auto target=action_.Map(seat(i),1);
+            const auto water=rims_[ports[i].contour].waterRegion;
+            const auto step=water && action_.riverOrder ? action_.order/action_.riverOrder : 1;
+            const auto target=action_.RimImage(seat(i),water,step);
             std::ranges::stable_sort(images,{},[&](std::size_t j) {
                 const auto d=seat(j)-target;
                 return d.x*d.x+d.y*d.y;

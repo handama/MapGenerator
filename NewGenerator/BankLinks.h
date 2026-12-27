@@ -27,8 +27,8 @@ struct BankSocketRoom {
     }
 };
 
-void PlanMainlandLandings(const HeightField& map,std::span<ContactPlanner::Face> faces,
-    std::vector<RegionSpan>& clearings);
+std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
+    std::span<ContactPlanner::Face> faces,std::vector<RegionSpan>& clearings,std::span<const Point> homes);
 
 // Geographic land and travel connectivity are independent partitions.
 // Each required coast is represented by its largest walkable component.

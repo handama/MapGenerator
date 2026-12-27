@@ -293,15 +293,38 @@ FixtureLayout::Data& FixtureLayout::Write()
     return *data_;
 }
 
-// The first socket is compulsory. The rest of room.upper is a
-// preference because an editable arm may turn out of the sight line.
+// The socket itself is compulsory. A wide arm can turn around a
+// shadow on either shoulder. Check the declared upper corner as a
+// group, without imposing a heading or locking the following curve.
 static SpaceConflict SocketShadow(const FixedSpace& holder,const FixedSpace& receiver)
 {
     if (holder.sockets.empty()) return {};
+    for (auto [q,limit] : receiver.landingViews)
+        if (holder.sockets.contains(q) && holder.tops.Plane(q).value_or(-1)>=limit)
+            return {q,"fixed socket covers a bridge landing"};
+    std::vector<std::pair<Point,int>> shaded;
     for (const auto& [p,z] : receiver.treads) for (auto offset : BackProbes) {
         const auto q=p+offset;
         if (holder.sockets.contains(q) && CastsCliffShadow(z,holder.tops.Plane(q).value_or(-1)))
             return {q,"fixed socket shadows a required tread"};
+        if (CastsCliffShadow(z,holder.room.upper.Plane(q).value_or(-1))) shaded.emplace_back(q,z);
+    }
+    if (shaded.size()>=3) for (const auto& [port,area] : holder.portSpace) {
+        if (!port.side || !holder.body.contains(port.cell)) continue;
+        const auto edge=ApproachEdge(port,1);
+        const auto inward=edge.high-edge.Low();
+        if (!holder.body.contains(port.cell-inward)) continue;
+        const auto top=holder.tops.Plane(edge.high);
+        if (!top) continue;
+        const auto closed=[&](Point q) {
+            return area.contains(q) && holder.room.upper.Meets(q,*top) &&
+                std::ranges::any_of(shaded,[&](const auto& contact) {
+                    return contact.first==q && CastsCliffShadow(contact.second,*top);
+                });
+        };
+        const auto next=ApproachEdge(port,2).high;
+        if (closed(next) && closed(edge.high+inward) && closed(next+inward))
+            return {edge.high,"no upper turn clear of required treads"};
     }
     for (const auto& part : receiver.exposed) for (Point p : part.footprint) {
         MapGenConnections::XY hit;
@@ -904,6 +927,7 @@ void FixedSpace::Clip(MapBounds bounds)
     for (auto& [port,area] : portSpace) std::erase_if(area,outside);
     for (auto& part : exposed) std::erase_if(part.footprint,outside);
     std::erase_if(treads,[&](const auto& step) { return outside(step.first); });
+    std::erase_if(landingViews,[&](const auto& ray) { return outside(ray.first); });
     // Overhead is the full cross section of a span, like a wall or a
     // socket. It describes clearance and never writes a ground frame.
     for (auto* plane : {&landings,&faces,&tops,&approaches,&room.upper,&room.aprons,&room.dryFeet})

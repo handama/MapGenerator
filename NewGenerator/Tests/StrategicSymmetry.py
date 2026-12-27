@@ -18,7 +18,7 @@ class Port:
     point: tuple = ()  # diagnostic only
 
 
-def port_action(ports, owners, order, reflection, open_rims=(), *, compatible=None):
+def port_action(ports, owners, order, reflection, open_rims=(), *, compatible=None, reflected_rims=()):
     """Find one global bijection commuting with pairing and rim traversal.
 
     Choosing an image for one incidence forces the entire component under
@@ -52,7 +52,6 @@ def port_action(ports, owners, order, reflection, open_rims=(), *, compatible=No
                    if compatible is None or compatible(p.link,ports[j].link)]
                for i,p in enumerate(ports)}
     match, used = {}, set()
-    operators = ((prev, following), (following, prev)) if reflection else ((prev, prev), (following, following))
 
     def propagate(i, j):
         added, stack = [], [(i, j)]
@@ -71,7 +70,9 @@ def port_action(ports, owners, order, reflection, open_rims=(), *, compatible=No
                 used.add(dst)
                 added.append(src)
                 stack.append((mate[src], mate[dst]))
-                stack.extend((before[src], after[dst]) for before, after in operators)
+                reverse = reflection or ports[src].owner in reflected_rims
+                stack.append((prev[src], following[dst] if reverse else prev[dst]))
+                stack.append((following[src], prev[dst] if reverse else following[dst]))
         return True, added
 
     def cycles():

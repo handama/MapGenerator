@@ -127,6 +127,7 @@
     <ClInclude Include="BankLinks.h" />
     <ClInclude Include="JunctionPlan.h" />
     <ClInclude Include="HeightField.h" />
+    <ClInclude Include="FrameContacts.h" />
     <ClInclude Include="PathCurve.h" />
     <ClInclude Include="..\MapGenerator\MapGenHighwayGeometry.h" />
     <ClInclude Include="..\MapGenerator\MapGenRoadConnections.h" />

@@ -944,6 +944,9 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
         for (auto p : possible) eligible[domain.Index(p)]=true;
         using Components=std::array<int,Landing::MaxPlayers>;
         std::map<Components,Landing> combinations;
+        // All cores share the geometric orbit. Trips follow the turn
+        // that also preserves the island teams and their permitted links.
+        const int travelStep=formation.order/hydrology.BankOrder(domain);
         for (auto p : possible) {
             Seats seats{};
             Components ids{};
@@ -973,7 +976,7 @@ PlayableMap::AccessCosts PlayableMap::ChooseStarts(const PlayOptions& options,in
             // including slots for which the layout requires no particular group.
             const auto component=[&](int k) { return regions.label[domain.Index(seats[k%formation.order])]; };
             for (int k=0;k<formation.order;++k) for (int j=0;j<k;++j)
-                if ((component(k)==component(j))!=(component(k+1)==component(j+1))) valid=false;
+                if ((component(k)==component(j))!=(component(k+travelStep)==component(j+travelStep))) valid=false;
             if (!valid) continue;
             auto& sites=combinations[ids];
             for (int m=0;m<formation.members;++m) {

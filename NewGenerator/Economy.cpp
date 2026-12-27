@@ -2785,9 +2785,10 @@ void PlayableMap::AuditEconomy(const MapObjects& actual,std::span<const MapCell>
         // Use the same walk graph as the resource audit, after bridge
         // damage and scenery. Only the presence of a trip is categorical.
         // A two-player swap compares an undirected edge with itself.
+        const auto travelStride=players/hydrology.BankOrder(domain);
         auto trips=Open(stages,"symmetry-trips.tsv","first\tlast\tsteps\tpeer-first\tpeer-last\tpeer-steps");
         for (std::size_t a=0;a<players;++a) for (auto b=a+1;b<players;++b) {
-            const auto u=(a+formation.members)%players,v=(b+formation.members)%players;
+            const auto u=(a+travelStride)%players,v=(b+travelStride)%players;
             const int here=distance[a][domain.Index(actual.starts[b].at)];
             const int there=distance[u][domain.Index(actual.starts[v].at)];
             if ((here==NoRoute)!=(there==NoRoute))

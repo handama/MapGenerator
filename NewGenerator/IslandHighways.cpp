@@ -1,4 +1,5 @@
 #include "GroundBridge.h"
+#include "FixedSpaceProjection.h"
 #include "TerrainRules/BoundaryWindows.h"
 #include "TerrainRules/BendRate.h"
 
@@ -458,28 +459,45 @@ bool PathGraph::IslandRoads::Wants(Point at) const
     return int(CoordinateHash(at.x,at.y,seed)%100)<density;
 }
 
-// Project a stop at the end of the full dry run. This remains an
-// alternative until all the other arms of the same crossing fit.
+// All branches of the same crossing use the same stop projection.
+static std::optional<PathEnd> ProjectBankStop(const TerrainPlan& terrain,CliffPort mouth,int level,
+    const FixedSpace& other,const std::set<Point>& clearance,const CliffRules& rules)
+{
+    const auto& profile=CliffRules::Highway();
+    const auto step=GridStep(mouth.facing);
+    const auto section=rules.CrossSection(profile.family,step);
+    const auto free=[&](Point p){return FreeLane(terrain,other,clearance,level,p);};
+    const auto full=[&](Point p) {
+        return std::ranges::all_of(section,[&](Point offset){return free(p+offset);});
+    };
+    // Project the longest supported interval first. A terminal has
+    // a rigid transverse frame. Leave the adjacent bank room to turn
+    // if a full arm of the same width still fits on this dry run.
+    auto station=mouth.cell+step;
+    int rows=0;
+    while (full(station)) { station=station+step; ++rows; }
+    std::optional<PathEnd> longest;
+    for (;rows>=BankApproach::ArmRows;--rows) {
+        station=station-step;
+        const auto terminal=PathEnd::Stop(terrain.levels,rules.PathFixtures(),profile.family,
+            {station,mouth.facing^2,CliffPort::Center},free);
+        if (!terminal || !full(terminal->socket.cell)) continue;
+        if (!longest) longest=terminal;
+        if (other.room.flatArms.empty() || std::ranges::none_of(terminal->fixed->frames,[&](const auto& f) {
+            return FixedSpaceProjection::CrowdsTurn(terrain.levels,terminal->Origin()+f.offset,
+                [&](Point q){return other.room.flatArms.contains(q);});
+        })) return terminal;
+    }
+    return longest;
+}
+
 std::optional<PathCurve> PathGraph::BankArm(const TerrainPlan& terrain,const PathBridge& link,
     std::size_t side,const FixedSpace& other,const std::set<Point>& clearance,const CliffRules& rules)
 {
     const auto& deck=link.span;
     const auto& profile=CliffRules::Highway();
     const auto mouth=At(link.passage.ports[side].seam,deck.first);
-    const auto step=GridStep(mouth.facing);
-    const auto section=rules.CrossSection(profile.family,step);
-    const auto free=[&](Point p){return FreeLane(terrain,other,clearance,deck.level,p);};
-    const auto full=[&](Point p) {
-        return std::ranges::all_of(section,[&](Point offset){return free(p+offset);});
-    };
-    std::optional<PathEnd> stop;
-    auto station=mouth.cell+step;
-    for (int run=0;full(station);station=station+step,++run) {
-        if (run+1<BankApproach::ArmRows) continue;
-        const auto terminal=PathEnd::Stop(terrain.levels,rules.PathFixtures(),profile.family,
-            {station,mouth.facing^2,CliffPort::Center},free);
-        if (terminal && full(terminal->socket.cell)) stop=terminal;
-    }
+    const auto stop=ProjectBankStop(terrain,mouth,deck.level,other,clearance,rules);
     if (!stop) return {};
     PathCurve arm(0,profile);
     arm.ends_={*stop,PathEnd{mouth.cell,Across(mouth),&link.passage,side}};

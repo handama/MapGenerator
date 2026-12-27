@@ -12,7 +12,8 @@
 namespace NewGenerator
 {
 static BankNetwork MainlandBanks(const MapDomain& map,std::span<const LakeIsland> islands,
-    const std::function<BoundarySurfaceCell(Point)>& surface,BankNetwork::Coast coast)
+    const std::function<BoundarySurfaceCell(Point)>& surface,BankNetwork::Coast coast,
+    std::span<const Point> terminals)
 {
     using Rows=BankNetwork::Rows;
     BankNetwork network;
@@ -34,7 +35,10 @@ static BankNetwork MainlandBanks(const MapDomain& map,std::span<const LakeIsland
         objectives.push_back(RegionInterior({island.rim},map.Extent()));
     for (auto& part : RegionComponents(floor)) {
         const int area=RegionArea(map,part);
-        if (area<minimum) {
+        // Size identifies an unmarked mainland. A planned home or a
+        // relay serving another inhabited bank already has a reason to
+        // be connected, even when its dry face is smaller.
+        if (area<minimum && std::ranges::none_of(terminals,[&](Point p){return Covers(part,p);})) {
             // Native shore frames may move the dry edge into the first
             // row of water. Survey a crossing before those banks grow
             // into mainland. Never add the fringe to the actual bank.
@@ -83,7 +87,15 @@ BankNetwork BankNetwork::Survey(const MapDomain& map,const WaterPlan& water,
             network.group.push_back(water.settlement.coasts.at(i).link);
         }
     } else if ((Connectivity::Main(water.settlement.connectivity) || water.NeedsBankLink(map)) && !water.regions.empty()) {
-        return MainlandBanks(map,water.islands,surface,coast);
+        std::vector<Point> terminals;
+        if (Connectivity::Main(water.settlement.connectivity)) {
+            for (const auto& seat:water.settlement.slots) terminals.push_back(seat.target);
+            for (const auto& span:water.approaches) {
+                terminals.push_back(span.a);
+                terminals.push_back(span.b);
+            }
+        }
+        return MainlandBanks(map,water.islands,surface,coast,terminals);
     }
     return network;
 }
@@ -361,11 +373,36 @@ int Overrun(int length,bool survey) {
 }
 }
 
+// A turn can exchange one teammate with an opponent even when it maps
+// every island to a valid coast. Use the largest subgroup that preserves
+// the required walking partition. Team labels themselves may permute.
+// A shared hub stays in place and relays inherit their parent crossing.
+int WaterPlan::BankOrder(const MapDomain& map) const
+{
+    const int order=map.symmetry.order;
+    if (order<=1 || primary.empty()) return order;
+    const BankAction peer(*this,order);
+    const auto& coast=settlement.coasts;
+    for (int step=1;step<order;++step) if (order%step==0) {
+        bool valid=true;
+        for (int a=1;a<=peer.original && valid;++a) for (int b=1;b<a;++b) {
+            const auto together=[&](int u,int v){return coast.at(u-1).link==coast.at(v-1).link;};
+            if (together(a,b)!=together(peer(a,step),peer(b,step))) {
+                valid=false;
+                break;
+            }
+        }
+        if (valid) return order/step;
+    }
+    return 1;
+}
+
 std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map,const WaterPlan& plan,
     std::span<const BankApproach> choices,const std::function<bool(std::size_t,std::size_t)>& conflict,
     const std::function<bool(std::span<const std::size_t>)>& connects,int existingDecks)
 {
-    const auto& action=map.symmetry;
+    auto action=map.symmetry;
+    action.order=plan.BankOrder(map);
     const auto& coasts=plan.settlement.coasts;
     const BankAction peer(plan,action.order);
     const int count=int(coasts.size()),members=peer.members,residential=peer.residential;
@@ -748,7 +785,7 @@ std::vector<std::vector<std::size_t>> SelectIslandCrossings(const MapDomain& map
     // Without an orbit these are preferred physical seats. Existing
     // roads and shallows can already join some coasts. The walking
     // graph determines the remaining edges of the actual forest.
-    if (!action.Enabled()) return selected;
+    if (!map.symmetry.Enabled()) return selected;
     std::map<int,int> roots;
     for (int id=1;id<=count;++id) {
         auto r=id;
@@ -1163,7 +1200,7 @@ void PlanRelayIslands(const HeightField& map,WaterPlan& plan,const CurveRegionVa
     std::span<const LandingGroup> groups)
 {
     if (plan.approaches.empty() || plan.regions.empty()) return;
-    const BankAction peer(plan,map.symmetry.Enabled() ? map.symmetry.order : 1);
+    const BankAction peer(plan,plan.BankOrder(map));
     const auto originalRims=plan.regions.front().rims.size();
     const auto axes=std::exchange(plan.approaches,{});
     std::set<Point> claimed;
@@ -1237,8 +1274,92 @@ void BankNetwork::CombineShortCrossings(const HeightField& map,const WaterPlan& 
     group.resize(land.size());
 }
 
-void PlanMainlandLandings(const HeightField& map,std::span<ContactPlanner::Face> faces,
-    std::vector<RegionSpan>& clearings)
+namespace
+{
+// An approach may round a dry shoulder and project by one full landing
+// plus its return. Wider gaps need another pair of independent mouths.
+constexpr int MainlandReach=SingleWaterGap+2*(2*BankApproach::Apron-BankApproach::HalfWidth);
+
+// Sweep both axes from complete dry rows. Their intersections, including
+// collinear overlap, are possible centres of a common landing. No local
+// terrain, paths or native pieces are installed during this survey.
+struct BankRelay {
+    static constexpr int Radius=2*ShoreClearance;
+    Point centre;
+    BankApproach first,last;
+};
+
+static std::optional<BankRelay> SurveyTurn(const HeightField& map,const BankNetwork& banks,
+    std::span<const int> groups,const CurveRegionValues& wet,std::span<const Contour> rims)
+{
+    using Relay=BankRelay;
+    constexpr int radius=Relay::Radius;
+    struct Arm { Point tip,dir; int bank,length; };
+    std::map<Point,std::vector<Arm>> arrivals;
+    const auto bankAt=[&](Point p){
+        for (std::size_t i=0;i<banks.land.size();++i) if (Covers(banks.land[i],p)) return int(i+1);
+        return 0;
+    };
+    const auto& action=map.symmetry;
+    for (const auto& rim:rims) for (auto edge:rim.Edges()) {
+        if (!edge.InMap(map)) continue;
+        const auto dir=Direction[edge.outward],side=Direction[(edge.outward+1)%4];
+        const int bank=bankAt(edge.high);
+        if (!bank) continue;
+        const auto& land=banks.land[bank-1];
+        auto a=edge.high;
+        while (Covers(land,a) && (!Covers(land,a-side) || !Covers(land,a+side))) a=a-dir;
+        bool dry=true;
+        for (auto p=a;dry;) {
+            dry=Covers(land,p) && Covers(land,p-side) && Covers(land,p+side);
+            if (p==a-Point{dir.x*BankApproach::Apron,dir.y*BankApproach::Apron}) break;
+            p=p-dir;
+        }
+        if (!dry) continue;
+        const int owner=wet[map.Index(edge.Low())];
+        const auto delta=edge.high-a;
+        for (int t=1+std::abs(delta.x)+std::abs(delta.y);t<=radius+MainlandReach;++t) {
+            const auto p=a+Point{dir.x*t,dir.y*t};
+            if (!map.InsideLocalSize(p,0) || wet[map.Index(p)]!=owner) break;
+            if (t<radius+2*ShoreClearance+1 || (action.Enabled() && action.Map(p)!=p)) continue;
+            arrivals[p].push_back({a,dir,bank,t-radius});
+        }
+    }
+    std::optional<Relay> result;
+    std::tuple<int,int,int> score;
+    const auto axis=[&](Arm arm) {
+        auto a=arm.tip,b=a+Point{arm.dir.x*arm.length,arm.dir.y*arm.length};
+        int from=arm.bank,to=int(banks.land.size())+1;
+        if (b<a) {std::swap(a,b);std::swap(from,to);}
+        return BankApproach{a,b,from,to,arm.length};
+    };
+    for (const auto& [p,arms]:arrivals) for (const auto& a:arms) for (const auto& b:arms) {
+        if (a.bank>=b.bank || groups[a.bank]==groups[b.bank] || a.dir==b.dir) continue;
+        // A fixed relay needs both of its real arms under the action.
+        if (action.Enabled() && (action.order!=2 || action.Map(p-a.dir)!=p-b.dir)) continue;
+        const auto rank=std::tuple{Overrun(a.length,true)+Overrun(b.length,true),
+            std::max(a.length,b.length),std::abs(a.length-b.length)};
+        if (result && score<=rank) continue;
+        const auto clear=[&] {
+            const int id=wet[map.Index(p)];
+            constexpr int extent=radius+ShoreClearance;
+            for (int y=-extent;y<=extent;++y) for (int x=-extent;x<=extent;++x) {
+                if (x*x+y*y>extent*extent) continue;
+                const auto q=p+Point{x,y};
+                if (!map.InsideLocalSize(q,0) || wet[map.Index(q)]!=id) return false;
+            }
+            return true;
+        };
+        if (!clear()) continue;
+        result=Relay{p,axis(a),axis(b)};
+        score=rank;
+    }
+    return result;
+}
+}
+
+std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
+    std::span<ContactPlanner::Face> faces,std::vector<RegionSpan>& clearings,std::span<const Point> homes)
 {
     // A basin clipped by the playable frame can split a continent just
     // as effectively as a closed ring. Use the same physical three-lane
@@ -1247,7 +1368,7 @@ void PlanMainlandLandings(const HeightField& map,std::span<ContactPlanner::Face>
     if (std::ranges::all_of(faces,[&](const auto& face) {
         return face.rims.size()==1 && std::ranges::all_of(face.rims.front().Edges(),
             [&](auto e) { return map.InsideLocalSize(e.high,0); });
-    })) return;
+    })) return {};
     std::vector<CurveRegionSource> bodies;
     std::vector<Contour> rims;
     for (const auto& face : faces) {
@@ -1257,19 +1378,36 @@ void PlanMainlandLandings(const HeightField& map,std::span<ContactPlanner::Face>
     const CurveRegionValues wet(map.Extent(),bodies);
     const auto banks=MainlandBanks(map,{},[&](Point p) {
         return BoundarySurfaceCell{0,wet[map.Index(p)]};
-    },BankNetwork::Coast::Movable);
-    if (banks.land.size()<2) return;
-    const auto choices=MainlandAxes(map,banks,wet,rims);
+    },BankNetwork::Coast::Movable,homes);
+    if (banks.land.size()<2) return {};
+    auto choices=MainlandAxes(map,banks,wet,rims);
+    std::erase_if(choices,[](const auto& site){return site.length>MainlandReach;});
     CrossingForest forest(Labels(banks.land.size()+1,1),choices);
-    // Only borrow a bank apron. More distant crossings need an
-    // independently planned relay rather than a deep projecting cape.
-    std::erase_if(forest.sites,[](const auto& site) {
-        return site.length>SingleWaterGap+2*(BankApproach::Apron-BankApproach::HalfWidth);
-    });
     std::map<int,std::vector<RegionSpan>> caps;
     std::vector<Point> fixed;
+    int extra=0;
+    if (forest.sites.size()+1<banks.land.size()) {
+        Labels groups(banks.land.size()+1);
+        std::iota(groups.begin(),groups.end(),0);
+        for (const auto& axis:forest.sites) {
+            const int a=groups[axis.from],b=groups[axis.to];
+            std::ranges::replace(groups,a,b);
+        }
+        if (const auto turn=SurveyTurn(map,banks,groups,wet,rims)) {
+            const auto p=turn->centre;
+            extra=wet[map.Index(p)];
+            constexpr int r=BankRelay::Radius;
+            for (int dy=-r;dy<=r;++dy) {
+                const int width=int(std::sqrt(r*r-dy*dy));
+                caps[int(banks.land.size())+1].push_back({p.y+dy,p.x-width,p.x+width+1});
+            }
+            forest.sites.push_back(turn->first);
+            forest.sites.push_back(turn->last);
+            fixed.push_back(p);
+        }
+    }
     ProjectLandings(forest.sites,false,caps,fixed);
-    if (fixed.empty()) return;
+    if (fixed.empty()) return {};
     std::vector<RegionSpan> additions;
     for (const auto& [id,rows] : caps)
         additions.insert(additions.end(),rows.begin(),rows.end());
@@ -1277,12 +1415,13 @@ void PlanMainlandLandings(const HeightField& map,std::span<ContactPlanner::Face>
     std::vector<std::vector<Contour>> adjusted;
     for (const auto& face : faces) {
         auto next=CombineRegionRims(face.rims,noses,RimOperation::Subtract,false);
-        if (next.size()!=face.rims.size()) return;
+        if (next.size()!=face.rims.size()+(int(adjusted.size())+1==extra)) return {};
         adjusted.push_back(std::move(next));
     }
     for (std::size_t i=0;i<faces.size();++i) faces[i].rims=std::move(adjusted[i]);
     for (const auto p : fixed) clearings.push_back({p.y,p.x,p.x+1});
     clearings=UnionRegionSpans(std::move(clearings));
+    return forest.sites;
 }
 
 // A prospective seat has three lanes and two deep, dry aprons. It is

@@ -1,5 +1,6 @@
 #include "HeightField.h"
 #include "FreeComposition.h"
+#include "FrameContacts.h"
 #include "StudioRandom.h"
 #include "GroundBridge.h"
 #include "WaterPlan.h"
@@ -887,6 +888,10 @@ public:
             if (open && !parent && action.Exact() && action.order>1 && !station.empty()) {
                 for (std::size_t i=0;i<count_;++i)
                     if (!shape[station[i]]) shape[i]=0;
+                if (pitch_==1) {
+                    const auto high=[&](Point p){return Has(shape,p-origin);};
+                    for (auto p:TangentFrameTips(map,high)) shape[Index(p-origin)]=0;
+                }
             }
             parts=partition();
         }

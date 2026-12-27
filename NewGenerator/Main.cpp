@@ -485,6 +485,8 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
             settings.demands.empty() && settings.straightRamps.empty() ? settings.traffic.Highways() : 0,survey);
     }
     water.independentCoasts=water.primary.size()>1 && settings.connectivity<WaterPlan::FullConnectivity;
+    if (const auto order=water.BankOrder(ground); order<ground.symmetry.order)
+        ground.symmetry.riverOrder=order;
     if (snapshots && !water.regions.empty()) {
         SaveWaterPlan(settings.stages,water);
         SaveContours(settings.stages/"original-shores.txt",water.shores);
@@ -494,6 +496,13 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     if (compose) {
         auto& art=drawing.composition;
         if (settings.symmetry && art.drainage==InlandWater::Parallel) ground.symmetry.riverOrder=art.waterOrder;
+        if (settings.symmetry && !ground.symmetry.Reflection() && water.regions.size()==1) {
+            const auto& river=water.regions.front();
+            if (river.equalHeadwaters && !river.course.empty()) {
+                ground.symmetry.riverOrder=2;
+                ground.symmetry.riverAxis=river.course.back()-ground.symmetry.center;
+            }
+        }
         if (drawing.selection.requested.empty() && art.wet==FreeComposition::Islands) {
             drawing.selection.requested="islands";
             drawing.arrangement="islands";

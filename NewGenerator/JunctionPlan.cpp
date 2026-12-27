@@ -2170,15 +2170,24 @@ void SeatDrop(const MapDomain& map,Mouth& mouth,const JunctionShape& shape,int d
     const auto edit=ConnectContacts(initial,joints,guides,sources,faces);
     const auto point=mouth.origin;
     std::optional<TerminalFit> best;
+    bool crowded=false;
     Point chosen{};
     for (auto candidate : positions) {
         mouth.origin=candidate;
         const auto joint=site();
         auto draft=initial;
         auto next=edit;
-        ExtendContacts(draft,guides,faces,next,joint,joints.size(),sources.at(joints.size()),joint.Space());
-        if (auto fit=MeasureTerminals(draft,guides,retained,faces,{},candidate-point,best ? &*best : nullptr)) {
+        auto space=joint.Space();
+        const bool touches=FixedSpaceProjection::CrowdsTurn(map,space.room,required);
+        ExtendContacts(draft,guides,faces,next,joint,joints.size(),sources.at(joints.size()),std::move(space));
+        // Compare the existing contact projections as a group. A longer
+        // connection can release a bank turn beside the landing of a
+        // transverse crossing. Physical reach and incidence still lead.
+        if (auto fit=MeasureTerminals(draft,guides,retained,faces,{},candidate-point,
+            best && touches==crowded ? &*best : nullptr)) {
+            if (best && best->Rank(crowded)<=fit->Rank(touches)) continue;
             best=std::move(fit);
+            crowded=touches;
             chosen=candidate;
         }
     }

@@ -3922,7 +3922,11 @@ struct Drawing {
             return Reject("no supported "+std::string(requested)+" contour, faces"+detail+", target="+std::to_string(s.target)+", room="+std::to_string(s.room)+
                 " selected="+std::to_string(s.selected)+" spaced="+std::to_string(s.spaced),centre.Cell());
         }
-        if (Connectivity::Main(settlement.connectivity)) PlanMainlandLandings(map,lakes,space);
+        if (Connectivity::Main(settlement.connectivity)) {
+            std::vector<Point> positions;
+            for (const auto& seat:plan.seats) positions.push_back(seat.slot.target);
+            water.approaches=PlanMainlandLandings(map,lakes,space,positions);
+        }
         // Shore styling is part of the same survey as the drawing.
         // It may round a bay into its shoulder but it must not swing
         // through the strip of a designed passage. No traffic route or

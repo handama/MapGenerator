@@ -2126,8 +2126,13 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
         const bool noOpening=bestNatural==decltype(bestNatural){};
         const bool onlyLeaves=!ground.trips.empty() && target>0 && !std::get<0>(bestNatural) &&
             !std::get<1>(bestNatural) && !std::get<2>(bestNatural);
-        if (noOpening || onlyLeaves) {
-            std::pair<int,int> priority{};
+        // A regular summit may have ample matching straight runs while
+        // each occupied outer shelf offers a different ramp width. Price
+        // one common descent before allocating the family to a leaf.
+        const bool needsDescent=target>0 && !std::get<0>(bestNatural) &&
+            std::ranges::any_of(homes,[](int n){return n!=0;});
+        if (noOpening || onlyLeaves || needsDescent) {
+            std::tuple<int,int,int> priority{};
             for (const auto& [pair,id]:MainCliffPairs(ground,land,contours,MinimumMainPlateauArea)) {
                 auto [a,b]=pair;
                 a=connected.Root(a);
@@ -2135,7 +2140,9 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
                 if (a==b) continue;
                 if (residents[b]>residents[a] || connected.Connected(b,land.trunk)) std::swap(a,b);
                 if (!residents[a] && !connected.Connected(a,land.trunk)) continue;
-                if (!noOpening) {
+                const int descent=needsDescent ? homes[pair.first] : 0;
+                if (!noOpening && !descent) {
+                    if (!onlyLeaves) continue;
                     // One shared, inhabited approach circuit competes
                     // with the *entire* set of one-ended outcrops. Make
                     // the choice before any slope is placed.
@@ -2144,7 +2151,7 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
                         ground.symmetry.fronts[f].next!=f || ground.symmetry.fronts[f].entrances<2 ||
                         ReliefCoverage{0,area[b]}.Score()<=std::get<3>(bestNatural)) continue;
                 }
-                const auto value=std::pair{residents[b],area[b]};
+                const auto value=std::tuple{descent,residents[b],area[b]};
                 if (value>priority) { priority=value; requests.first=AccessSeat{pair,id}; }
             }
             if (noOpening || requests.first) return plan;
@@ -2482,6 +2489,7 @@ public:
         };
         for (const auto* part:{&held.body,&held.clearance}) for (auto p:*part) mark(p);
         for (auto [p,z]:held.treads) for (auto d:BackProbes) mark(p+d);
+        for (auto [p,limit]:held.landingViews) mark(p);
         for (const auto* planes:{&held.approaches,&held.room.upper,&held.room.dryFeet,&held.landings,&held.faces})
             for (auto [p,z]:planes->Cells()) {
                 mark(p);
