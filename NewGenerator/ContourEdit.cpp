@@ -2070,7 +2070,22 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                     const auto open=[&](Point p) {
                         return CanChange(p,LayerAt(p),cornersOnly ? faceLocks : nullptr);
                     };
-                    return (!styleWindow || styleWindow(edge)) && open(edge.high) && open(edge.Low())
+                    // A bend at a fixed join can touch a cell already
+                    // on the same side of the retained edge. Apply checks
+                    // the entire sweep, including both joins.
+                    const auto contact=[&](Point cell,bool high) {
+                        if (open(cell)) return true;
+                        if (!adaptable) return false;
+                        const auto touches=[&](RimEdge e) { return (high ? e.high : e.Low())==cell; };
+                        if (touches(edges[begin-1]) || touches(edges[finish])) return true;
+                        // A one-sided lock may remain on its own face.
+                        // Only reuse an existing contact of the edited arc.
+                        return std::ranges::any_of(source,[&](RimEdge e) {
+                            return touches(e) && room(high ? e.Low() : e.high);
+                        });
+                    };
+                    return (!styleWindow || styleWindow(edge)) &&
+                        contact(edge.high,true) && contact(edge.Low(),false)
                         && (open(edge.high-normal) || open(edge.Low()+normal));
                 })) return false;
                 // Different requested depths often clip to the same
@@ -2141,6 +2156,41 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 std::ranges::stable_sort(runs,std::greater{},[](const auto& run){return run.first;});
                 for (std::size_t i=0; i<std::min(stations.size(),runs.size()); ++i) stations[i]=runs[i].second;
             }
+            // An immovable run may fill most of the reported fit.
+            // Its adjacent bends can start beyond the measured ends.
+            int heldBegin=-1,heldEnd=-1;
+            if (adaptable && active) {
+                // Either face can supply a bend. Only a protected cell on
+                // both sides makes the edge itself immovable.
+                const auto open=[&](int i) {return room(edges[i].high) || room(edges[i].Low());};
+                for (int i=first; i<last;) {
+                    if (open(i)) { ++i; continue; }
+                    const int start=i++;
+                    while (i<last && !open(i)) ++i;
+                    if (i-start>heldEnd-heldBegin) { heldBegin=start; heldEnd=i; }
+                }
+            }
+            constexpr int joinRoom=3;
+            const bool pinned=heldEnd-heldBegin>=joinRoom;
+            // An alternating staircase may have a wide movable part
+            // without a single long straight. Keep two stations on
+            // open spans when the middle is against a protected face.
+            if (adaptable && active && !pinned && broad) {
+                const auto free=[&](int i) {return room(edges[i].high) && room(edges[i].Low());};
+                for (int d : {-1,1}) {
+                    auto& station=stations[d<0?1:2];
+                    if (free(station)) continue;
+                    const int width=std::ranges::max(widths);
+                    int run=0;
+                    for (int i=station; i>=first+joinRoom && i<last-joinRoom; i+=d) {
+                        run=free(i) ? run+1 : 0;
+                        if (run==width) {
+                            station=d>0 ? i+1-width/2 : i+width/2;
+                            break;
+                        }
+                    }
+                }
+            }
             // A long oblique ledge needs coordinated turns on adjacent
             // tiers. Use the first broad displacement for its longest
             // uninterrupted stair rather than spending it on the centre.
@@ -2159,13 +2209,16 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 // Disjoint fits can hide a second reach sharing just a
                 // corner. Use the last slot for an uncovered actual failure.
                 // The witnesses were measured before rotating this window.
-                if (adaptable && slot+1==stations.size()) {
+                if (adaptable && slot+1==stations.size() && !pinned) {
                     for (const auto& inner : witnesses) {
                         const int lo=Station(int(inner.first)-seam,count),hi=lo+int(inner.last-inner.first);
                         if (lo>=last || hi<=first || hi>count) continue;
                         if (std::any_of(stations.begin(),stations.begin()+slot,
                             [&](int at){return at>=lo && at<hi;})) continue;
-                        station=lo+(hi-lo)/2;
+                        // One bend can break both fits when their
+                        // intersection has room for the full splice.
+                        const int a=std::max(first,lo),b=std::min(last,hi);
+                        station=b-a>=std::ranges::max(widths)+2*joinRoom ? a+(b-a)/2 : lo+(hi-lo)/2;
                         windowFirst=lo;
                         windowLast=hi;
                         break;
@@ -2173,21 +2226,30 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 }
                 for (const int width : widths) {
                     int begin=station-width/2;
-                    if (begin<windowFirst+3 || begin+width>windowLast-3) continue;
+                    // Keep the midpoint. Move its neighbours to the two
+                    // ends of the pinned run. A farther station landing
+                    // inside the lock uses the fixed tangent at that end.
+                    const bool turnAtJoin=pinned && slot>=3 && begin<heldEnd && begin+width>heldBegin;
+                    const bool atLock=pinned && (slot==1 || slot==2 || turnAtJoin);
+                    if (atLock) {
+                        begin=slot%2 ? heldBegin-width : heldEnd;
+                        if (begin<joinRoom || begin+width>count-joinRoom) continue;
+                    } else if (begin<windowFirst+joinRoom || begin+width>windowLast-joinRoom) continue;
                     // A measured reach is not a fixed arc. When only
                     // one side has room in the middle, use the two
                     // nearby slots on its shoulders. Keep real joins
                     // outside the edit; the full curve is remeasured.
                     const bool shoulder=faceLocks && active && !broad && (slot==1 || slot==2) &&
                         std::min(depthLimit(center,n),depthLimit(center,Point{}-n))<depths.front();
-                    if (shoulder) begin=std::clamp((slot==1 ? first : last)-width/2,3,count-3-width);
+                    if (shoulder && !atLock) begin=std::clamp((slot==1 ? first : last)-width/2,3,count-3-width);
                     const int finish=begin+width;
                     const auto source=std::span<const RimEdge>(edges).subspan(begin,width);
                     const auto chord=source.back().End()-source.front().Start();
                     const bool straight=std::ranges::all_of(source,[&](const RimEdge& edge) {
                         return edge.outward==source.front().outward;
                     });
-                    const auto normal=straight ? Direction[source.front().outward]
+                    const auto normal=turnAtJoin ? Direction[edges[slot%2 ? heldBegin : heldEnd-1].outward]
+                        : straight ? Direction[source.front().outward]
                         : std::abs(chord.x)>=std::abs(chord.y) ? Point{0,1} : Point{1,0};
                     for (const int side : {preferred,-preferred}) {
                         // Fit the existing offsets to the available faces. A clipped

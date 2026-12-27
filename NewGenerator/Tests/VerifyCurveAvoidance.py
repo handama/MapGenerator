@@ -20,7 +20,7 @@ def run(out):
     flags = [compiler, '/nologo', '/std:c++20', '/utf-8', '/permissive-', '/EHsc',
              '/O2', '/MD', '/I' + str(root)]
     subprocess.run([*flags, '/MP', '/c', *sources], cwd=out, env=env, check=True)
-    for case in ('CurveAvoidance', 'CurveInsertions'):
+    for case in ('CurveAvoidance', 'CurveInsertions', 'OverlappingGuideCases'):
         exe = out / (case + '.exe')
         subprocess.run([*flags, root / 'Tests' / (case + '.cpp'), *objects,
                         '/Fe:' + str(exe), '/link', '/OPT:REF'], cwd=out, env=env, check=True)

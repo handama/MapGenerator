@@ -2418,6 +2418,33 @@ struct AccessCut {
     int reversals=0;
 };
 
+// At a sloping LocalSize limit the visible upper and lower cells
+// may be on consecutive directed edges. This identifies a possible
+// source interval only. The edited landings still have to reach both
+// regions with the complete family present.
+static std::pair<int,int> AccessContact(const HeightField& ground,const LandRegions& land,
+    const Contour& contour,int station)
+{
+    const auto& edges=contour.Edges();
+    const auto& e=edges[station];
+    const int a=land.At(ground,e.high),b=land.At(ground,e.Low());
+    if ((a<0)==(b<0) || !ground.symmetry.Enabled()) return {a,b};
+    const auto clipped=[&](Point p) { return ground.Contains(p) && !ground.InsideLocalSize(p,ground.Level(p)); };
+    if (!clipped(a<0 ? e.high : e.Low())) return {a,b};
+    const int n=int(edges.size());
+    int contact=-1;
+    for (int j:{station-1,station+1}) {
+        if (!contour.closed && (j<0 || j>=n)) continue;
+        const auto& next=edges[(j+n)%n];
+        const auto at=a<0 ? next.high : next.Low();
+        const int peer=land.At(ground,at);
+        if (peer<0 || !clipped(a<0 ? next.Low() : next.high)) continue;
+        if (contact>=0 && contact!=peer) return {a,b};
+        contact=peer;
+    }
+    return a<0 ? std::pair{contact,b} : std::pair{a,contact};
+}
+
 static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const std::vector<Contour>& contours,
     const CliffRules& rules,const LandRegions& land,const CurveRegionValues& wet,const std::vector<bool>& reserve,
     std::pair<int,int> sides,std::size_t id,const FixedSpace& held,const RampClaims& claims,
@@ -2517,7 +2544,7 @@ static std::vector<AccessCut> SurveyAccessCuts(const HeightField& ground,const s
             if (!PassageOrder::Ramps(ground.symmetry,contours,fronts,ordered)) continue;
         }
         const auto& edge=contour.Edges()[first];
-        if (std::pair{land.labels[ground.Index(edge.high)],land.labels[ground.Index(edge.Low())]}!=sides) continue;
+        if (AccessContact(ground,land,contour,first)!=sides) continue;
         // The native grade can enter from a different axis than the
         // original rim. Bind both ends to the same oriented source interval.
         for (int outward=0; outward<4; ++outward) {
@@ -3007,8 +3034,10 @@ static std::vector<AccessSeat> RelatedAccess(const HeightField& map,const LandRe
     const auto anchor=[&](const AccessSeat& s) {
         double x=0,y=0;
         int count=0;
-        for (const auto& e : contours[s.second].Edges()) {
-            if (s.first!=std::pair{land.At(map,e.high),land.At(map,e.Low())}) continue;
+        const auto& rim=contours[s.second];
+        for (int i=0;i<int(rim.Edges().size());++i) {
+            if (s.first!=AccessContact(map,land,rim,i)) continue;
+            const auto& e=rim.Edges()[i];
             x+=e.high.x;
             y+=e.high.y;
             ++count;
@@ -3024,24 +3053,22 @@ static std::vector<AccessSeat> RelatedAccess(const HeightField& map,const LandRe
         const auto [a,b]=action.Project(x,y,k*action.order/period);
         std::optional<AccessSeat> best;
         double distance=std::numeric_limits<double>::max();
-        // A water contact may have split a shared shelf into several
-        // open rims. The graph has one edge for that pair of floors,
-        // but every directed interval remains a separate entrance.
-        // Prefer a required peer pair; if this rim's matching floor just
-        // fell below the required area threshold, still carry its actual
-        // floor pair so one rim's required ramp is not blocked by symmetry.
-        for (bool onlyRequired : {true,false}) {
-            std::set<std::pair<int,int>> seen;
-            for (const auto& edge:contours[owner].Edges()) {
-                const auto sides=std::pair{land.At(map,edge.high),land.At(map,edge.Low())};
-                if (sides.first<0 || sides.second<0 || (onlyRequired && !required.contains(sides)) ||
-                    !seen.insert(sides).second) continue;
-                const AccessSeat candidate{sides,owner};
-                const auto [u,v]=anchor(candidate);
-                const double error=std::hypot(a-u,b-v);
-                if (error<distance) { distance=error; best=candidate; }
+        // A clipped end can still be the other half of a required
+        // opening. Area sets obligations, not the identity of a contact.
+        // Use it to break ties between equally close contacts only.
+        std::set<std::pair<int,int>> seen;
+        const auto& rim=contours[owner];
+        for (int i=0;i<int(rim.Edges().size());++i) {
+            const auto sides=AccessContact(map,land,rim,i);
+            if (sides.first<0 || sides.second<0 || !seen.insert(sides).second) continue;
+            const AccessSeat candidate{sides,owner};
+            const auto [u,v]=anchor(candidate);
+            const double error=std::hypot(a-u,b-v);
+            if (error<distance || (error==distance && required.contains(sides) &&
+                best && !required.contains(best->first))) {
+                distance=error;
+                best=candidate;
             }
-            if (best) break;
         }
         if (!best) break;
         group.push_back(*best);
