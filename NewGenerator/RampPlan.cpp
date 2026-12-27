@@ -891,9 +891,10 @@ std::optional<Point> RampReference(const HeightField& ground)
     return ground.symmetry.Enabled() ? std::optional{ground.symmetry.center} : std::nullopt;
 }
 
-bool StampOnRim(const CliffRules& rules,const HeightField& ground,const Contour& contour,int first,int last,RampShape& shape)
+bool StampOnRim(const CliffRules& rules,const HeightField& ground,const Contour& contour,int first,int last,
+    RampShape& shape,std::optional<Point>* conflict=nullptr)
 {
-    if (!FitRampSurface(ground,rules.CliffBacks(),contour.low,shape,{},{},RampReference(ground))) return false;
+    if (!FitRampSurface(ground,rules.CliffBacks(),contour.low,shape,{},{},RampReference(ground),conflict)) return false;
     std::set<Point> art,reserved(shape.reserve.begin(),shape.reserve.end());
     for (const auto& frame : shape.frames) art.insert(frame.offset);
     const int count=static_cast<int>(contour.Edges().size());
@@ -2741,6 +2742,7 @@ struct AccessDomain {
     int playable=0,clear=0;
     std::vector<AccessCut> seats;
     std::size_t openings=0;
+    std::vector<Contour> originalGuides;
 };
 
 // Locate both limits on one directed rim. The middle reference selects
@@ -2859,6 +2861,75 @@ static void JoinDrawnPassages(const HeightField& ground,const Contour& contour,
     }
 }
 
+// Two consecutive road grades can pull the next tier up against the
+// drawn rim. Keep the road sockets immobile and give the tread its shelf
+// on the ordinary side of this cut, before selecting the final stations.
+static void ClearTreadShelves(HeightField& ground,std::vector<Contour>& rims,std::size_t id,
+    const RampRequest& request,const std::vector<bool>& reserved,
+    const CurveRegionValues& wet,std::vector<PlannedRamp>& fixed,std::vector<Contour>& before)
+{
+    auto& rim=rims[id];
+    const auto [first,last]=DrawnInterval(rim,request);
+    const int n=int(rim.Edges().size());
+    // Measure from the opposite incident cell, across the centre edge.
+    constexpr int setback=1+RimTreadDepth+RampTierClearance;
+    const auto visitSquare=[&](Point at,int radius,auto visit) {
+        for (int dx=-radius;dx<=radius;++dx) for (int dy=-radius;dy<=radius;++dy) {
+            const auto p=at+Point{dx,dy};
+            if (ground.Contains(p)) visit(p);
+        }
+    };
+    std::array<std::set<Point>,2> intrusions;
+    for (int i=first;i<=last;++i) {
+        const auto edge=rim.Edges()[i%n];
+        for (int side:{0,1}) visitSquare(side ? edge.Low() : edge.high,setback,[&](Point p) {
+            const auto z=ground.Level(p);
+            if (side ? z>rim.low+4 : z<rim.low) intrusions[side].insert(p);
+        });
+    }
+    if (intrusions[0].empty() && intrusions[1].empty()) return;
+
+    // Region labels and the obligations checked in FitRequiredSeat must
+    // refer to the same original guides, including the unedited return.
+    before=rims;
+    auto locked=reserved;
+    locked.resize(std::size_t(ground.Extent())*ground.Extent());
+    const auto protect=[&](Point p) {
+        if (ground.Contains(p)) locked[ground.Index(p)]=true;
+        return true;
+    };
+    for (const auto& r:fixed) VisitRampFootprint(ground,r,protect);
+    for (int i=last+1;i<first+n;++i) {
+        const auto e=rim.Edges()[i%n];
+        protect(e.high);
+        protect(e.Low());
+    }
+    if (!wet.empty()) for (std::size_t i=0;i<locked.size();++i) if (wet[i]) locked[i]=true;
+    for (int side:{0,1}) {
+        if (intrusions[side].empty()) continue;
+        std::set<Point> patch;
+        const auto include=[&](Point p) {
+            if (ground.Level(p)==rim.low+(side ? 0 : 4)) patch.insert(p);
+        };
+        for (auto q:intrusions[side]) visitSquare(q,setback,include);
+        // The neighbouring grade also needs room beyond both of its
+        // sockets. Its approach is already one cell inside the shelf.
+        for (const auto& r:fixed) if (r.datum==rim.low+(side ? 4 : -4)) {
+            const auto space=RampFrames(r);
+            for (const auto [q,z]:space.approaches.Cells()) {
+                if (std::ranges::any_of(intrusions[side],[&](Point p) {
+                    const auto v=q-p;
+                    return std::max(std::abs(v.x),std::abs(v.y))<=setback;
+                })) visitSquare(q,setback-1,include);
+            }
+        }
+        if (patch.empty()) continue;
+        const std::vector<Point> footprint(patch.begin(),patch.end());
+        ContourEditor(ground,rim,locked).MakeRoom({footprint,side},setback);
+    }
+    BindRampPorts(before,rims,fixed);
+}
+
 // A drawn band uses the original intervening turns. Only its two native
 // shoulders have to be axial. Project each from the first internal tread
 // and let the common insertion editor join the ordinary arms to the ports.
@@ -2873,13 +2944,21 @@ static DrawnCourse SurveyDrawnCourse(const HeightField& ground,const Contour& co
     // A brush endpoint on a grade terminates at the existing outer wing.
     // Preserve its socket and all its lanes instead of trying to put a
     // second shoulder in the carriageway.
+    // A short overrun cannot hold another wing and its straight lead.
+    // Snap it back only when the drawn interval spans the actual grade.
+    constexpr int reach=ShortestRampArc/2+RimTreadDepth;
     bool keepFirst=false,keepLast=false;
     if (last-first+1<n) {
         for (const auto& seat:claims.byContour[id]) if (seat.pathNode && seat.shape->passage) {
             const int span=seat.last-seat.first;
             const int start=(first-seat.first+n)%n,finish=(last-seat.first+n)%n;
             if (start<=span) { first-=start; keepFirst=true; }
-            if (finish<=span) { last+=span-finish; keepLast=true; }
+            else if (n-start<=reach && last-first>=n-start+span) {
+                first+=n-start; keepFirst=true;
+            }
+            if (finish<=span || (finish<=span+reach && last-first>=finish)) {
+                last+=span-finish; keepLast=true;
+            }
         }
         if (first<0) { first+=n; last+=n; }
         if (contour.closed && last-first+1>=n) last=first+n-1;
@@ -2898,7 +2977,6 @@ static DrawnCourse SurveyDrawnCourse(const HeightField& ground,const Contour& co
     } else {
         // A wing takes three cells plus the two rows that establish
         // its vertex profile before the first change of direction.
-        constexpr int reach=ShortestRampArc/2+2;
         const auto shoulder=[&](int from,int sign) {
             const auto target=edge(from).high;
             int score=INT_MAX,chosen=-1;
@@ -2941,8 +3019,16 @@ static DrawnCourse SurveyDrawnCourse(const HeightField& ground,const Contour& co
     auto shape=RimRamp(rules,arc,{inlet,outlet},circuit,stations);
     if (!shape) throw problem("incompatible drawn slope profile");
     const Contour course{contour.low,circuit,arc};
-    if (!StampOnRim(rules,ground,course,0,int(arc.size())-1,*shape))
+    std::optional<Point> conflict;
+    if (!StampOnRim(rules,ground,course,0,int(arc.size())-1,*shape,&conflict)) {
+        if (conflict) {
+            const auto level=ground.Level(*conflict);
+            const bool tier=level!=HeightField::Outside && level!=contour.low && level!=contour.low+4;
+            throw std::runtime_error(SpaceConflict{*conflict,tier ? "drawn slope meets adjacent tier" :
+                "drawn slope landing mismatch"}.Describe());
+        }
         throw problem("no landing space for drawn ramp");
+    }
     auto& owned=storage.emplace_back(std::move(*shape));
     PlannedRamp ramp{{&owned,{},contour.low,arc.front().outward,id,first,last}};
     if (!RampWalkInsideLocalSize(ground,ramp) || !DryRampFootprint(ground,wet,ramp))
@@ -2992,7 +3078,8 @@ static bool FitRequiredSeat(HeightField& ground,std::vector<Contour>& contours,c
     locked.resize(land.labels.size());
     for (const auto& ramp : fixed)
         VisitApproach(ground,ramp,[&](Point at) { locked[ground.Index(at)]=true; return true; });
-    const auto required=MainCliffPairs(ground,land,contours);
+    const auto& guides=measured && !measured->originalGuides.empty() ? measured->originalGuides : contours;
+    const auto required=MainCliffPairs(ground,land,guides);
     const auto landmarks=SurveyLandInterior(ground,land,fixed,false).landmarks;
     for (const auto& [pair,owner] : required) {
         locked[ground.Index(landmarks[pair.first])]=true;
@@ -3937,10 +4024,11 @@ RampPlan PlanRamps(HeightField& ground,std::vector<Contour>& contours,
             nearest=distance;
         }
         if (!seat) throw std::runtime_error("no dry cliff for drawn ramp"+where);
+        AccessDomain measured;
+        if (follows) ClearTreadShelves(ground,contours,seat->second,request,waterReserve,wet,fixed,measured.originalGuides);
         RampClaims claims(land.labels.size(),contours.size());
         for (const auto& ramp:fixed) claims.Mark(ground,ramp,true);
         std::optional<DrawnCourse> course;
-        AccessDomain measured;
         std::vector<PlannedRamp> previous;
         std::set<std::size_t> crossings;
         if (follows) {
@@ -4254,8 +4342,11 @@ FixedSpace RampPlacement::Space() const
 {
     auto space=RampFrames(*this);
     VisitApproach(*this,[&](Point p) { space.apron.insert(p); return true; });
-    if (shape->passage) {
-        space.ReserveMouths(*shape->passage,origin);
+    // A continuous tread has explicit landing planes, just like a road.
+    // Its flat apron can share the next grade's approach at equal height.
+    // Use the same contract before and after partitioning the band.
+    if (shape->passage || shape->course!=RampShape::Course::Standard) {
+        if (shape->passage) space.ReserveMouths(*shape->passage,origin);
         std::map<int,std::vector<Point>> landings;
         for (const auto& [offset,z] : shape->treadClearance) landings[z].push_back(origin+offset);
         for (auto& [z,row] : landings) space.landings.Add(datum+z,std::move(row));

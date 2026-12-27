@@ -63,6 +63,8 @@ python -B -X utf8 NewGenerator/Tests/VerifyTerrainSketch.py Release/SketchCheck 
 
 [西湾丘陵冻结稿](Tests/Fixtures/TrailGrade.terrain.svg) 保留了跨湖出图的公路、接入公路的弯曲小路和坡口。手绘回归对照原图、两端定宽、跨两处过崖车道的长坡和整圈坡，检查实际小路踏面、坡面覆盖的每条崖边、内侧直连接口、外侧接片空间和 YRM 中的全部坡面子格。另在规划阶段让三座台地同时绕满一圈，逐条核对三条闭合崖线都只覆盖一次，确保手绘坡面不受自动布坡配额限制。
 
+[连续爬坡冻结稿](Tests/Fixtures/StackedTrail.terrain.svg) 用种子 101、地形波动 100、普通坡面 74 复现长坡横跨两处公路和一处小路的布局。手绘回归核对长坡每条边、两个连续小路坡面的实际子格、中间共用的平地和道路端口。
+
 ## 规划与回归工具
 
 自动规划时，对称和非对称都可以用 `--plan-only --out 案例目录/map.yrm --stages 案例目录/stages` 保存确认后的 `map.plan.svg` 与阶段记录。用 `python NewGenerator/Tests/VerifyPlannedSeats.py --area 800 案例目录` 校验阶段顺序、预定出生点和连通面积，面积按实际 `--start-area` 填写。用 `python NewGenerator/Tests/MeasurePlanDensity.py 案例目录` 输出陆崖密度、短闭环、分层高地、12 格高差率、24 格纯陆地跨双崖率、重复折返覆盖率、远离悬崖的面积比例及边缘最长平行与垂直直段，支持多个目录，需要 NumPy 和 SciPy。两项检查都在铺装前进行。

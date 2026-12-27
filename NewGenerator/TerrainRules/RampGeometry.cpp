@@ -304,7 +304,7 @@ std::optional<RampShape> RimRamp(const CliffRules& rules,std::span<const RimEdge
         for (int side=0;side<2;++side) {
             const auto p=side ? e.End() : e.Start();
             const int z=level(i+side);
-            for (int x=-2;x<=2;++x) for (int y=-2;y<=2;++y) {
+            for (int x=-RimTreadDepth;x<=RimTreadDepth;++x) for (int y=-RimTreadDepth;y<=RimTreadDepth;++y) {
                 const Point v{x,y};
                 const int d=x*x+y*y,normal=Dot(v,outward);
                 auto& sample=vertices[p+v];
@@ -316,7 +316,7 @@ std::optional<RampShape> RimRamp(const CliffRules& rules,std::span<const RimEdge
                 const int steps=std::abs(x)+std::abs(y);
                 sample.low=std::max(sample.low,z-steps);
                 sample.high=std::min(sample.high,z+steps);
-                if (x==2 || y==2) continue;
+                if (x==RimTreadDepth || y==RimTreadDepth) continue;
                 // The nearest station separates the free tread from the
                 // two fixed end pieces, including on a winding course.
                 const auto delta=p+v-e.high;
@@ -619,23 +619,27 @@ std::optional<RampShape> TerraceRamp(const CliffRules& rules,const RampShape& or
 }
 
 bool FitRampSurface(const HeightField& ground,const CliffBackRules& backs,int datum,RampShape& shape,Point origin,
-    std::optional<std::array<Point,2>> landings,std::optional<Point> reference)
+    std::optional<std::array<Point,2>> landings,std::optional<Point> reference,std::optional<Point>* conflict)
 {
+    const auto reject=[&](Point at) {
+        if (conflict) *conflict=at+origin;
+        return false;
+    };
     Frames frames;
     std::set<Point> reserve;
     std::map<Point,int> treadClearance;
     const auto levelAt=[&](Point at) { return ground.Level(at+origin); };
     for (const auto& frame : shape.frames) {
         const int level=levelAt(frame.offset);
-        if (level!=datum && level!=datum+4) return false;
+        if (level!=datum && level!=datum+4) return reject(frame.offset);
         for (const auto step : Direction) {
-            const auto near=frame.offset+step, far=near+step;
+            const auto near=frame.offset+step, far=frame.offset+Point{step.x*RampTierClearance,step.y*RampTierClearance};
             const int next=levelAt(near);
-            if (next!=datum && next!=datum+4) return false;
+            if (next!=datum && next!=datum+4) return reject(near);
             // A neighboring tier still needs a full cell for its native
             // crest or toe even when the slope fits on the shared shelf.
             const int beyond=levelAt(far);
-            if (beyond!=HeightField::Outside && beyond!=datum && beyond!=datum+4) return false;
+            if (beyond!=HeightField::Outside && beyond!=datum && beyond!=datum+4) return reject(far);
             reserve.insert(near);
             if (beyond!=HeightField::Outside) reserve.insert(far);
         }
@@ -650,17 +654,17 @@ bool FitRampSurface(const HeightField& ground,const CliffBackRules& backs,int da
             const auto profile=RampEdge(frame.elevation,frame.slope,side);
             if (match==frames.end()) {
                 const int level=levelAt(next)-datum;
-                if (profile!=std::pair{level,level}) return false;
+                if (profile!=std::pair{level,level}) return reject(next);
                 treadClearance.emplace(next,profile.first);
                 reserve.insert(next);
             } else if (match->second.terrain!=15 && profile!=RampEdge(match->second.elevation,match->second.slope,side^2))
-                return false;
+                return reject(next);
         }
     }
     if (!shape.Circuit()) for (const auto port : shape.ports)
         if (!VisitRampExit(port,[&](Point at) {
             const int level=levelAt(at);
-            if ((level!=datum && level!=datum+4) || frames.contains(at)) return false;
+            if ((level!=datum && level!=datum+4) || frames.contains(at)) return reject(at);
             reserve.insert(at);
             return true;
         })) return false;

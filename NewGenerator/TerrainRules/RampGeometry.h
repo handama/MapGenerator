@@ -27,6 +27,10 @@ struct RampGrade {
     int MaximumGap() const;
 };
 
+// Half depth of a four-rise tread and the native crest/toe setback.
+inline constexpr int RimTreadDepth=2;
+inline constexpr int RampTierClearance=2;
+
 // Fit a continuous band of native treads to a directed portion of the
 // actual cliff. A full circuit uses no end caps.
 std::optional<RampShape> RimRamp(const CliffRules& rules,std::span<const RimEdge> rim,
@@ -46,5 +50,6 @@ std::optional<RampShape> TerraceRamp(const CliffRules& rules,const RampShape& or
     std::span<const Point> anchors,RampGrade grade,const std::function<bool(Point,int)>& freeTread);
 
 bool FitRampSurface(const HeightField& ground,const CliffBackRules& backs,int datum,RampShape& shape,Point origin={},
-    std::optional<std::array<Point,2>> landings={},std::optional<Point> reference={});
+    std::optional<std::array<Point,2>> landings={},std::optional<Point> reference={},
+    std::optional<Point>* conflict=nullptr);
 }

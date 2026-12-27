@@ -836,7 +836,10 @@ function explain(message) {
     ['drawn ramp overlaps','坡面与其他通道或岸边重叠，请把端点拖到空旷处。'],
     ['drawn circuit requires','整圈坡面需要一条完整的陆崖，请让两端避开水岸和地图边界。'],
     ['ramp outside map','坡口需要落在地图内的陆崖上。'],
-    ['no landing space for drawn ramp','这个坡口缺少空间，请缩小宽度或沿崖线挪动，避开水面、弯角和路口。'],
+    ['drawn slope meets adjacent tier','两级悬崖在标记处靠得太近，坡面无法落地。请在这里拉开两条崖线。'],
+    ['drawn slope landing mismatch','标记处的坡面和相邻地形接不上，请调整附近的崖线或坡口端点。'],
+    ['reserved port approach','标记处需要给相邻通道留出接入空间，请调整附近的崖线或路口。'],
+    ['no landing space for drawn ramp','坡口两侧没有可连通的落脚点，请检查相邻台地、岸线和道路。'],
     ['road outside map','这条路完全在图框外。道路可以出图，请让其中一段经过地图。'],
     ['unreachable bridge route','跨水道路的两端在可玩范围内无法连通。请检查标记处的道路及通往桥头的路段。'],
     ['unreachable bridge landing','跨水道路有一处桥头无法到达，请检查标记附近的岸线和坡口。'],
@@ -860,14 +863,18 @@ function explain(message) {
 }
 
 function reportError(message) {
-  const match=message.match(/\bat \((\d+),\s*(\d+)\)/);
+  // The first coordinate of a failed survey is the brush anchor.
+  // Prefer the conflicting cell when the planning detail supplies one.
+  const locations=Array.from(message.matchAll(/\bat \((\d+),\s*(\d+)\)/g));
+  const match=message.includes('no landing space for drawn ramp')?locations.at(-1):locations[0];
   const title=explain(message);
   let where='';
   if(match) {
     const at=[+match[1],+match[2]],position=cellCenter(at,doc.w);
     if(inside(position)) {
       problem=position;
-      where=' 地图格 ('+at.join(', ')+')';
+      const anchorOnly=locations.length===1&&message.includes('no landing space for drawn ramp');
+      where=(anchorOnly?' 坡口定位格 (':' 地图格 (')+at.join(', ')+')';
       $('locate').hidden=false;
     }
   }

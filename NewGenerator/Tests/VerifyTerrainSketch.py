@@ -364,6 +364,30 @@ def multiple_courses(args, raw):
     print(f'PASS {name} three closed rims, {len(covered)} distinct edges')
 
 
+def stacked_trail(args):
+    # The two rising grades share one flat row. The long arc crosses both
+    # highway grades and ends just past the existing eastern shoulder.
+    source = svg.ROOT / 'NewGenerator/Tests/Fixtures/StackedTrail.terrain.svg'
+    case = svg.generate(args, 'stacked-trail', source, '--terrain-wave', '100', '--connectivity', '35',
+                        '--slopes', '50', '--hills', '74', '--ore', '40')
+    svg.verify_case(args, case, None, None)
+    svg.verify_mouths(case, 1)
+    d = case / 'stages'
+    verify_road_ports(d)
+    verify_course(case, False, {(72, 127), (110, 71), (116, 127)})
+    grades = {svg.point(r): r['node'] for r in rows(d, 'confirmed-path-nodes') if r['kind'] == 'ramp'}
+    pavement = rows(d, 'confirmed-path-ramps')
+    cells = svg.decoded(case / 'map.yrm')
+    for at, low in [((110, 71), 0), ((110, 76), 4)]:
+        tread = [r for r in pavement if r['node'] == grades[at]]
+        require(Counter(int(r['level']) for r in tread) == {z: 2 for z in range(low, low + 4)}
+                and all(cells[svg.point(r)][:3] == tuple(int(r[k]) for k in ('tile', 'subtile', 'level'))
+                        for r in tread), f'{case}: overwritten stacked grade at {at}')
+    require(cells[110, 73][2] == 4 and cells[111, 73][2] == 4,
+            f'{case}: lost the common trail landing')
+    print(f'PASS {case} both trail grades and their shared landing in YRM')
+
+
 def trail_grade(args):
     # A diagonal trail reaches a cliff after a series of turns. The western
     # hill also crosses two separate grades of the same highway.
@@ -523,6 +547,7 @@ def run(args):
     highway_junctions(args)
     drawn_connections(args)
     trail_grade(args)
+    stacked_trail(args)
     curves = ('<polyline data-type="highway" points="48,120 106,81 162,70 213,112 267,165"/>',
               '<polyline data-type="trail" points="48,164 98,137 149,129 216,169 250,205"/>')
     for name, arms, shapes in [('curves', 0, curves), ('tee', 3, (HIGHWAY, BRANCH)),
