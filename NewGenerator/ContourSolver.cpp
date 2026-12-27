@@ -95,6 +95,24 @@ void IncludePassageWitness(std::vector<PassageWitness>& target,const PassageWitn
     }
 }
 
+// Only the two lost walk faces that meet at a corner can make a
+// diagonal collision part of a cut. Do not infer a collision or a
+// movable owner from distance alone.
+bool PassageWitness::BordersCut(Point cell) const
+{
+    const auto lost=[&](Point face) {
+        return std::ranges::any_of(obstructions,[&](const auto& item) {
+            return item.cell==face && !item.fixedContact;
+        });
+    };
+    for (auto p:cut) {
+        const int x=std::abs(p.x-cell.x),y=std::abs(p.y-cell.y);
+        if (x+y==1) return true;
+        if (x==1 && y==1 && lost({cell.x,p.y}) && lost({p.x,cell.y})) return true;
+    }
+    return false;
+}
+
 std::vector<PassageObstruction> ResolvePassageObstructions(
     const MapDomain& domain,const CliffRules& rules,
     std::span<const BoundaryPlacement> candidatePieces,
@@ -6031,13 +6049,11 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
         // is not evidence against the wall. Require an actual collision
         // from this window and the same live owner at that contact.
         if (passageContacts.empty() && !obstruction.passageWitnesses.empty()) {
-            std::set<Point> fringe;
-            for (const auto& witness:obstruction.passageWitnesses)
-                for (auto p:witness.cut) for (auto step:Direction) fringe.insert(p+step);
             for (const auto& hit:obstruction.contacts)
-                if (fringe.contains(hit.cell) && ground.Contains(hit.cell) &&
-                    owners[ground.Index(hit.cell)]==hit.piece)
-                    passageContacts.push_back(hit);
+                if (ground.Contains(hit.cell) && owners[ground.Index(hit.cell)]==hit.piece &&
+                    std::ranges::any_of(obstruction.passageWitnesses,[&](const auto& witness) {
+                        return witness.BordersCut(hit.cell);
+                    })) passageContacts.push_back(hit);
         }
         // An unseatable provisional joint can hide the obstacle. Release
         // against the first interval that actually encountered it.
@@ -6481,6 +6497,14 @@ void TerrainCurve::Pave(CurvePavingWork& work,std::uint32_t seed) const
                 if (blocker<selected[earliest].firstPiece) continue;
                 while (unwind>earliest && blocker<selected[unwind].firstPiece) --unwind;
             }
+            // A closing gap blocked solely by the head of a free ring
+            // straddles its arbitrary indexing seam. Use the available
+            // incoming joints together so the gap stays continuous when
+            // the head moves. Never reach past an earlier fixed contact.
+            if (contour.closed && ports_.empty() && i+1+nearbyJoints>=arcs && unwind>earliest &&
+                !failure->contacts.empty() && std::ranges::all_of(failure->contacts,[&](const auto& c) {
+                    return c.piece>=firstPiece && c.piece<selected[1].firstPiece;
+                })) unwind=earliest;
             // A passage cut on the incoming side can come from pieces that
             // never collided with the new candidate. Rewind far enough to
             // cover the earlier segment that produced those contacts, still

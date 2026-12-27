@@ -48,7 +48,24 @@ struct Survey {
     const CliffRules& rules;
     const HeightField& map=terrain.levels;
     int half=CliffRules::Highway().lanes/2;
-    const std::set<Point> retainedWater=terrain.water.RetainedEndpoints(map);
+    const std::set<Point> retainedWater=[&] {
+        auto ends=terrain.water.RetainedEndpoints(map);
+        // A river's retained station can lie well inside its mouth.
+        // On the physical frame the two exposed banks need independent
+        // outlets, even though neither is itself a river station.
+        for (const auto& bank:terrain.water.shores) if (!bank.closed && !bank.Edges().empty()) {
+            const auto include=[&](RimEdge edge,Point vertex) {
+                for (int y:{-1,0}) for (int x:{-1,0})
+                    if (!map.Contains(vertex+Point{x,y}) && map.Contains(edge.Low())) {
+                        ends.insert(edge.Low());
+                        return;
+                    }
+            };
+            include(bank.Edges().front(),bank.Edges().front().Start());
+            include(bank.Edges().back(),bank.Edges().back().End());
+        }
+        return ends;
+    }();
     const std::vector<Point> lips=[&] {
         std::vector<Point> cells;
         for (auto [upper,lower] : terrain.water.drops)
@@ -246,9 +263,10 @@ struct Survey {
         // outer lane, the flat apron and the dry shore face must all
         // fit before the first cell that must remain water.
         const int setback=std::max(margin+FlatApronReach,half+FlatApronReach+1);
-        return std::ranges::any_of(retainedWater,[&](Point q) {
-            return std::max(std::abs(p.x-q.x),std::abs(p.y-q.y))<=setback;
-        });
+        for (auto it=retainedWater.lower_bound({p.x-setback,p.y-setback});
+            it!=retainedWater.end() && it->x<=p.x+setback;++it)
+            if (std::abs(p.y-it->y)<=setback) return true;
+        return false;
     }
     bool LevelGround(Point p,int margin,bool clip=false) const {
         if (!map.Contains(p) || At(p).waterOwner || NearRetainedEndpoint(p,margin)) return false;

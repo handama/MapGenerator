@@ -38,6 +38,36 @@ void Frame(int width,int height,int offset,int angle,int reach,bool nested)
         (reach && !top.contains(at+side))) throw std::runtime_error("unpaired frame contact");
 }
 
+// Open bow clipped at both ends. The extra stair on the final
+// shoulder used to cause a split even with both planes out of play.
+bool Bow(int turn,int offset,int length,int z,bool occupied)
+{
+    HeightField map(130,130);
+    const int left=(turn+1)%4,right=(turn+2)%4;
+    const Point a=Direction[left],b=Direction[right];
+    auto p=map.symmetry.center+Point{offset*(a.x-b.x),offset*(a.y-b.y)};
+    while (map.Contains(p-a-b)) p=p-a-b;
+    if (map.Contains(p-a)) p=p-a;
+    if (map.Contains(p-b)) p=p-b;
+    std::vector<RimEdge> edges;
+    for (int i=0;i<length;++i) {edges.push_back({p,left});p=p+b;}
+    p=p-b;
+    for (int i=0;i<length;++i) {edges.push_back({p,right});p=p-a;}
+    p=p+b;
+    edges.push_back({p,left});edges.push_back({p,right});
+    const bool visible=std::ranges::any_of(edges,[&](RimEdge e) {
+        return map.InsideLocalSize(e.high,z+4) || map.InsideLocalSize(e.Low(),z);
+    });
+    const std::array rims{Contour{z,false,edges}};
+    std::vector<bool> locked(map.Extent()*map.Extent());
+    if (occupied) locked[map.Index(edges[length].high)]=true;
+    CurveFootprints seams;
+    ExposeBoundaryContacts(map,rims,locked,{},seams);
+    const bool outside=!map.InsideLocalSize(p,z+4);
+    if (seams.empty()==(outside && (visible || occupied))) throw std::runtime_error("wrong contact on bow");
+    return !visible;
+}
+
 // Action images of a notch terminate on different sides of the map
 // vertex. Their interior shoulders can differ, the openings cannot.
 void Corner(MapSymmetry::Transform transform,int side,int overhang,bool split)
@@ -168,6 +198,17 @@ int main()
             }
         }
     std::cout<<"frame variants "<<passed<<" passed, "<<missed<<" failed\n";
+    int bowls=0,exterior=0;
+    for (int turn=0;turn<4;++turn) for (int offset:{-27,-3,14,26})
+        for (int length:{3,4,5,6,10,14,20}) for (int z:{0,4,8}) for (bool occupied:{false,true}) {
+            try {exterior+=Bow(turn,offset,length,z,occupied);++bowls;}
+            catch (const std::exception& e) {
+                std::cout<<"FAIL bow "<<turn<<" "<<offset<<" "<<length<<" "<<z<<" "<<occupied<<" "<<e.what()<<"\n";
+                return 1;
+            }
+        }
+    if (!exterior || exterior==bowls) return 1;
+    std::cout<<"frame bows "<<bowls<<" including "<<exterior<<" fully exterior\n";
     int skirts=0,wrong=0;
     for (int angle=0;angle<4;++angle) for (int offset:{-11,0,13}) for (int width:{1,4,9})
         for (int condition=0;condition<4;++condition) for (bool paired:{false,true}) {

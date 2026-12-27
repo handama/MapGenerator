@@ -38,6 +38,31 @@ void Through(const CliffRules& rules,int axis,int side,int gap,int delta,int lev
     if (!first) test(c.begin,before-1,false);
 }
 
+// A clipped shore fixes a wet terminal independently of any river
+// station. A split in the interior needs no extra road exclusion.
+void Outlet(const CliffRules& rules,int angle,int side,int offset,int inset,int margin)
+{
+    TerrainPlan terrain{HeightField(90,90)};
+    auto& map=terrain.levels;
+    DescribeRegionLevels({},map);
+    const auto a=Direction[angle],b=Direction[(angle+1)%4];
+    auto p=map.symmetry.center+Point{offset*(a.x-b.x),offset*(a.y-b.y)};
+    while (map.Contains(p-a-b)) p=p-a-b;
+    if (map.Contains(p-a)) p=p-a;
+    if (map.Contains(p-b)) p=p-b;
+    for (int i=0;i<inset;++i) p=p+a+b;
+    const RimEdge edge{p,(angle+side)%4};
+    terrain.water.shores.emplace_back(0,false,std::vector{edge},1);
+    LocalWalkGraph walking(map,terrain.wet,{});
+    const Survey survey{terrain,walking,false,rules};
+    const auto setback=std::max(margin,survey.half+1)+FlatApronReach;
+    for (int dx=-setback-1;dx<=setback+1;++dx) for (int dy=-setback-1;dy<=setback+1;++dy) {
+        const bool expected=!inset && std::max(std::abs(dx),std::abs(dy))<=setback;
+        if (survey.NearRetainedEndpoint(edge.Low()+Point{dx,dy},margin)!=expected)
+            throw std::logic_error("wrong wet outlet clearance");
+    }
+}
+
 void Spacing(int sign,int scale,int hole,int shift,int gap)
 {
     std::vector<int> axes;
@@ -63,7 +88,12 @@ int wmain(int argc,wchar_t** argv)
 {
     if (argc!=3) return 2;
     const auto rules=CliffRules::Load(argv[1],argv[2],true,true,true,{true,true});
-    int strips=0,spans=0;
+    int strips=0,spans=0,outlets=0;
+    for (int angle=0;angle<4;++angle) for (int side:{0,1}) for (int offset:{-17,1,22})
+        for (int inset:{0,2,9}) for (int margin:{1,3,6}) {
+            Outlet(rules,angle,side,offset,inset,margin);++outlets;
+        }
+    std::cout<<"wet outlets "<<outlets<<" passed\n";
     for (int axis:{0,1}) for (int side:{-1,1}) for (int gap=0;gap<=5;++gap)
         for (int station:{-16,0,13}) for (int z:{0,4}) for (bool water:{false,true}) for (bool cache:{false,true}) {
             Through(rules,axis,side,gap,station,z,water,cache);++strips;

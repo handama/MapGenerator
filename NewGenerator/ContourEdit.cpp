@@ -2684,38 +2684,58 @@ void ExposeBoundaryContacts(const MapDomain& map,std::span<const Contour> rims,
     std::set<Point> retained;
     for (const auto& group : {cells,std::span<const CurveFootprint>(seams)})
         for (const auto& area : group) retained.insert(area.body.begin(),area.body.end());
-    for (std::size_t id=0; id<rims.size(); ++id) for (int side : {BoundaryProfile::RightLayer,BoundaryProfile::LeftLayer}) {
+    const auto onFrame=[&](Point v) {
+        for (const auto d : {Point{},Point{-1,0},Point{0,-1},Point{-1,-1}})
+            if (!map.Contains(v+d)) return true;
+        return false;
+    };
+    const auto claimed=[&](Point p) {
+        return map.Contains(p) && ((!locked.empty() && locked[map.Index(p)]) || retained.contains(p));
+    };
+    for (std::size_t id=0; id<rims.size(); ++id) {
         const auto& rim=rims[id];
         const auto& profile=ProfileFor(rim);
-        const auto current=profile.SurfaceForSide(rim,side);
-        std::map<Point,RimEdge> interval;
-        std::set<Point> contacts;
-        const auto flush=[&] {
-            // Do not ask a clipped end to retract its entire outline
-            // merely because it starts and finishes on the perimeter.
-            // Actual occupants and retained faces are already recorded.
-            if (contacts.size()>1 && std::ranges::any_of(rim.Edges(),[&](RimEdge e) {
-                return !interval.contains(side ? e.high : e.Low());
-            })) for (const auto& [p,edge] : interval) {
-                    ContactArea(seams,{id,side^1,ArcAnchor::Through,edge}).push_back(p);
-                    retained.insert(p);
+        const auto& edges=rim.Edges();
+        // A free arc clipped at both ends with neither face in play is
+        // already an exterior cap. Splitting its short contact runs can
+        // erase the entire cap, depending on which end is visited first.
+        const int high=profile.SurfaceForSide(rim,BoundaryProfile::RightLayer).level;
+        const int low=profile.SurfaceForSide(rim,BoundaryProfile::LeftLayer).level;
+        if (!rim.closed && !edges.empty() && onFrame(edges.front().Start()) && onFrame(edges.back().End())
+            && std::ranges::none_of(edges,[&](RimEdge e) {
+                return map.InsideLocalSize(e.high,high) || map.InsideLocalSize(e.Low(),low)
+                    || claimed(e.high) || claimed(e.Low());
+            })) continue;
+        for (int side : {BoundaryProfile::RightLayer,BoundaryProfile::LeftLayer}) {
+            const auto current=profile.SurfaceForSide(rim,side);
+            std::map<Point,RimEdge> interval;
+            std::set<Point> contacts;
+            const auto flush=[&] {
+                // Do not ask a clipped end to retract its entire outline
+                // merely because it starts and finishes on the perimeter.
+                // Actual occupants and retained faces are already recorded.
+                if (contacts.size()>1 && std::ranges::any_of(rim.Edges(),[&](RimEdge e) {
+                    return !interval.contains(side ? e.high : e.Low());
+                })) for (const auto& [p,edge] : interval) {
+                        ContactArea(seams,{id,side^1,ArcAnchor::Through,edge}).push_back(p);
+                        retained.insert(p);
+                    }
+                interval.clear();
+                contacts.clear();
+            };
+            for (auto edge : rim.Edges()) {
+                const auto at=side ? edge.high : edge.Low();
+                if (!map.Contains(at) || map.InsideLocalSize(at,current.level)
+                    || claimed(at)
+                    || std::ranges::all_of(Direction,[&](Point d) { return map.Contains(at+d); })) {
+                    flush();continue;
                 }
-            interval.clear();
-            contacts.clear();
-        };
-        for (auto edge : rim.Edges()) {
-            const auto at=side ? edge.high : edge.Low();
-            if (!map.Contains(at) || map.InsideLocalSize(at,current.level)
-                || (!locked.empty() && locked[map.Index(at)]) || retained.contains(at)
-                || std::ranges::all_of(Direction,[&](Point d) { return map.Contains(at+d); })) {
-                flush();continue;
+                interval.try_emplace(at,edge);
+                for (const auto v : {edge.Start(),edge.End()})
+                    if (onFrame(v)) contacts.insert(v);
             }
-            interval.try_emplace(at,edge);
-            for (const auto v : {edge.Start(),edge.End()})
-                for (const auto d : {Point{},Point{-1,0},Point{0,-1},Point{-1,-1}})
-                    if (!map.Contains(v+d)) contacts.insert(v);
+            flush();
         }
-        flush();
     }
 }
 

@@ -29,6 +29,22 @@ LocalWalkGraph Walking(const TerrainPlan& terrain,const RampPlan& plan,std::span
     return walk;
 }
 
+// A raised deck can still be crossed on the lower floor. The parts
+// shaded by the actual heads cannot be cleared by changing a tile
+// under the overlay, just as in the final walking graph.
+void BridgeObstructions(const MapDomain& map,const CliffRules& rules,const FixedSpace& space,
+    const LocalWalkGraph& walk,std::vector<Point>& cells)
+{
+    for (auto p:space.body) if (!space.overlays.contains(p) && map.Contains(p)) cells.push_back(p);
+    if (!rules.CliffBacks().enabled) return;
+    for (auto [p,deck]:space.overhead.Cells()) if (map.Contains(p)) {
+        const auto floor=walk.Level(walk.Index(p));
+        if (floor<deck && CliffShadow(p,floor,true,[&](Point q) {
+            return map.Contains(q) ? space.tops.Plane(q).value_or(MapDomain::Outside) : MapDomain::Outside;
+        })) cells.push_back(p);
+    }
+}
+
 int Radius(Point a,Point b) { return std::max(std::abs(a.x-b.x),std::abs(a.y-b.y)); }
 Point Times(Point u,int n) { return {u.x*n,u.y*n}; }
 
@@ -1346,8 +1362,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
     // A deck is a new connection, but its native supports also consume
     // ground. Include existing supports before pricing any alternatives.
     const auto foundations=[&](const FixedSpace& space,std::vector<Point>& cells) {
-        for (auto p : space.body)
-            if (!space.overlays.contains(p) && map.Contains(p)) cells.push_back(p);
+        BridgeObstructions(map,rules,space,terrainWalk,cells);
     };
     std::vector<Point> existing;
     for (const auto& [id,space] : map.fixtures.Items())

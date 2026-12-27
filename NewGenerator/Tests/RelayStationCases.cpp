@@ -119,6 +119,64 @@ bool PlotGrades(const CliffRules& rules)
 
 // A deck running into a corner must descend before it when carrying
 // the upper shelf round the bend would trap the next grade at a home.
+// Both bridge heads are real. A low bank connecting them may have
+// enough length for two grades but no dry shoulders for their wings.
+void BridgeBends(const CliffRules& rules)
+{
+    int joined=0,graded=0;
+    for (int from=0;from<4;++from) for (int hand:{1,3}) {
+        TerrainPlan terrain{HeightField(90,90)};
+        auto& map=terrain.levels;
+        DescribeRegionLevels({},map);
+        const auto center=map.symmetry.center;
+        const int to=(from+hand)%4;
+        auto profile=CliffRules::Highway();
+        profile.fit=GuideFit::Follow;
+        DistrictLink road{from%2,2,0,center};
+        for (int end:{0,1}) {
+            const int f=end ? to : from;
+            const auto tip=PathEnd::ToBoundary(map,center,f,profile.lanes);
+            road.ends[end]={tip.terminal,f,CliffPort::Center};
+        }
+        auto graph=PathGraph::Plan(map,std::array{PathDemand{road,profile}},rules.PathFixtures());
+        const auto& path=graph.Sections().front();
+        const auto line=path.Guide();
+        const int bend=int(std::ranges::find(line,center)-line.begin());
+        for (int half:{2,3,8,12}) {
+            std::vector<RegionSpan> water;
+            for (int y=-31;y<=31;++y) for (int x=-31;x<=31;++x) {
+                const auto u=Direction[from],v=Direction[to];
+                const int a=x*u.x+y*u.y,b=x*v.x+y*v.y;
+                if ((a>=0 && std::abs(b)<=half) || (b>=0 && std::abs(a)<=half)) continue;
+                water.push_back({center.y+y,center.x+x,center.x+x+1});
+            }
+            const auto bank=OutlineRegionSpans(UnionRegionSpans(std::move(water)),false);
+            terrain.wet=CurveRegionValues(map.Extent(),std::array{CurveRegionSource{1,bank}});
+            for (int left:{8,12,16}) for (int right:{14,17,21}) {
+                PathIntervals plan(int(line.size()),{PathRun::Land,4});
+                const int p=bend-left,q=bend+right;
+                plan.Set({p-15,p},{PathRun::HighBridge,4});
+                plan.Set({p+1,q-1},{PathRun::Land,0});
+                plan.Set({q,q+15},{PathRun::HighBridge,4});
+                FixedSpace fixed;
+                ProjectPathStations(path,plan,terrain,rules,fixed,0);
+                Check(plan.At(p-8).form==PathRun::HighBridge && plan.At(q+8).form==PathRun::HighBridge,
+                    "lost a bridge at the bend");
+                const bool low=std::ranges::any_of(plan.Starts(),[](const auto& step) {
+                    return step.second==PathRun{PathRun::Land,0};
+                });
+                if (low!=(half>=8)) {
+                    std::cout<<"bend "<<from<<" "<<hand<<" "<<half<<" "<<left<<" "<<right<<" "<<low<<std::endl;
+                    throw std::logic_error("incorrect grade pair");
+                }
+                if (low) ++graded;
+                else ++joined;
+            }
+        }
+    }
+    std::cout<<"bridge bends "<<joined<<" connected, "<<graded<<" with two grades\n";
+}
+
 bool PlotBends(const CliffRules& rules)
 {
     int passed=0,bad=0;
@@ -318,6 +376,7 @@ int wmain(int argc,wchar_t** argv)
 {
     if (argc!=3) return 2;
     const auto rules=CliffRules::Load(argv[1],argv[2],true,true,true,{true,true});
+    BridgeBends(rules);
     CoupledGrades(rules);
     const bool plots=PlotGrades(rules);
     const bool bends=PlotBends(rules);

@@ -643,6 +643,38 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
             }
             return true;
         };
+        // Two elevated heads on a single low interval synthesize a
+        // down/up pair. Keep that pair only if both grades can seat
+        // their wings on dry ground in station order. Otherwise carry
+        // the common landing through the turn, keeping both heads.
+        // True changes on land and anchored stations are independent.
+        for (std::size_t j=1;j+2<steps.size();) {
+            const auto& left=steps[j-1];
+            const auto& right=steps[j+2];
+            const auto& down=steps[j];
+            const auto& up=steps[j+1];
+            if (left.before.form!=PathRun::HighBridge || right.after.form!=PathRun::HighBridge ||
+                down.before!=up.after || down.before.level<=down.after.level ||
+                down.after.form!=PathRun::Land || down.Station(down.seat)!=left.seat.last ||
+                up.Station(up.seat)!=right.seat.first+1) {++j;continue;}
+            int from=left.seat.last-a;
+            const int end=right.seat.first-a;
+            const auto dry=[&](const Change& change) {
+                for (;from+change.Width()<=end;++from) {
+                    const CurveCut cut{from,from+change.Width()};
+                    if (!fits(change,cut)) continue;
+                    const auto grade=declare(change,cut);
+                    if (std::ranges::any_of(grade.sockets,[&](Point p) {
+                        return !map.Contains(p) || surface(p).waterOwner;
+                    })) continue;
+                    from=cut.last;
+                    return true;
+                }
+                return false;
+            };
+            if (dry(down) && dry(up)) ++j;
+            else steps.erase(steps.begin()+j,steps.begin()+j+2);
+        }
         const auto capacity=[&]() {
             int start=0;
             for (const auto& item : steps) {

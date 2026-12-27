@@ -1309,8 +1309,122 @@ struct BankRelay {
     BankApproach first,last;
 };
 
+// A single bend has two exposed banks. A straight axis can also carry
+// several islands. Split the distance between the usable three-lane rows,
+// not between the outermost cells of two circular caps. The station set is
+// reflected with the axis. Only a crossing exchanged with itself needs
+// an even number of islands when its midpoint falls between two cells.
+static std::vector<int> RelayStations(int length,bool exchanged)
+{
+    constexpr int r=BankRelay::Radius-1,diameter=2*r;
+    constexpr int step=diameter+SingleWaterGap;
+    int count=(length+diameter-1)/step;
+    if (exchanged && count%2 && length%2) ++count;
+    if (!count || length<count*diameter+(count+1)*(2*ShoreClearance+1)) return {};
+    std::vector<int> centres(count);
+    for (int j=0;j*2<count;++j) {
+        const int station=((j+1)*(length+diameter)+(count+1)/2)/(count+1)-r;
+        centres[j]=station;
+        centres[count-1-j]=length-station;
+    }
+    return centres;
+}
+
+static bool RelaySpace(const HeightField& map,const CurveRegionValues& wet,Point p)
+{
+    if (!map.InsideLocalSize(p,0)) return false;
+    const int id=wet[map.Index(p)];
+    if (!id) return false;
+    constexpr int extent=BankRelay::Radius+ShoreClearance;
+    for (int y=-extent;y<=extent;++y) for (int x=-extent;x<=extent;++x) {
+        if (x*x+y*y>extent*extent) continue;
+        const auto q=p+Point{x,y};
+        if (!map.InsideLocalSize(q,0) || wet[map.Index(q)]!=id) return false;
+    }
+    return true;
+}
+
+// Only components for which neither a single landing nor a shared turn
+// exists need a multi-span crossing. Pay for every member of a symmetry
+// orbit together. All pads and connections enter the original water plan.
+static void JoinWideReaches(const HeightField& map,const CurveRegionValues& wet,
+    std::span<const BankApproach> axes,Labels& groups,std::vector<BankApproach>& chosen,
+    std::vector<Point>& centres)
+{
+    const auto& action=map.symmetry;
+    using Axis=std::pair<Point,Point>;
+    std::map<Axis,const BankApproach*> placed;
+    for (const auto& a:axes) if (groups[a.from]!=groups[a.to]) placed[{a.a,a.b}]=&a;
+    struct Family {
+        struct Line { const BankApproach* axis; std::vector<int> stations; };
+        std::vector<Line> lines;
+    };
+    std::vector<Family> families;
+    for (auto [key,c]:placed) {
+        const bool exchanged=action.Enabled() && action.order%2==0 &&
+            action.Map(c->a,action.order/2)==c->b && action.Map(c->b,action.order/2)==c->a;
+        const auto stations=RelayStations(c->length,exchanged);
+        if (stations.empty()) continue;
+        Family f{{{c,stations}}};
+        bool complete=true;
+        for (int k=1;k<action.order;++k) {
+            auto a=action.Map(key.first,k),b=action.Map(key.second,k);
+            const bool reversed=b<a;
+            if (reversed) std::swap(a,b);
+            if (Axis{a,b}==key && action.order%k==0) break;
+            const auto it=placed.find({a,b});
+            if (it==placed.end() || it->first<key || it->second->length!=c->length ||
+                std::ranges::any_of(f.lines,[&](const auto& prior) {
+                    return prior.axis->Overlaps(a,b,2*BankRelay::Radius+ShoreClearance);
+                })) {complete=false;break;}
+            auto& member=f.lines.emplace_back(Family::Line{it->second,stations});
+            if (reversed) {
+                for (auto& s:member.stations) s=c->length-s;
+                std::ranges::reverse(member.stations);
+            }
+        }
+        if (complete) families.push_back(std::move(f));
+    }
+    const auto rank=[](const Family& f) {
+        const auto& a=*f.lines.front().axis;
+        return std::tuple{f.lines.size()*(1+f.lines.front().stations.size()),-a.slack,a.length,a.a};
+    };
+    std::ranges::sort(families,{},rank);
+    for (const auto& f:families) {
+        if (std::ranges::all_of(f.lines,[&](const auto& line){
+            return groups[line.axis->from]==groups[line.axis->to];
+        })) continue;
+        const auto clear=[&](const Family::Line& line) {
+            const auto* c=line.axis;
+            constexpr int reach=BankRelay::Radius+ShoreClearance;
+            for (const auto& other:chosen) if (other.Overlaps(c->a,c->b,reach)) return false;
+            const BridgeSpan span{c->a,c->b,0,false,false};
+            for (int s:line.stations) if (!RelaySpace(map,wet,span.At(s,0))) return false;
+            return true;
+        };
+        if (!std::ranges::all_of(f.lines,clear)) continue;
+        for (const auto& [c,stations]:f.lines) {
+            const BridgeSpan span{c->a,c->b,0,false,false};
+            int prior=c->from,start=0;
+            const auto leg=[&](int end,int id) {
+                chosen.push_back({span.At(start,0),span.At(end,0),prior,id,end-start,c->slack});
+                prior=id;
+            };
+            constexpr int r=BankRelay::Radius-1;
+            for (int s:stations) {
+                centres.push_back(span.At(s,0));
+                leg(s-r,int(groups.size()+centres.size()-1));
+                start=s+r;
+            }
+            leg(c->length,c->to);
+            const int a=groups[c->from],b=groups[c->to];
+            std::ranges::replace(groups,a,b);
+        }
+    }
+}
+
 static std::vector<BankRelay> SurveyTurns(const HeightField& map,const BankNetwork& banks,
-    Labels groups,const CurveRegionValues& wet,std::span<const Contour> rims,std::span<const BankApproach> direct)
+    Labels& groups,const CurveRegionValues& wet,std::span<const Contour> rims,std::span<const BankApproach> direct)
 {
     using Relay=BankRelay;
     constexpr int radius=Relay::Radius;
@@ -1364,17 +1478,7 @@ static std::vector<BankRelay> SurveyTurns(const HeightField& map,const BankNetwo
         if (a.bank>=b.bank || groups[a.bank]==groups[b.bank] || a.dir==b.dir) continue;
         const Turn turn{p,a,b};
         if (std::ranges::any_of(direct,[&](const auto& deck){return conflicts(turn,deck);})) continue;
-        const auto clear=[&] {
-            const int id=wet[map.Index(p)];
-            constexpr int extent=radius+ShoreClearance;
-            for (int y=-extent;y<=extent;++y) for (int x=-extent;x<=extent;++x) {
-                if (x*x+y*y>extent*extent) continue;
-                const auto q=p+Point{x,y};
-                if (!map.InsideLocalSize(q,0) || wet[map.Index(q)]!=id) return false;
-            }
-            return true;
-        };
-        if (clear()) choices.push_back(turn);
+        if (RelaySpace(map,wet,p)) choices.push_back(turn);
     }
     // A turn can have a fixed centre or rotate onto a distinct landing.
     // Pair the actual tips, not only the centres: on a concave bank two
@@ -1575,8 +1679,9 @@ std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
         return BoundarySurfaceCell{0,wet[map.Index(p)]};
     },BankNetwork::Coast::Movable,homes);
     if (banks.land.size()<2) return {};
-    auto choices=MainlandAxes(map,banks,wet,rims);
-    std::erase_if(choices,[](const auto& site){return site.length>MainlandReach;});
+    const auto axes=MainlandAxes(map,banks,wet,rims);
+    std::vector<BankApproach> choices;
+    for (const auto& site:axes) if (site.length<=MainlandReach) choices.push_back(site);
     CrossingForest forest(Labels(banks.land.size()+1,1),choices);
     std::map<int,std::vector<RegionSpan>> caps;
     std::vector<Point> fixed;
@@ -1588,10 +1693,15 @@ std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
             const int a=groups[axis.from],b=groups[axis.to];
             std::ranges::replace(groups,a,b);
         }
-        const auto turns=SurveyTurns(map,banks,std::move(groups),wet,rims,forest.sites);
-        int relay=int(banks.land.size());
+        const auto turns=SurveyTurns(map,banks,groups,wet,rims,forest.sites);
         for (const auto& turn:turns) {
-            const auto p=turn.centre;
+            forest.sites.push_back(turn.first);
+            forest.sites.push_back(turn.last);
+            fixed.push_back(turn.centre);
+        }
+        JoinWideReaches(map,wet,axes,groups,forest.sites,fixed);
+        int relay=int(banks.land.size());
+        for (auto p:fixed) {
             ++extra.at(wet[map.Index(p)]);
             ++relay;
             constexpr int r=BankRelay::Radius;
@@ -1599,9 +1709,6 @@ std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
                 const int width=int(std::sqrt(r*r-dy*dy));
                 caps[relay].push_back({p.y+dy,p.x-width,p.x+width+1});
             }
-            forest.sites.push_back(turn.first);
-            forest.sites.push_back(turn.last);
-            fixed.push_back(p);
         }
     }
     ProjectLandings(forest.sites,false,caps,fixed,map.symmetry.Enabled() ? int(banks.land.size()) : 0);

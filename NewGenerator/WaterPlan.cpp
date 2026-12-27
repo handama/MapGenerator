@@ -3,6 +3,7 @@
 #include "RiverCourse.h"
 #include "RegionalPlan.h"
 #include "GameplaySymmetry.h"
+#include "FrameContacts.h"
 #include "../MapGenerator/MapGenControls.h"
 
 #include <algorithm>
@@ -36,6 +37,48 @@ std::vector<Contour> ClipBanks(const HeightField& boundary,const WaterBody& regi
         banks.insert(banks.end(),std::make_move_iterator(clipped.begin()),std::make_move_iterator(clipped.end()));
     }
     return banks;
+}
+
+// A one-cell tangent splits an otherwise continuous bank into two
+// apparent exits. Remove only a free exterior tip, using the same test
+// as relief outlines. Keep actual mouths and the last open frontage.
+bool TrimIncidentalContacts(const MapDomain& map,WaterBody& body,std::span<const Contour> shores,
+    std::span<const RegionSpan> inside)
+{
+    const auto openings=std::ranges::count_if(shores,[](const Contour& bank){return !bank.closed;});
+    if (!openings) return false;
+    // The short diagonal can leave a single dry row instead of a wet
+    // tangent. That row has no edge-neighbour through the corner. Give
+    // it the same continuous bank, with one full dry cell to spare.
+    const auto wet=[&](Point p){return map.Contains(p) && Covers(inside,p);};
+    std::vector<RegionSpan> cut;
+    int trimmed=0;
+    for (int y=1;y<map.Extent();++y) {
+        const auto [first,last]=map.AxisRange(y);
+        if (last<=first) continue;
+        for (int x:{first,last}) for (int k=0;k<4;++k) {
+            const Point r{x,y},a=Direction[k],b=Direction[(k+1)%4];
+            if (map.Contains(r-a) || map.Contains(r-b)) continue;
+            const bool atEdge=wet(r);
+            const auto p=atEdge ? r : r+a;
+            if (!wet(p) || wet(p-b) || !IsolatedSquareCorner(map,p,a,b,wet)) continue;
+            const auto live=[&](Point q){return map.InsideLocalSize(q,body.level);};
+            if (live(p) || (atEdge && (live(p+a) || live(p+b)))) continue;
+            std::vector<RegionSpan> part{{p.y,p.x,p.x+1}};
+            if (atEdge) for (auto q:{p+a,p+b}) part.push_back({q.y,q.x,q.x+1});
+            part=UnionRegionSpans(std::move(part));
+            if (body.CarriesReach(part) || std::ranges::any_of(body.openMouths,[&](const auto& entry) {
+                return Covers(part,entry.first) || Covers(part,entry.second.lip);
+            })) continue;
+            trimmed+=atEdge;
+            if (trimmed>=openings) return false;
+            cut.insert(cut.end(),part.begin(),part.end());
+        }
+    }
+    if (cut.empty()) return false;
+    auto trim=OutlineRegionSpans(UnionRegionSpans(std::move(cut)),false);
+    body.rims=CombineRegionRims(body.rims,trim,RimOperation::Subtract,false);
+    return true;
 }
 
 // Clipping an open water body can leave a separate dry cap beyond
@@ -372,6 +415,10 @@ int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region,
     region.lakeFollowsRims=whole(region.lakeBasins);
     region.seaFollowsRims=whole(region.seaBasins);
     const auto occupied=plan.SurveyExtent(boundary);
+    if (TrimIncidentalContacts(boundary,region,shores,inside)) {
+        shores=ClipBanks(boundary,region,plan.regions.size()+1);
+        inside=RegionInterior(region.rims,boundary.Extent());
+    }
     if (AbsorbExteriorCaps(boundary,region,shores,clearings,occupied)) {
         shores=ClipBanks(boundary,region,plan.regions.size()+1);
         inside=RegionInterior(region.rims,boundary.Extent());
