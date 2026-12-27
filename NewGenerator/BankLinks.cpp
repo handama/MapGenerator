@@ -220,6 +220,95 @@ constexpr int LandingShortfall(int length)
     return std::max(0,length+2*BankApproach::HalfWidth-SingleWaterGap);
 }
 
+// One direct landing, or the complete symmetry orbit when shaping a
+// new dry head. Candidate indices carry the original survey preference.
+using LandingOrbit=std::vector<const BankApproach*>;
+using LandingIds=std::vector<std::size_t>;
+struct LandingForest {
+    std::vector<LandingOrbit> options;
+    LandingIds best;
+    int rank=0;
+
+    static int Join(Labels& partition,const BankApproach& s) {
+        const int a=partition[s.from],b=partition[s.to];
+        if (a==b) return 0;
+        std::ranges::replace(partition,a,b);
+        return 1;
+    }
+    int Join(Labels& partition,std::size_t id) const {
+        int gain=0;
+        for (auto s:options[id]) gain+=Join(partition,*s);
+        return gain;
+    }
+    bool Useful(const Labels& partition,std::size_t id) const {
+        return std::ranges::any_of(options[id],[&](auto s){return partition[s->from]!=partition[s->to];});
+    }
+    bool Conflict(std::size_t a,std::size_t b) const {
+        // Keep exactly the head setback in survey order, even when
+        // the more constrained bank is considered first.
+        if (b<a) std::swap(a,b);
+        for (auto s:options[a]) for (auto t:options[b])
+            if (s->Overlaps(t->a,t->b,BankApproach::Apron)) return true;
+        return false;
+    }
+
+    // The rank of the unrestricted graph is an upper bound. A forest
+    // with disjoint approaches supplies a witness for the lower bound.
+    // Most surveys close the gap in a single linear pass.
+    void Solve(const Labels& partition,const LandingIds& live,LandingIds& fixed,int merged) {
+        auto relaxed=partition,witness=partition;
+        int upper=merged,lower=merged;
+        LandingIds kept;
+        for (auto i:live) {
+            upper+=Join(relaxed,i);
+            if (!Useful(witness,i) || std::ranges::any_of(kept,[&](auto j){return Conflict(j,i);})) continue;
+            lower+=Join(witness,i);
+            kept.push_back(i);
+        }
+        if (lower>rank) {
+            rank=lower;
+            best=fixed;
+            best.insert(best.end(),kept.begin(),kept.end());
+        }
+        if (upper<=rank) return;
+
+        // Branch on the component with the fewest remaining exits.
+        // Every forest either has a first exit there, or leaves it
+        // separate. The latter matters when not all banks can join.
+        std::vector<LandingIds> exits(partition.size());
+        for (auto i:live) for (auto s:options[i]) {
+            const int a=partition[s->from],b=partition[s->to];
+            if (a!=b) for (const int k:{a,b})
+                if (exits[k].empty() || exits[k].back()!=i) exits[k].push_back(i);
+        }
+        const LandingIds* cut=nullptr;
+        for (const auto& row:exits)
+            if (!row.empty() && (!cut || row.size()<cut->size())) cut=&row;
+        if (!cut) return;
+        const auto incident=[&](std::size_t i){return std::ranges::binary_search(*cut,i);};
+        LandingIds remaining;
+        remaining.reserve(live.size());
+        for (auto i:*cut) {
+            auto next=partition;
+            const int gain=Join(next,i);
+            remaining.clear();
+            for (auto j:live) {
+                if (j<=i && incident(j)) continue;
+                if (Useful(next,j) && !Conflict(i,j)) remaining.push_back(j);
+            }
+            fixed.push_back(i);
+            Solve(next,remaining,fixed,merged+gain);
+            fixed.pop_back();
+            if (upper<=rank) return;
+        }
+        // Omitting this whole cut loses at least one possible merge.
+        if (upper-1<=rank) return;
+        remaining.clear();
+        for (auto j:live) if (!incident(j)) remaining.push_back(j);
+        Solve(partition,remaining,fixed,merged);
+    }
+};
+
 struct CrossingForest {
     std::vector<BankApproach> sites;
     int exposed=0,totalSpan=0;
@@ -229,47 +318,48 @@ struct CrossingForest {
         std::map<Axis,const BankApproach*> projected;
         if (action && action->Enabled() && action->Exact())
             for (const auto& c:choices) if (LandingShortfall(c.length)) projected.emplace(Axis{c.a,c.b},&c);
-        Labels parent(link.size());
-        std::iota(parent.begin(),parent.end(),0);
-        const auto root=[&](int n){while (parent[n]!=n) n=parent[n]; return n;};
-        for (const auto& site : existing) parent[root(site.from)]=root(site.to);
-        for (const auto& site : choices) {
-            if (link[site.from]!=link[site.to]) continue;
+        Labels partition(link.size());
+        std::iota(partition.begin(),partition.end(),0);
+        for (const auto& site:existing) LandingForest::Join(partition,site);
+        LandingForest plan;
+        std::set<Axis> grouped;
+        LandingIds live,fixed;
+        for (const auto& site:choices) {
+            if (link[site.from]!=link[site.to] || grouped.contains({site.a,site.b})) continue;
             if (std::ranges::any_of(existing,[&](const auto& prior){
                 return prior.Overlaps(site.a,site.b,0);
             })) continue;
-            const int u=root(site.from),v=root(site.to);
-            if (u==v || std::ranges::any_of(sites,[&](const auto& prior){
-                return prior.Overlaps(site.a,site.b,BankApproach::Apron);
-            })) continue;
-            // A span that needs new dry land is a commitment to all of
-            // its images. Joining the first pair of components must not
-            // discard another landing that will carry the same crossing.
-            const auto add=[&](const BankApproach& c) {
-                sites.push_back(c);
-                parent[root(c.from)]=root(c.to);
-                exposed+=BankApproach::HalfWidth-c.slack;
-                totalSpan+=c.length;
-            };
-            if (projected.empty() || !LandingShortfall(site.length)) { add(site); continue; }
-            std::vector<const BankApproach*> orbit{&site};
-            bool complete=true;
-            for (int k=1;k<action->order;++k) {
-                auto a=action->Map(site.a,k),b=action->Map(site.b,k);
-                if (b<a) std::swap(a,b);
-                if (a==site.a && b==site.b) break;
-                const auto it=projected.find({a,b});
-                const auto near=[&](const auto& c){return c.Overlaps(a,b,BankApproach::Apron);};
-                if (it==projected.end() || it->second->length!=site.length ||
-                    link[it->second->from]!=link[it->second->to] ||
-                    std::ranges::any_of(sites,near) || std::ranges::any_of(existing,near) ||
-                    std::ranges::any_of(orbit,near,[](const auto* c)->const auto& {return *c;})) {
-                    complete=false;
-                    break;
+            LandingOrbit orbit{&site};
+            if (!projected.empty() && LandingShortfall(site.length)) {
+                bool complete=true;
+                for (int k=1;k<action->order;++k) {
+                    auto a=action->Map(site.a,k),b=action->Map(site.b,k);
+                    if (b<a) std::swap(a,b);
+                    if (a==site.a && b==site.b) break;
+                    const auto it=projected.find({a,b});
+                    const auto near=[&](const auto& c){return c.Overlaps(a,b,BankApproach::Apron);};
+                    if (it==projected.end() || it->second->length!=site.length ||
+                        link[it->second->from]!=link[it->second->to] ||
+                        std::ranges::any_of(existing,near) ||
+                        std::ranges::any_of(orbit,near,[](const auto* c)->const auto& {return *c;})) {
+                        complete=false;
+                        break;
+                    }
+                    orbit.push_back(it->second);
                 }
-                orbit.push_back(it->second);
+                if (!complete) continue;
+                for (const auto* s:orbit) grouped.emplace(s->a,s->b);
             }
-            if (complete) for (const auto* c:orbit) add(*c);
+            const auto i=plan.options.size();
+            plan.options.push_back(std::move(orbit));
+            if (plan.Useful(partition,i)) live.push_back(i);
+        }
+        plan.Solve(partition,live,fixed,0);
+        std::ranges::sort(plan.best);
+        for (auto i:plan.best) for (const auto* site:plan.options[i]) {
+            sites.push_back(*site);
+            exposed+=BankApproach::HalfWidth-site->slack;
+            totalSpan+=site->length;
         }
     }
 };
