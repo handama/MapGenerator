@@ -995,6 +995,11 @@ public:
                 extend(PlayableFrameSkirts(map,action,level,high,fits));
             }
         }
+        if (open && !water && pitch_==1 && action.Enabled() && action.Exact()) {
+            const auto tips=UnevenFrameContacts(map,action,[&](Point p){return Has(shape,p-origin);});
+            for (auto p:tips) shape[Index(p-origin)]=0;
+            if (!tips.empty()) parts=partition();
+        }
         stats.spaced=visibleArea();
         // Identify a face by the overlap of its entire projected interior.
         // A shared hub maps to itself only if its interior really does.

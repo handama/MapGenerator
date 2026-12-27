@@ -29,3 +29,8 @@ if __name__ == '__main__':
     test = instrumented_cli(args.out/'orbits', cli, 'Main.cpp', orbits,
                             replacements={Path('StartingAreas.cpp'): ''})
     subprocess.run([test], check=True)
+
+    visibility = (src / 'Tests/SurfaceVisibilityCases.cpp').read_text(encoding='utf-8')
+    test = instrumented_cli(args.out/'visibility', cli, 'Main.cpp', visibility,
+                            replacements={Path('TerrainRules/OrdinarySurface.cpp'): ''})
+    subprocess.run([test, args.ini, args.tiles], check=True)

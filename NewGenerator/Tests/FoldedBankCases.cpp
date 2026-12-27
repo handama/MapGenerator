@@ -36,6 +36,39 @@ void Fold(int offset,int side,int lip,int length,int room,bool blocked)
     if (Covers(high,at(-2,-room))==blocked) throw std::logic_error("wrong shoulder extent");
     if (RegionComponents(high).size()!=1 || map.HasFilledLevels()) throw std::logic_error("invalid guide");
 }
+// The first column with room for both returns is the landing, not
+// another column to release. Vary its position around the exact span.
+bool LandingEdge(int width,int side,int offset,int lip,int shift,bool protect)
+{
+    HeightField map(width,width);
+    constexpr int length=MinimumPlateauSection+2*CliffPortApproach;
+    const Point start{width/2+offset,width/2+offset+width-6-lip};
+    const auto at=[&](int u,int v) {
+        const auto p=start+Point{u,v};
+        return side ? Point{p.y,p.x} : p;
+    };
+    Spans high,water,core,required;
+    const auto put=[](Spans& rows,Point p){ rows.push_back({p.y,p.x,p.x+1}); };
+    for (int u=0;u<=length+15;++u) {
+        const int top=std::min(lip+shift,u/2);
+        for (int v=-8;v<=length+30;++v) {
+            if (v>=top) put(high,at(u,v));
+            else if (u<=length+1) put(water,at(u,v));
+        }
+    }
+    put(core,at(length+5,9));
+    if (protect) put(required,at(1,1));
+    const auto original=high=UnionRegionSpans(std::move(high));
+    const auto wet=UnionRegionSpans(std::move(water));
+    GiveBankFrontage(map,high,{wet},[](Point){return false;},0,core,required);
+    const bool moved=!Covers(high,at(0,0));
+    if (moved!=(shift<=0 && !protect)) throw std::logic_error("landing boundary classified incorrectly");
+    if (!Difference(core,high).empty() || !Difference(required,high).empty() ||
+        !Difference(high,original).empty() || RegionComponents(high).size()!=1 || map.HasFilledLevels())
+        throw std::logic_error("changed a protected face");
+    if (moved && !Covers(high,at(length+shift,lip+shift))) throw std::logic_error("lost the supporting section");
+    return moved;
+}
 }
 int main()
 {
@@ -49,5 +82,15 @@ int main()
             }
         }
     std::cout<<"folded banks "<<ok<<" passed, "<<failed<<" failed\n";
+    int moved=0,held=0;
+    for (int width:{100,120,160}) for (int side:{0,1}) for (int offset:{-8,0,9})
+        for (int lip:{2,3,4,5}) for (int shift:{-1,0,1}) for (bool protect:{false,true}) {
+            try { if (LandingEdge(width,side,offset,lip,shift,protect)) ++moved; else ++held; }
+            catch (const std::exception& e) {
+                if (++failed<=5) std::cout<<"FAIL landing "<<width<<" "<<side<<" "<<offset<<" "<<lip
+                    <<" "<<shift<<" "<<protect<<" "<<e.what()<<"\n";
+            }
+        }
+    std::cout<<"landing columns "<<moved<<" released, "<<held<<" retained\n";
     return failed!=0;
 }

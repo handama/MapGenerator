@@ -10,6 +10,54 @@ inline bool IsolatedSquareCorner(const MapDomain& map,Point p,Point a,Point b,co
         && high(p+a) && high(p+b) && high(p+a+b) && high(p+a+a) && high(p+b+b);
 }
 
+// A diagonal of the physical frame can be one station longer on its
+// opposite side. A narrow tangent may therefore split an open shelf
+// on just some turns. Retract its two outer rows only when the rotated
+// lip stops short and the entire inner ledge is present on every turn.
+inline std::vector<Point> UnevenFrameContacts(const MapDomain& map,const MapSymmetry& action,
+    const auto& high)
+{
+    std::vector<Point> retired;
+    if (!action.Enabled() || !action.Exact()) return retired;
+    for (int y=1;y<map.Extent();++y) {
+        const auto [lo,hi]=map.AxisRange(y);
+        for (int x:{lo,hi}) {
+            const Point start{x,y};
+            if (!map.Contains(start) || !high(start)) continue;
+            for (int k=0;k<4;++k) {
+                const auto a=Direction[k],b=Direction[(k+1)%4],along=a-b;
+                if (map.Contains(start-a) || map.Contains(start-b) ||
+                    !map.Contains(start-along) || high(start-along)) continue;
+                std::vector<Point> row;
+                auto p=start;
+                while (map.Contains(p) && high(p) && row.size()<MinimumPlateauSection) {
+                    row.push_back(p);
+                    p=p+along;
+                }
+                if (!map.Contains(p) || row.size()>=MinimumPlateauSection) continue;
+                bool inset=false,solid=true;
+                for (int turn=0;turn<action.order;++turn) {
+                    const auto image=[&](Point q){return action.Map(q,turn);};
+                    bool detached=true;
+                    for (auto q:row) {
+                        for (auto v:{q,q+a,q+b,q+a+a,q+a+b,q+b+b})
+                            if (!map.Contains(image(v)) || !high(image(v))) solid=false;
+                        for (auto v:{q-a,q-b})
+                            if (!map.Contains(image(v)) || high(image(v))) detached=false;
+                    }
+                    inset|=detached;
+                }
+                if (!inset || !solid) continue;
+                for (auto q:row) for (auto v:{q,q+a,q+b})
+                    for (int turn=0;turn<action.order;++turn) retired.push_back(action.Map(v,turn));
+            }
+        }
+    }
+    std::ranges::sort(retired);
+    retired.erase(std::unique(retired.begin(),retired.end()),retired.end());
+    return retired;
+}
+
 // A square corner tangent to the diamond has two invisible sides. It
 // splits a visible rim even though there is no room for a landing at the
 // frame. Its rotated copy may lie a row inside the frame. Trim only the

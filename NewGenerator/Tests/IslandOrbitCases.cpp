@@ -76,7 +76,7 @@ int main()
         }
     std::cout<<"islet orbits "<<passed<<" passed, "<<failed<<" failed\n";
     int complete=0;
-    for (int order:{4,6,8}) for (double angle:{0.,Pi/4,1.38,3.19})
+    for (int order:{2,4,6,8}) for (double angle:{0.,Pi/4,1.38,3.19})
         for (double width:{3.,7.,14.}) for (double phase:{0.,1.3,2.6,5.1})
             for (double waist:{9.,36.,115.}) for (double inside:{0.,21.}) {
                 try {ReturnBend(order,angle,width,phase,waist,inside);++complete;}

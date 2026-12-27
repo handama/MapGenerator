@@ -1002,7 +1002,13 @@ struct Drawing {
             // Independent U-shaped reaches share a dry sector edge.
             // The circuit and diameter families intentionally join.
             double offset=0.;
-            if (!circuit && !diameter && order>2) {
+            if (families>1 && !circuit && !diameter) {
+                // The inner pair of a parallel fan has the same shared
+                // dry sector edge as a return bend. A tight meander can
+                // consume the opposing channel's entire centreline.
+                offset=ReturnBendOffset(sector,width,map.Extent()*.5,0.,normal,
+                    [&](double run){return sample(run/reach,0);});
+            } else if (!circuit && !diameter && order>2) {
                 // The inner district must fit the same player disks and
                 // chord spacing as FitBankSeats, including grid rounding.
                 const double plot=std::ceil(std::sqrt(area/Pi));

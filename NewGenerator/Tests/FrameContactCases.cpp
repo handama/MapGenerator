@@ -206,6 +206,39 @@ void Skirt(int turn,int offset,int length,int condition,bool paired,int setback=
     }
 }
 
+// Shallow prongs split one continuous upper shelf on the short side
+// of the diamond. Test the rotation in both orders and keep broad lips,
+// a matching extension, and an incomplete inward ledge as controls.
+bool TangentRun(int width,int order,int shift,int stations,int control)
+{
+    HeightField map(width,width);
+    const MapSymmetry action{order==4 ? MapSymmetry::Transform::Rotate : MapSymmetry::Transform::Center,
+        order,2*width,{width,width}};
+    const Point tip{width*3/4+shift,width/4+1-shift};
+    std::set<Point> top,expected;
+    for (int k=0;k<order;++k) for (int i=0;i<stations;++i) {
+        const auto p=tip+Point{i,-i};
+        for (int d=0;d<=10;++d) for (int t=0;t<=d;++t) {
+            const Point q=action.Map(p+Point{t,d-t},k);
+            top.insert(q);
+            if (d<2) expected.insert(q);
+        }
+        if (control==1) for (auto direction:{Point{1,0},Point{0,1}}) {
+            auto q=action.Map(p-direction,k);
+            if (map.Contains(q)) top.insert(q);
+        }
+    }
+    if (control==2) top.erase(action.Map(tip+Point{0,2},1));
+    const auto high=[&](Point p){return top.contains(p);};
+    const auto cut=UnevenFrameContacts(map,action,high);
+    if (control || stations>=MinimumPlateauSection) expected.clear();
+    if (std::set<Point>(cut.begin(),cut.end())!=expected)
+        throw std::runtime_error("wrong angular contact");
+    for (auto p:cut) top.erase(p);
+    if (!UnevenFrameContacts(map,action,high).empty()) throw std::runtime_error("new secondary contact");
+    return !cut.empty();
+}
+
 // The long diagonal includes one additional row. A tiny second lip
 // reaches its parent only along that row. Neither a playable component
 // nor a matched set of four isolated tips is eligible for removal.
@@ -315,6 +348,16 @@ int main()
                 if (++bad<=4) std::cout<<"FAIL vertex "<<side<<" "<<offset<<" "<<e.what()<<"\n";
             }
     }
+    int cut=0,kept=0;
+    for (int width:{96,120,188}) for (int order:{2,4}) for (int offset:{-8,0,5})
+        for (int run=1;run<=MinimumPlateauSection+1;++run) for (int control:{0,1,2}) {
+            try { if (TangentRun(width,order,offset,run,control)) ++cut; else ++kept; }
+            catch (const std::exception& e) {
+                if (++bad<=4) std::cout<<"FAIL frame run "<<width<<" "<<order<<" "<<offset<<" "<<run
+                    <<" "<<control<<" "<<e.what()<<"\n";
+            }
+        }
+    std::cout<<"frame runs "<<cut<<" trimmed "<<kept<<" controls\n";
     int notches=0;
     for (int turn=0;turn<4;++turn) for (int step:{4,5,6,7}) for (int depth:{9,11})
         try { Notch(turn,step,depth); ++notches; }

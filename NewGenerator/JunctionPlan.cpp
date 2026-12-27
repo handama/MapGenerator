@@ -1265,7 +1265,9 @@ static void GiveBankFrontage(const HeightField& map,Spans& high,const std::vecto
                 for (int k=0;k<n && shore(edge(-k));++k) {
                     const auto start=edge(-k).high;
                     const auto delta=edges[i].high-start;
-                    if (delta.x*along.x+delta.y*along.y>=frontage) break;
+                    // The section at the far edge bounds the released strip.
+                    // It is retained, so it costs no cell of the frontage.
+                    if (delta.x*along.x+delta.y*along.y>frontage) break;
                     if (edge(-k).outward!=edges[i].outward) continue;
                     int width=0;
                     auto p=start;
