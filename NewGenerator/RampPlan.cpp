@@ -803,6 +803,14 @@ struct RampClaims {
     RampClaims(std::size_t cells,std::size_t curves,std::span<const BankWalk> mouths={})
         : banks(mouths),occupied(cells),frames(cells),byContour(curves) {}
 
+    bool KeepsFloorLinks(const MapDomain& map,const LandRegions& fitted,std::span<const PlannedRamp> proposed) const
+    {
+        std::set<Point> covered;
+        for (const auto& ramp:proposed) for (const auto& f:ramp.shape->frames)
+            covered.insert(ramp.origin+f.offset);
+        return RetainsFloorLinks(map,fitted.labels,frames,covered,MinimumConnectedRegionArea);
+    }
+
     bool KeepsBanks(const HeightField& ground,const LandRegions& land,const LandInterior& floors,WalkRegions& walks) const
     {
         return std::ranges::all_of(banks,[&](const auto& bank){return bank.Kept(ground,land,floors,walks);});
@@ -1263,6 +1271,17 @@ void RankSeats(const HeightField& ground,const std::vector<Contour>& contours,
             }
             return false;
         });
+        // A flat landing on the low cell of another wall leaves
+        // no row for that wall's return. Prefer an independent landing
+        // before spending a secondary entrance on a busy frontage.
+        const auto borders=[&](Point p) {
+            for (auto d:Direction) if (ground.Contains(p+d))
+                for (int i=head[ground.Index(p+d)];i>=0;i=edges[i].next)
+                    if (edges[i].owner!=ramp.contour && edges[i].other==p) return true;
+            return false;
+        };
+        candidate.changesNeighbour|=borders(ramp.origin+ramp.shape->upperLanding) ||
+            borders(ramp.origin+ramp.shape->lowerLanding);
         const auto& course=contours[ramp.contour];
         const int count=static_cast<int>(course.Edges().size());
         const auto approachPenalty=[&](int end,int station,int direction) {
@@ -2009,7 +2028,7 @@ RampPlan PlanRampsOnLayout(const HeightField& ground,const std::vector<Contour>&
             // their customary perimeter-based density.
             std::vector<const Candidate*> spare;
             if (preferTrail || !ground.trips.empty()) std::ranges::stable_sort(candidates,{},[](const Candidate& c) {
-                return std::tuple{c.ramp.shape->lanes>PreferredRampWidth,c.crowdsCut,c.access.rank,!c.FavorsCorner(),c.trailCost};
+                return std::tuple{c.ramp.shape->lanes>PreferredRampWidth,c.crowdsCut,c.changesNeighbour,c.access.rank,!c.FavorsCorner(),c.trailCost};
             });
             for (const auto& candidate : candidates) {
                 if (candidate.ramp.shape->lanes>PreferredRampWidth) break;
@@ -2913,7 +2932,8 @@ static bool FitRequiredSeat(HeightField& ground,std::vector<Contour>& contours,c
         };
         if (upper!=successor(sides.first) || lower!=successor(sides.second)) continue;
         ++matchingLandings;
-        if (!walks.KeepsWalks(ramp,upper,lower)) continue;
+        if (!walks.KeepsWalks(ramp,upper,lower) ||
+            !claims.KeepsFloorLinks(surface,fitted,std::span(&ramp,1))) continue;
         ++landings;
         auto adjusted=fixed;
         try {
@@ -3466,6 +3486,7 @@ static bool FitAccessFamily(HeightField& ground,std::vector<Contour>& contours,c
             if (orderPrediction==2) ++orderShadow.coupledMemberFail;
             continue;
         }
+        if (!claims.KeepsFloorLinks(ts,fitted,std::span(adjusted).subspan(fixed.size()))) continue;
         // Test every landing with all new frames present simultaneously.
         // No single ramp can rely on a path through its partner's footprint.
         RampClaims combined(land.labels.size(),te.size(),claims.banks);

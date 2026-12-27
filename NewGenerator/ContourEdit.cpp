@@ -2576,10 +2576,21 @@ bool ContourEditor::MakeRoom(RimObstacle obstacle,int reach,ContourSweep* sweep)
                     const auto& edges=part.Edges();
                     if (part.closed && (rank(part)>=largest || rank(part)>2*MaximumDiscardedLoopArea)) return false;
                     const auto fresh=std::ranges::count_if(edges,[&](RimEdge e){return added.contains(e);});
-                    if (!fresh || (!fragments && part.closed && fresh==std::ssize(edges))) return false;
+                    // At a stepped map edge the sweep may cut an arm at
+                    // a single vertex. Its detached tip then consists
+                    // entirely of original edges. Only a free exterior
+                    // tip of this same owner may join the swept area.
+                    if (!fresh && (part.closed || !fragments || !combined.empty() || std::ranges::any_of(edges,[&](RimEdge e) {
+                        return ground_.InsideLocalSize(e.high,contour_.low+contour_.heightStep) ||
+                            ground_.InsideLocalSize(e.Low(),contour_.low);
+                    }))) return false;
+                    if (!fragments && part.closed && fresh==std::ssize(edges)) return false;
                     auto ring=edges;
                     if (!part.closed && (!exposed || !CloseSmallTip(ground_,ring))) return false;
                     const auto tip=SweptArcSides(ring,{});
+                    if (!fresh && std::ranges::any_of(tip,[&](const auto& cell) {
+                        return ground_.InsideLocalSize(cell.first,ground_.Level(cell.first));
+                    })) return false;
                     for (const auto& [p,sweptSide] : tip) {
                         if (!ground_.Contains(p) || side!=sweptSide || edits.contains(p)
                             || LayerAt(p)!=(side^1) || !CanChange(p,side^1)) return false;
