@@ -1877,8 +1877,39 @@ private:
             // The untrimmed count is a cheap necessary condition.
             const bool clipped=bounded && !join && !anchors.empty() &&
                 std::ranges::find(support,0)!=support.end();
+            // Required spans are added at full resolution. In the growth
+            // domain their supported sections can be disconnected, even
+            // when those spans already join them. Once the quota is met,
+            // only join components reachable by a full section. Otherwise
+            // an unreachable partner drains the entire optional frontier.
+            const auto reachableGroups=[&] {
+                Mask open(count_);
+                EachSquare(support,width,[&](Point p) {
+                    open[Index(p+Point{width/2,width/2})]=1;
+                });
+                std::vector<Point> queue;
+                int groups=0;
+                for (auto p:anchors) {
+                    if (roots[Index(p)]<0 || !Has(open,p)) continue;
+                    ++groups;
+                    queue.assign(1,p);
+                    open[Index(p)]=0;
+                    for (std::size_t k=0;k<queue.size();++k) for (auto d:Direction) {
+                        const auto q=queue[k]+d;
+                        if (!Has(open,q)) continue;
+                        open[Index(q)]=0;
+                        queue.push_back(q);
+                    }
+                }
+                return groups;
+            };
+            int groups=0;
             const auto enough=[&] {
-                if (areaTaken<target || parts>1) return false;
+                if (areaTaken<target) return false;
+                if (parts>1) {
+                    if (!groups) groups=reachableGroups();
+                    if (parts>groups) return false;
+                }
                 if (!clipped) return true;
                 const auto surviving=SupportedCells(result,SupportWidth());
                 int visible=0;

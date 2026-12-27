@@ -245,6 +245,57 @@ bool Front(int width,int order,int shift,int count,int control)
     return !result.empty();
 }
 
+// Quotient by reversal before testing. Each word is the occupancy
+// of an outer frontage with independently known inward support.
+// A split lip has a full section even if none of its holes does.
+bool SplitFront(int order,const std::string& lip,int control)
+{
+    constexpr int width=140;
+    const HeightField map(width,width);
+    const MapSymmetry action{order==4 ? MapSymmetry::Transform::Rotate : MapSymmetry::Transform::Center,
+        order,2*width,{width,width}};
+    const auto at=[&](int j){return Point{168+j,252-j};};
+    std::set<Point> high,missing;
+    const int first=int(lip.find('.'));
+    const auto stop=lip.find('#',first);
+    for (int j=0;j<int(lip.size());++j) {
+        if (lip[j]=='#') high.insert(at(j));
+        else if (control==0 || j>=int(stop)) missing.insert(at(j));
+        for (int k=0;k<order;++k) for (auto d:{Point{-1,0},Point{0,-1}})
+            high.insert(action.Map(at(j)+d,k));
+    }
+    const auto occupied=[&](Point p){return high.contains(p);};
+    const auto free=[&](Point p){return control!=1 || p!=at(first);};
+    const auto result=CompleteFrameFronts(map,action,8,occupied,free);
+    if (std::set<Point>(result.begin(),result.end())!=missing || result.size()!=missing.size()) return false;
+    high.insert(result.begin(),result.end());
+    return CompleteFrameFronts(map,action,8,occupied,free).empty();
+}
+
+int SplitFronts()
+{
+    int bad=0;
+    for (int gaps:{1,2,3,4}) {
+        int count=0,passed=0,reserved=0,paired=0;
+        for (int n=MinimumPlateauSection-1;n<=10;++n) for (int bits=1;bits<(1<<(n-2));++bits) {
+            std::string lip(n,'#');
+            for (int j=0;j<n-2;++j) if (bits&(1<<j)) lip[j+1]='.';
+            if (lip>std::string(lip.rbegin(),lip.rend())) continue;
+            int islands=0;
+            for (int j=1;j<n;++j) islands+=lip[j]=='#' && lip[j-1]=='.';
+            if (islands!=gaps) continue;
+            ++count;
+            passed+=SplitFront(2,lip,0);
+            reserved+=SplitFront(2,lip,1);
+            paired+=SplitFront(4,lip,0) && SplitFront(4,lip,1);
+        }
+        bad+=3*count-passed-reserved-paired;
+        std::cout<<"split front gaps "<<gaps<<" patterns "<<count<<" joined "<<passed
+            <<" keep reservation "<<reserved<<" quarter-turn pair "<<paired<<"\n";
+    }
+    return bad;
+}
+
 // Shallow prongs split one continuous upper shelf on the short side
 // of the diamond. Test the rotation in both orders and keep broad lips,
 // a matching extension, and an incomplete inward ledge as controls.
@@ -387,6 +438,7 @@ int main()
                 if (++bad<=4) std::cout<<"FAIL vertex "<<side<<" "<<offset<<" "<<e.what()<<"\n";
             }
     }
+    bad+=SplitFronts();
     int extended=0,unchanged=0;
     for (int width:{96,120,188}) for (int order:{2,4}) for (int shift:{-6,0,4})
         for (int length=3;length<=10;++length) for (int control=0;control<4;++control) {

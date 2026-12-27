@@ -91,10 +91,29 @@ inline std::vector<Point> CompleteFrameFronts(const MapDomain& map,const MapSymm
                         else if (!high(img(q))) match=false;
                     }
                 }
-                // The two inward neighbours of each row cell form a
-                // continuous run one station wider than the extension.
-                if (match && shorter && row.size()+1>=MinimumPlateauSection)
-                    added.insert(added.end(),row.begin(),row.end());
+                if (!match || !shorter) continue;
+                // Measure support on the continuous inward ledge. Two
+                // existing lips may leave several much shorter openings
+                // on the outer row. Never transfer permission to fill
+                // from one opening to another, or extend a free end.
+                auto width=row.size()+1;
+                const auto flank=[&](Point q) {
+                    return map.Contains(q) && !map.Contains(q-a) && !map.Contains(q-b);
+                };
+                const auto before=p-along,after=row.back()+along;
+                if (width<MinimumPlateauSection && flank(before) && high(before) && flank(after) && high(after)) {
+                    const auto supported=[&](Point q) {
+                        if (!flank(q)) return false;
+                        for (auto v:{q+a,q+b}) for (int turn=0;turn<action.order;++turn) {
+                            const auto at=action.Map(v,turn);
+                            if (!map.Contains(at) || !high(at)) return false;
+                        }
+                        return true;
+                    };
+                    for (auto q=before;width<MinimumPlateauSection && supported(q);q=q-along) ++width;
+                    for (auto q=after;width<MinimumPlateauSection && supported(q);q=q+along) ++width;
+                }
+                if (width>=MinimumPlateauSection) added.insert(added.end(),row.begin(),row.end());
             }
         }
     }

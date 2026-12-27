@@ -463,6 +463,25 @@ std::span<const CurveArrangement::Arm> CurveArrangement::Ends(Point vertex) cons
     return it->second.ends;
 }
 
+// Two uncut arcs can return to the same unbound vertex. Their
+// chords coincide even when they run around different sides of a
+// large face. A fixed contact between the ends breaks this coupling.
+std::optional<Point> CurveArrangement::UnboundReturn(Point vertex,const FixtureLayout& layout,
+    const std::set<RimEdge>& pins) const
+{
+    std::map<Point,Id> peers;
+    for (const auto& arm:Ends(vertex)) {
+        const auto& path=Path(arm.curve);
+        if (path.empty() || !layout.Lines().at({CurveId::Boundary,arm.curve}).links.empty()) continue;
+        const auto peer=arm.first ? Edge(path.back()).End() : Edge(path.front()).Start();
+        if (peer==vertex || Ends(peer).size()<2) continue;
+        if (!pins.empty() && std::ranges::any_of(path,[&](Id i){return pins.contains(Edge(i));})) continue;
+        const auto [it,added]=peers.emplace(peer,arm.curve);
+        if (!added && it->second!=arm.curve) return peer;
+    }
+    return {};
+}
+
 // Measure to the first actual contact on each arm. A translated
 // passage owns its two new sockets, not its old survey station.
 int CurveArrangement::ContactDistance(Point vertex,const FixtureLayout& layout,const std::set<RimEdge>& pins) const

@@ -1539,11 +1539,11 @@ private:
     bool FitsNativeFootprint(const CurvePavingWork& work,const CliffShape& shape,const CliffFrame& frame,Point at,
         const ArcAccess& access,const BoundaryFrameLookup& remaining={},bool* reserved=nullptr) const;
     std::vector<NativeSeat> NativeSeatFootprints(const CurvePavingWork& work,CliffPort port,bool entering,
-        const ArcAccess& access={},bool paired=false) const;
+        const ArcAccess& access={},bool paired=false,bool exterior=false) const;
     bool PreservesPaths(CurvePavingWork& work,std::span<const BoundaryPlacement> pieces,PathCuts& cuts) const;
     bool NativePortReachable(const CurvePavingWork& work,CliffPort start,CliffPort goal,
         const std::function<bool(Point)>& blocked,std::vector<Point>& certificate,
-        bool straightEntry=false,bool straightExit=false,int localMargin=0,int turnLimit=-1) const;
+        bool straightEntry=false,bool straightExit=false,int localMargin=0,int turnLimit=-1,OpenTerminals open={}) const;
     FixedPortSeats ApproachAt(const CurvePavingWork& work,CliffPort port,bool entering,bool paired,
         std::optional<CliffPort> opposite={}) const;
 
@@ -1594,7 +1594,7 @@ bool TerrainCurve::FitsNativeFootprint(const CurvePavingWork& work,const CliffSh
 }
 
 std::vector<NativeSeat> TerrainCurve::NativeSeatFootprints(const CurvePavingWork& work,CliffPort port,bool entering,
-    const ArcAccess& access,bool paired) const
+    const ArcAccess& access,bool paired,bool exterior) const
 {
     std::vector<NativeSeat> seats;
     const auto& catalog=work.catalog;
@@ -1605,7 +1605,7 @@ std::vector<NativeSeat> TerrainCurve::NativeSeatFootprints(const CurvePavingWork
         if (paired && !StraightNativeMate(shape)) continue;
         const int nearEnd=entering ? turn.entry : turn.entry^1;
         const auto origin=port.cell-shape.ports[nearEnd].cell;
-        if (!shape.VisiblePorts(ground,origin)) continue;
+        if (!shape.VisiblePorts(ground,origin) && !(exterior && shape.EdgeContact(ground.Bounds(),origin,origin))) continue;
         std::vector<Point> cells;
         std::size_t clipped=0;
         for (const auto& frame : shape.frames) {
@@ -1634,9 +1634,10 @@ std::vector<NativeSeat> TerrainCurve::NativeSeatFootprints(const CurvePavingWork
 // replaceable witness. It never reserves a route or commits any tile.
 bool TerrainCurve::NativePortReachable(const CurvePavingWork& work,CliffPort start,CliffPort goal,
     const std::function<bool(Point)>& blocked,std::vector<Point>& certificate,
-    bool straightEntry,bool straightExit,int localMargin,int turnLimit) const
+    bool straightEntry,bool straightExit,int localMargin,int turnLimit,OpenTerminals open) const
 {
-    if (start==goal) { certificate.clear(); return true; }
+    const bool loose=open.entry!=open.exit;
+    if (start==goal && !loose) { certificate.clear(); return true; }
     const auto access=work.fixtures.Between({profile_ ? CurveId::Boundary : CurveId::Path,id_},start,Across(goal));
     struct Node { CliffPort port; int parent; std::vector<Point> cells; int turns=0; };
     struct PortHash {
@@ -1667,7 +1668,9 @@ bool TerrainCurve::NativePortReachable(const CurvePavingWork& work,CliffPort sta
             p.y>std::max(start.cell.y,goal.cell.y)+localMargin;
     };
     while ((from.escaped>=0 || !from.open.empty()) && (to.escaped>=0 || !to.open.empty())) {
-        const bool forward=to.escaped>=0 || (from.escaped<0 && from.open.size()<=to.open.size());
+        // With one movable mouth, search from the bound side to the
+        // perimeter. The surveyed exit orders the queue but may move.
+        const bool forward=loose ? open.exit : to.escaped>=0 || (from.escaped<0 && from.open.size()<=to.open.size());
         auto& a=forward ? from : to;
         const auto& b=forward ? to : from;
         const int head=a.open.top().second;
@@ -1675,18 +1678,28 @@ bool TerrainCurve::NativePortReachable(const CurvePavingWork& work,CliffPort sta
         const auto cursor=a.nodes[head].port;
         if (turnLimit>=0 && a.seen.at(cursor)!=head) continue;
         const bool paired=!head && (forward ? straightEntry : straightExit);
-        for (auto& step:NativeSeatFootprints(work,forward ? cursor : Across(cursor),forward,access,paired)) {
+        for (auto& step:NativeSeatFootprints(work,forward ? cursor : Across(cursor),forward,access,paired,loose)) {
             const auto next=forward ? step.next : Across(step.next);
             // A cheaper arrival at the same directed port can still
             // complete a paid turn on the other side of the join.
             const int turns=a.nodes[head].turns+(next.facing!=cursor.facing);
-            if (turnLimit>=0 && turns+(next.facing!=b.nodes[0].port.facing)>turnLimit) continue;
+            if (turnLimit>=0 && turns+(!loose && next.facing!=b.nodes[0].port.facing)>turnLimit) continue;
+            if (loose) {
+                const auto& shape=work.catalog.Shape(step.shape);
+                if (shape.EdgeContact(work.domain.Bounds(),step.origin,step.origin) ||
+                    shape.DirectExit(work.domain.Bounds(),step.origin,Across(step.next))) {
+                    if (blocked && std::ranges::any_of(step.cells,blocked)) continue;
+                    certificate=std::move(step.cells);
+                    a.Trace(head,certificate);
+                    return true;
+                }
+            }
             if (const auto prior=a.seen.find(next); prior!=a.seen.end() &&
                 (turnLimit<0 || a.nodes[prior->second].turns<=turns)) continue;
             if (next==b.nodes[0].port && (forward ? straightExit : straightEntry) &&
                 !StraightNativeMate(work.catalog.Shape(step.shape))) continue;
             if (blocked && std::ranges::any_of(step.cells,blocked)) continue;
-            if (const auto match=b.seen.find(next);match!=b.seen.end() &&
+            if (const auto match=b.seen.find(next);!loose && match!=b.seen.end() &&
                 (turnLimit<0 || turns+b.nodes[match->second].turns<=turnLimit)) {
                 certificate=std::move(step.cells);
                 a.Trace(head,certificate);
@@ -1769,7 +1782,8 @@ bool TerrainCurve::PreservesPaths(CurvePavingWork& work,std::span<const Boundary
             if (learn) lost.push_back(p);
             return true;
         };
-        if (curve.NativePortReachable(work,path.Entry(),Across(path.Exit()),blocked,proof,false,false,0,turnLimit))
+        if (curve.NativePortReachable(work,path.Entry(),Across(path.Exit()),blocked,proof,false,false,0,turnLimit,
+            {path.Movable(0),path.Movable(1),profile.lanes,profile.directions}))
             return true;
         if (learn && !lost.empty()) {
             std::ranges::sort(lost);
@@ -1793,7 +1807,7 @@ bool TerrainCurve::PreservesPaths(CurvePavingWork& work,std::span<const Boundary
         for (const auto& path:support.paths->Sections()) if (path.Profile().cellsPerBend) lines.push_back(path.Section());
         const PathIncidence incidence(lines);
         for (const auto& path:support.paths->Sections()) {
-            if (path.Closed() || path.Movable(0) || path.Movable(1) || path.Entry()==Across(path.Exit())) continue;
+            if (path.Closed() || (path.Movable(0) && path.Movable(1)) || path.Entry()==Across(path.Exit())) continue;
             const auto rate=ThroughRate(path,incidence,{},domain);
             const int turns=path.Entry().facing!=(path.Exit().facing^2);
             const int cells=int(path.Guide().size())+rate.ends[0]+rate.ends[1];

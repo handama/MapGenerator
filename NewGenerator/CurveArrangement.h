@@ -61,6 +61,7 @@ public:
     const std::set<Point>& Landmarks() const { return landmarks_; }
     std::span<const Point> Witnesses(Id curve) const { return witnesses_.at(curve); }
     int ContactDistance(Point vertex,const FixtureLayout& layout,const std::set<RimEdge>& pins) const;
+    std::optional<Point> UnboundReturn(Point vertex,const FixtureLayout& layout,const std::set<RimEdge>& pins) const;
     // For each alternative end on the same opening record the last
     // directed perimeter step from the original end. Stop at any
     // incidence outside [first,past) unless that end moves with this one.

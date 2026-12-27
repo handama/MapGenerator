@@ -5,6 +5,7 @@
 #include "RampPlan.h"
 #include "../MapGenerator/MapGenControls.h"
 #include "MapFile.h"
+#include "MapObjects.h"
 #include "FixedSpaceProjection.h"
 #include "CurveConnections.h"
 #include "TerrainRules/BoundaryRules.h"
@@ -505,6 +506,34 @@ void PlanDropIsland(const HeightField& map,const Mouth& mouth,const Spans& footp
 
 Spans Difference(const Spans&,const Spans&);
 
+// A generous shoulder around a reach is not a fixed land claim.
+// Give a surveyed start and its cliff approach priority over that
+// margin. Keep the bank itself and any fully raised seat intact.
+static void FitReachShoulders(Spans& required,const Spans& core,const WaterPlan& water)
+{
+    const int squared=StartPlot::DiskSquared(water.startArea);
+    const int radius=int(std::sqrt(squared));
+    Spans excluded;
+    for (const auto& slot:water.settlement.slots) {
+        const auto [x,y]=slot.target;
+        Spans room;
+        for (int dy=-radius-CliffPortApproach;dy<=radius+CliffPortApproach;++dy) {
+            const int v=std::max(0,std::abs(dy)-CliffPortApproach);
+            const int dx=int(std::sqrt(squared-v*v))+CliffPortApproach;
+            room.push_back({y+dy,x-dx,x+dx+1});
+        }
+        if (Intersection(room,required).empty() || Difference(room,required).empty()) continue;
+        excluded.insert(excluded.end(),room.begin(),room.end());
+    }
+    if (excluded.empty()) return;
+    excluded=UnionRegionSpans(std::move(excluded));
+    Spans bank;
+    for (auto s:core) for (int dy=-ShoreClearance;dy<=ShoreClearance;++dy)
+        bank.push_back({s.y+dy,s.first-ShoreClearance,s.past+ShoreClearance});
+    bank=UnionRegionSpans(std::move(bank));
+    required=Difference(required,Difference(excluded,bank));
+}
+
 std::vector<Contour> EncloseReach(const HeightField& map,const Mouth& mouth,const WaterBody& upper,int margin,
     std::uint32_t seed,std::span<const Contour> parent,const WaterPlan& water,int owner,bool spring=false,
     const Spans& clearings={})
@@ -589,6 +618,7 @@ std::vector<Contour> EncloseReach(const HeightField& map,const Mouth& mouth,cons
         return -.5*nearest/(radius*radius);
     };
     const int target=RegionArea(map,required)+int(std::lround(2*ShoreClearance*length));
+    if (!clearings.empty()) FitReachShoulders(required,core,water);
     auto area=SelectAnchoredPlateau(map,required,lo,hi,seed,parent,ShoreClearance,target,growth,shoulder);
     auto rims=OutlineRegionSpans(area,true);
     // A new, simply connected terrace takes the exterior enclosing the
@@ -2760,6 +2790,19 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
         }
         const auto ordinary=FixedSpaceProjection::Rows(adjacent);
         const JointSource at{std::vector<Point>(turn.Shape(rules).sockets.size(),turn.vertex),{},owner};
+        // Price both arcs of a return against the same prospective
+        // opposite sockets. Use the original pose only when all four
+        // in-place headings still fit. No frame, edge or route is
+        // reserved on behalf of that vertex.
+        std::optional<std::size_t> opposite;
+        if (const auto end=faces.UnboundReturn(turn.vertex,map.fixtures,pins)) for (auto other:pending) {
+            const auto j=std::size_t(other-water.junctions.data());
+            if (order[j-base]->turn.vertex==*end && options[j-base].size()==4) {
+                opposite=j;
+                break;
+            }
+        }
+        bool missesReturn=false;
         std::optional<TerminalFit> accepted;
         bool crowded=false;
         BoundaryJunction best{};
@@ -2798,7 +2841,7 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
             struct Projection {
                 Point position;
                 std::optional<TerminalFit> fit;
-                bool touches=false;
+                bool touches=false,missesReturn=false;
                 std::exception_ptr error;
             };
             std::vector<Projection> projections;
@@ -2830,8 +2873,19 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                     MapDomain draft=map;
                     auto next=changes;
                     ExtendContacts(draft,original,faces,next,candidate,index,at,std::move(space));
+                    if (opposite) {
+                        const auto j=*opposite;
+                        const auto& [peer,region]=*order[j-base];
+                        const auto& other=peer.Shape(rules);
+                        const auto pose=ConnectVertex(peer,other,region,water.regions[region-1].level);
+                        auto room=pose.Space();
+                        if (draft.fixtures.All().Fits(room)) {
+                            const JointSource start{std::vector<Point>(other.sockets.size(),peer.vertex),{},region};
+                            ExtendContacts(draft,original,faces,next,pose,j,start,std::move(room));
+                        } else entry.missesReturn=true;
+                    }
                     entry.fit=MeasureTerminals(draft,original,retained,faces,prior,entry.position-turn.vertex,
-                        accepted && crowded==entry.touches ? &*accepted : nullptr,reachable);
+                        accepted && crowded==entry.touches && missesReturn==entry.missesReturn ? &*accepted : nullptr,reachable);
                 } catch (...) { entry.error=std::current_exception(); }
             };
             // Use the nearest projection to establish whether every arm
@@ -2873,13 +2927,14 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                 // bank or a nearby arm just to avoid a possible turn.
                 if (Covers(turns,entry.position-turn.vertex))
                     entry.fit->length+=FixedSpaceProjection::TurnReach;
-                if (accepted && accepted->Rank(crowded)<=entry.fit->Rank(entry.touches)) continue;
+                if (accepted && accepted->Rank(crowded,missesReturn)<=entry.fit->Rank(entry.touches,entry.missesReturn)) continue;
+                missesReturn=entry.missesReturn;
                 crowded=entry.touches;
                 shifted.vertex=entry.position;
                 best=ConnectVertex(shifted,frame,owner,datum);
                 accepted=std::move(entry.fit);
             }
-            if (accepted && !crowded && !accepted->displaced && !accepted->unreachable && !accepted->separated &&
+            if (accepted && !crowded && !missesReturn && !accepted->displaced && !accepted->unreachable && !accepted->separated &&
                 !accepted->intersections && !accepted->reverse) break;
         }
         if (!accepted) throw std::runtime_error("no physical contact position at ("+
