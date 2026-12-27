@@ -60,6 +60,7 @@ struct JointArm {
     const PathCurve& path;
     CliffPort ray;
     int boundEnd=-1;
+    int guideSign=0; // Retained direction on the carrier, zero for a free arm.
 };
 
 // The contact lies on the ordinary side of a seam. A native mouth can
@@ -78,9 +79,14 @@ std::vector<std::size_t> MatchPorts(const PathFixture& shape,std::span<const Joi
         auto it=std::ranges::find_if(shape.ports,[&](const PathMouth& mouth) {
             return mouth.family==family && mouth.seam.facing==arm.ray.facing;
         });
-        if (it==shape.ports.end() && arm.boundEnd<0 && !arm.path.Guide().empty())
+        if (it==shape.ports.end() && !arm.guideSign && arm.boundEnd<0 && !arm.path.Guide().empty())
             it=std::ranges::find_if(shape.ports,[&](const PathMouth& mouth) {
-                return mouth.family==family && AlongLeg(GridStep(mouth.seam.facing),GridStep(arm.ray.facing));
+                // Reserve both exact mouths of the retained guide before
+                // assigning a branch that approaches between two ports.
+                return mouth.family==family && AlongLeg(GridStep(mouth.seam.facing),GridStep(arm.ray.facing))
+                    && std::ranges::none_of(arms,[&](const JointArm& other) {
+                        return other.guideSign && other.path.Profile().family==family && other.ray.facing==mouth.seam.facing;
+                    });
             });
         if (it==shape.ports.end()) return {};
         const auto index=static_cast<std::size_t>(it-shape.ports.begin());
@@ -115,7 +121,30 @@ std::vector<PathEnd> BindMouths(const PathFixture& shape,std::span<const JointAr
     if (ports.empty()) return {};
     const auto position=JointOrigin(shape,ports,arms);
     if (!position) return {};
-    const auto origin=*position;
+    auto origin=*position;
+    // An oblique arm projects the joint along the carrier. Stop that
+    // translation at the last straight station that still owns its socket.
+    if (arms.back().guideSign && arms.front().ray.facing!=shape.ports[ports.front()].seam.facing) {
+        const auto center=shape.Anchor(),at=arms.front().ray.cell;
+        const auto offset=origin+center-at;
+        for (std::size_t i=0;i<arms.size();++i) if (arms[i].guideSign) {
+            const auto step=GridStep(arms[i].ray.facing);
+            if (!AlongLeg(step,offset)) continue;
+            const auto socket=Across(shape.ports[ports[i]].seam).cell-center;
+            const auto guide=arms[i].path.Guide();
+            const int sign=arms[i].guideSign;
+            int k=int(std::ranges::find(guide,at)-guide.begin()),room=0;
+            if (k==int(guide.size())) return {};
+            while (k+sign>=0 && k+sign<int(guide.size()) && guide[k+sign]-guide[k]==step) {
+                k+=sign;
+                ++room;
+            }
+            const auto length=[](Point p){return std::max(std::abs(p.x),std::abs(p.y));};
+            const int shift=std::clamp(room-length(socket),0,length(offset));
+            origin=at+Point{step.x*shift,step.y*shift}-center;
+            break;
+        }
+    }
     std::vector<PathEnd> joins;
     for (auto index : ports) {
         const auto mouth=At(shape.ports[index].seam,origin);
@@ -640,17 +669,34 @@ void PathGraph::BindStreetEnds(const TerrainPlan& terrain,std::span<const PathFi
         }
         return -1;
     };
-    // A sketched stem ends on the carrier, so there is no fourth arm to
-    // intersect. Its terminal can touch any lane of the straight approach.
-    const auto touches=[&](const PathEnd& tip,const PathCurve& host,Point& at) {
+    // The last sampled step may run along the carrier even when the
+    // branch approaches from the side. Measure the whole local lead.
+    const auto approach=[](const PathCurve& line,int end,Point at) {
+        const auto g=line.Guide();
+        const auto k=std::min<std::size_t>(g.size(),2*CliffPortApproach+1);
+        return g[end ? g.size()-k : k-1]-at;
+    };
+    const auto touches=[&](const PathCurve& line,int end,const PathCurve& host,Point& at) {
+        const auto& tip=line.Ends()[end];
         if (!tip.IsStop()) return false;
         const auto guide=host.Guide();
         const auto step=GridStep(tip.socket.facing);
         for (std::size_t k=1;k+1<guide.size();++k) {
             const auto p=guide[k],axis=p-guide[k-1],offset=p-tip.terminal;
-            if (axis!=guide[k+1]-p || axis.x*step.y==axis.y*step.x ||
-                axis.x*offset.x+axis.y*offset.y!=0 ||
+            if (axis.x*offset.x+axis.y*offset.y!=0 ||
                 std::max(std::abs(offset.x),std::abs(offset.y))>(host.Profile().lanes+1)/2) continue;
+            const auto next=guide[k+1]-p;
+            const bool flexible=host.Profile().directions==8 && line.Profile().family==host.Profile().family;
+            if (axis!=next) {
+                // At a right angle the incoming arm can continue one leg
+                // of the bend, leaving the other as the branch.
+                if (!flexible || p!=tip.terminal || axis.x*next.x+axis.y*next.y ||
+                    (step!=Point{}-axis && step!=next)) continue;
+            } else if (axis.x*step.y==axis.y*step.x) {
+                if (!flexible || p!=tip.terminal) continue;
+                const auto d=approach(line,end,p);
+                if (std::abs(axis.x*d.y-axis.y*d.x)<=std::abs(axis.x*d.x+axis.y*d.y)) continue;
+            }
             if (face(p)!=face(tip.terminal)) continue;
             at=p;
             return true;
@@ -671,10 +717,9 @@ void PathGraph::BindStreetEnds(const TerrainPlan& terrain,std::span<const PathFi
             // Like-family tee mouths are normal to a through axis. A
             // rounded last step can point diagonally at two different
             // ports. Retain its side, leaving both through ports free.
-            if (drawn && line.Profile().directions==8 && line.Profile().family==carrier.Profile().family) {
-                const auto g=line.Guide();
-                const auto k=std::min<std::size_t>(g.size(),2*CliffPortApproach+1);
-                const auto reach=g[end ? g.size()-k : k-1]-at;
+            if (drawn && line.Profile().directions==8 && line.Profile().family==carrier.Profile().family &&
+                rays[0].ray.facing==(rays[1].ray.facing^2)) {
+                const auto reach=approach(line,end,at);
                 const int axis=rays[0].ray.facing;
                 const int normal=(axis&4)|((axis+1)&3);
                 const auto projection=[&](int dir) {
@@ -688,7 +733,10 @@ void PathGraph::BindStreetEnds(const TerrainPlan& terrain,std::span<const PathFi
             if (drawn) std::erase_if(fixed,[&](const auto& stamp){return stamp.node==line.nodes_[end];});
         }
         const bool through=drawn || stems.size()==1;
-        if (through) for (auto arm:rays) arms.push_back(arm);
+        if (through) for (int side:{0,1}) {
+            auto& arm=arms.emplace_back(rays[side]);
+            if (drawn && carrier.Profile().directions==8) arm.guideSign=side ? 1 : -1;
+        }
         bool attached=false;
         for (const auto& shape:fixtures) {
             const auto ends=BindMouths(shape,arms);
@@ -702,7 +750,8 @@ void PathGraph::BindStreetEnds(const TerrainPlan& terrain,std::span<const PathFi
                 const auto g=line.Guide();
                 const auto step=GridStep(tip.socket.facing);
                 const int k=int(std::ranges::find(g,tip.socket.cell)-g.begin());
-                if (k>0 && k+1<int(g.size()) && g[k]-g[k+(end ? -1 : 1)]==step)
+                const int neighbor=k+(end ? -1 : 1);
+                if (k<int(g.size()) && neighbor>=0 && neighbor<int(g.size()) && g[k]-g[neighbor]==step)
                     line.KeepGuide(end ? 0 : k,end ? k+1 : g.size());
                 else if (drawn && line.Profile().directions==8) {
                     // Some mixed sockets leave the carriageway diagonally.
@@ -771,7 +820,7 @@ void PathGraph::BindStreetEnds(const TerrainPlan& terrain,std::span<const PathFi
                 if (!line.drawn_ || line.source_==host.source_) continue;
                 for (int end:{0,1}) {
                     Point at;
-                    if (touches(line.Ends()[end],host,at)) contacts[at].push_back({i,end});
+                    if (touches(line,end,host,at)) contacts[at].push_back({i,end});
                 }
             }
             if (contacts.empty()) continue;

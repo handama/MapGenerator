@@ -176,6 +176,46 @@ def verify_roads(case, arms, kinds=frozenset({'highway', 'trail'}), curved=True)
     print(f'PASS {case} {arms} junction arms and {len(actual)} road pieces in YRM')
 
 
+def trail_tees(args, full=False):
+    # Four carrier axes and all six non-parallel branch directions.
+    # Work in local map cells about (140,140), then convert to SVG.
+    def stroke(*points):
+        xy = ' '.join(f'{160+x-y},{119.5+x+y}' for x, y in points)
+        return f'<polyline data-type="trail" points="{xy}"/>'
+
+    cases = {}
+    for a, b in [(1, 0), (0, 1), (1, 1), (1, -1)]:
+        for x, y in [(0, 1), (1, 1), (1, 0), (-1, 1), (0, -1), (-1, -1), (-1, 0), (1, -1)]:
+            if a*y != b*x:
+                cases[f'{a}_{b}_to_{x}_{y}'] = (stroke((-34*a, -34*b), (34*a, 34*b)),
+                                                 stroke((35*x, 35*y), (0, 0)))
+    straight = stroke((-35, 0), (35, 0))
+    cases.update({
+        'curve': (stroke((-36, -16), (0, 0), (36, 16)), stroke((30, -30), (0, 0))),
+        'corner': (stroke((-40, 0), (0, 0), (0, 40)), stroke((0, -40), (0, 0))),
+        'tight': (straight, stroke((0, 8), (0, 0))),
+        'parallel-tip': (straight, stroke((6, 35), (1, 0), (0, 0))),
+    })
+    for tag, strokes in cases.items():
+        name = 'trail-tee-' + tag
+        design = drawing(args, name, *strokes)
+        d = args.out / name / 'stages'
+        if full or tag in {'0_1_to_-1_1', '1_-1_to_1_0', 'curve', 'corner', 'tight', 'parallel-tip'}:
+            case = svg.generate(args, name, design, '--hills', '0')
+            verify_roads(case, 3, kinds={'trail'})
+        else:
+            svg.generate(args, name, design, '--hills', '0', '--stages', d, stop='--plan-only')
+        nodes = rows(d, 'confirmed-path-nodes')
+        joints = [r for r in nodes if r['kind'] == 'junction']
+        ports = rows(d, 'confirmed-path-mouths')
+        require(len(joints) == 1 and sum(r['kind'] == 'stop' for r in nodes) == 3 and
+                max(abs(v - 140) for v in svg.point(joints[0])) <= 2 and
+                len(ports) == len({r['port'] for r in ports}) == len({r['section'] for r in ports}) == 3 and
+                all(r['node'] == joints[0]['node'] and r['kind'] == 'trail' for r in ports),
+                f'{name}: lost the tee or failed to retain all three arms')
+    print(f'PASS {len(cases)} trail tee layouts')
+
+
 def drawn_connections(args):
     fixtures = svg.ROOT / 'NewGenerator/Tests/Fixtures'
     # These are the sampled curves as saved by the editor. The second
@@ -766,6 +806,7 @@ def run(args):
         verify_ramp(case, target, width)
     highway_junctions(args)
     drawn_connections(args)
+    trail_tees(args)
     trail_grade(args)
     stacked_trail(args)
     double_trail(args)
@@ -806,8 +847,12 @@ def run(args):
 if __name__ == '__main__':
     parser = svg.argument_parser(__doc__)
     parser.add_argument('--trail-previews', action='store_true', help='only run the multi-tier trail preview matrix')
+    parser.add_argument('--trail-tees', action='store_true', help='generate and read back all 28 trail tee layouts')
     args = parser.parse_args()
-    if args.trail_previews:
+    if args.trail_tees:
+        args.out.mkdir(parents=True)
+        trail_tees(args, full=True)
+    elif args.trail_previews:
         args.out.mkdir(parents=True)
         double_trail(args, previews=True)
     else:
