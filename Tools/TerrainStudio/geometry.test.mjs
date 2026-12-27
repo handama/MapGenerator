@@ -515,6 +515,11 @@ test('v2 saves seed, independent fill choices, attributed ore and both technolog
   const priced=structuredClone(doc);
   priced.shapes[2].value=10000;
   assert.match(serialize(priced),/id="ore1" data-type="ore" data-resource="ore" data-value="10000"/);
+  priced.shapes[2].pillars=3;
+  assert.match(serialize(priced),/data-value="10000" data-pillars="3"/);
+  priced.shapes[2].exact=false;
+  assert.throws(()=>serialize(priced),/圈选范围/);
+  priced.shapes[2].exact=true;
   priced.shapes[2].cells=24;
   assert.throws(()=>serialize(priced),/不能同时/);
   assert.equal(nextId(doc,'tech'),'tech2');

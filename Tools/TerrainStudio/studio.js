@@ -173,7 +173,7 @@ function travel(from,to) {
 }
 
 const gameDefaults={
-  start:{exact:true,player:null},ore:{exact:false,resource:'ore',cells:null,value:null,owner:''},
+  start:{exact:true,player:null},ore:{exact:true,resource:'ore',pillars:0,cells:null,value:null,owner:''},
   tech:{exact:true,building:'CAOILD',count:1,owner:''}
 };
 const gameNames={start:'出生点',ore:'矿区',tech:'科技建筑'};
@@ -206,7 +206,8 @@ function gameControls(shape) {
   if(type==='ore') $('value').max=maxOreValue(value.resource);
   const visible={player:type==='start',placement:type!=='start'&&!shape,
     building:type==='tech',count:type==='tech'&&!value.exact,
-    resource:type==='ore',quantity:type==='ore',value:type==='ore'&&!byCells,cells:type==='ore'&&byCells,owner:type!=='start'};
+    resource:type==='ore',quantity:type==='ore'&&value.exact,value:type==='ore'&&value.exact&&!byCells,
+    cells:type==='ore'&&byCells&&(value.exact||!!shape),pillars:type==='ore'&&value.resource==='ore',owner:type!=='start'};
   if(type==='start') {
     const ids=shape?Array.from({length:doc.players},(_,i)=>i+1):free;
     $('player').replaceChildren(...ids.map(n=>new Option(n+' 号'+
@@ -236,7 +237,7 @@ for(const input of all('#properties input,#properties select')) input.onchange=(
   if(key==='resource'&&target.value>maxOreValue(input.value)) {
     controls();return notify('目标价值超过该矿种的上限，请先降低矿值。');
   }
-  const value=['player','cells','value','count'].includes(key)?(+input.value||null):input.value;
+  const value=['player','cells','value','count','pillars'].includes(key)?(+input.value||null):input.value;
   if(shape) {
     remember();
     if(key==='player') {
@@ -244,6 +245,7 @@ for(const input of all('#properties input,#properties select')) input.onchange=(
       if(other) other.player=shape.player;
     }
   }
+  if(key==='resource'&&value==='gems') target.pillars=0;
   if(key==='quantity') target.cells=target.value=null;
   if(key==='cells') target.quantity='cells';
   target[key]=value;draw();
@@ -252,6 +254,10 @@ function addGameObject(ring) {
   if(doc.shapes.filter(s=>gameplay(s.type)).length>=512) return notify('玩法对象不能超过 512 个。');
   const shape={...gameDefaults[kind],id:nextId(doc,kind),type:kind,rings:[ring]};
   if(kind==='start'&&!shape.player) return notify('没有空闲编号，请增加玩家人数或移动已有出生点。');
+  if(kind==='ore'&&!shape.exact) {
+    shape.value=shape.cells=null;
+    delete shape.quantity;
+  }
   if(kind==='tech'&&shape.exact) shape.count=1;
   remember();doc.shapes.push(shape);
   draft=[];hover=null;selected=-1;vertex=null;draw();
@@ -1009,7 +1015,10 @@ function reportError(message) {
   const object=message.split(/[^\w.-]+/).map(token=>objects.get(token)).find(Boolean);
   const unreachable=message.match(/unreachable ore at .*?free cells=(\d+)/);
   const shortage=message.match(/needs (\d+) connected, reachable free land cells; available (\d+)/);
-  const reason=unreachable?' 有 '+unreachable[1]+' 格空地，但出生点无法走到这里。请检查坡口或过水通道。':
+  const rods=message.match(/ore pillars at .*?requested (\d+) fitted (\d+)/);
+  const reason=rods?' 需要 '+rods[1]+' 根矿柱，当前可以放 '+rods[2]+' 根。每根周围须留 8 格普通矿。':
+    message.includes('ore pillars block access')?' 矿柱会堵住通道，请移动矿区或减少矿柱。':
+    unreachable?' 有 '+unreachable[1]+' 格空地，但出生点无法走到这里。请检查坡口或过水通道。':
     shortage?' 需要 '+shortage[1]+' 格相连且可达的空地，当前可用 '+shortage[2]+' 格。':
     message.includes('no walkable descent')?' 所在高地没有可通行的下坡通道。请检查坡口或连通性。':
     message.includes('no visible buildable 6x6')?' 周围缺少连续可见的 6×6 可建造平地。':
@@ -1079,8 +1088,9 @@ function displayResult(result) {
   const area=result.log?.match(/ADVISORY layout-start-area=(\d+) requested=(\d+)/);
   const minerals=result.log?.match(/ADVISORY layout-mineral-excess=(\d+)/);
   const tech=result.log?.match(/ADVISORY layout-tech-excess=(\d+)/);
-  const amounts=result.minerals??Array.from((result.log||'').matchAll(/^MINERAL (\S+) target=(\d+) actual=(\d+) cells=(\d+)/gm),m=>m.slice(1));
-  const receipts=amounts.map(([id,target,actual,cells])=>'\n'+id+' · '+cells+' 格，价值 '+actual+(target===actual?'':'（目标 '+target+'）'));
+  const amounts=result.minerals??Array.from((result.log||'').matchAll(/^MINERAL (\S+) target=(\d+) actual=(\d+) cells=(\d+)(?: pillars=(\d+))?/gm),m=>m.slice(1));
+  const receipts=amounts.map(([id,target,actual,cells,pillars])=>'\n'+id+' · '+cells+' 格'+
+    (+pillars?'，'+pillars+' 根矿柱':'')+'，价值 '+actual+(!+target||target===actual?'':'（目标 '+target+'）'));
   status(text+receipts.join('')+
     (area?'\n出生区目标 '+area[2]+' 格，按可用空间统一为每家 '+area[1]+' 格。':'')+
     (minerals?'\n指定矿区超出对应预算 '+minerals[1]+'，已保留。':'')+
@@ -1231,11 +1241,11 @@ async function load(file) {
       const design=await openDesign(raw);
       if(!design) throw Error('无法识别地形格式。');
       replace({...design,name},baseOptions);
-      const message=design.limitedLevels?'高于三级的地形已按三级载入，原文件未改动。':
+      const message=design.legacyOreValue?'已忽略旧稿圈选矿区的目标价值，改按范围铺矿。原文件未改动。':design.limitedLevels?'高于三级的地形已按三级载入，原文件未改动。':
         design.joinedRamps?'已将相邻的自动坡口合并为宽坡口，原文件未改动。':
         design.shapes.some(s=>roadType(s.type))?'道路可延伸到图框外，按 N 调整节点。':'按 N 调整轮廓节点。';
       status('已打开 '+file.name+'。'+message);
-      if(design.limitedLevels) notify(message);
+      if(design.limitedLevels||design.legacyOreValue) notify(message);
     } else {
       if(!['image/png','image/jpeg','image/webp','image/bmp'].includes(file.type)) throw Error('请选择 PNG、JPEG、WebP、BMP 或地形 SVG。');
       if(file.size>32*1024*1024) throw Error('图片超过 32 MiB。');

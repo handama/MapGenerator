@@ -108,8 +108,9 @@ def verify(args):
                    'data-cells="16" cx="160" cy="119.5" r="2"/>', source)
     _, _, deposits, _ = run('pointore', point)
     require(len(deposits) == 16 and (140, 140) in deposits, 'ore anchor or size changed')
-    for name, shape, amount in [('point-value', point, 10000), ('gem-value', source, 10000),
-                                ('rounded', source, 12345), ('bounded', source, 1000000)]:
+    gem = point.replace('data-resource="ore"', 'data-resource="gems"')
+    for name, shape, amount in [('point-value', point, 10000), ('gem-value', gem, 10000),
+                                ('rounded', gem, 12345)]:
         priced = re.sub(r'data-cells="[0-9]+"', f'data-value="{amount}"', shape)
         case, _, deposits, _ = run(name, priced)
         ini = configparser.ConfigParser(interpolation=None, strict=False)
@@ -121,16 +122,27 @@ def verify(args):
                 f'target={amount} actual={actual} cells={len(deposits)}' in (case / 'run.log').read_text(),
                 'reported value differs from YRM')
         require(f'data-value="{amount}"' in (case / 'export.svg').read_text(), 'lost amount on export')
-        if shape == point:
-            require((140, 140) in deposits, 'priced anchor moved')
-        else:
-            require(all(inside(x, y, 133, 104, 187, 145) for x, y in deposits), 'priced ore escaped')
-        if name == 'bounded':
-            require(0 < actual < amount, 'oversized value did not respect boundary')
-        else:
-            require(abs(actual-amount) <= (25 if name == 'rounded' else 0), 'missed target')
-    run('conflicting', source.replace('data-cells=', 'data-value="2000" data-cells='), error='not both')
-    run('zero', source.replace('data-cells="24"', 'data-value="0"'), error='invalid mineral value')
+        require((140, 140) in deposits, 'priced anchor moved')
+        require(abs(actual-amount) <= (25 if name == 'rounded' else 0), 'missed target')
+    shaped = point.replace('data-cells="16"', 'data-pillars="3" data-value="15000"')
+    outlines = []
+    for seed in (101, 202):
+        case, _, deposits, _ = run('pillars' + str(seed), shaped, '--seed', str(seed))
+        rods = {(int(r['x']), int(r['y'])) for r in read_rows(case, 'minerals') if r['kind'] == 'pillar'}
+        require(len(rods) == 3 and all((x+dx, y+dy) in deposits for x, y in rods
+                for dx in (-1,0,1) for dy in (-1,0,1) if dx or dy), 'incomplete pillar rings')
+        require('data-pillars="3"' in (case / 'export.svg').read_text(), 'lost pillar count')
+        outlines.append(set(deposits) | rods)
+    require(outlines[0] != outlines[1], 'point outline frozen')
+    parcel = source.replace('data-resource="gems" data-cells="24"', 'data-resource="ore" data-pillars="4"')
+    case, _, deposits, _ = run('parcel', parcel)
+    require(len(deposits) > 100 and all(inside(x,y,133,104,187,145) for x,y in deposits), 'parcel coverage')
+    require(sum(row['kind']=='pillar' for row in read_rows(case,'minerals'))==4, 'parcel pillar count')
+    run('parcel-value', source.replace('data-cells=', 'data-value='), error='requires point placement')
+    run('gem-pillar', gem.replace('data-cells=', 'data-pillars="1" data-cells='), error='invalid ore pillar')
+    run('no-room', point.replace('data-cells="16"', 'data-cells="5" data-pillars="1"'), error='ore pillars at')
+    run('conflicting', point.replace('data-cells=', 'data-value="2000" data-cells='), error='not both')
+    run('zero', point.replace('data-cells="16"', 'data-value="0"'), error='invalid mineral value')
     fixed = re.sub(r'<path id="wells"[^>]*/>', '<circle id="well" data-type="tech" data-building="CAOILD" '
                    'cx="125" cy="164.5" r="2"/>', source)
     _, buildings, _, _ = run('point', fixed)

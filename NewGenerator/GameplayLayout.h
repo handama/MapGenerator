@@ -8,7 +8,7 @@
 namespace NewGenerator {
 struct GameplayObject {
     std::string id,building,owner;
-    int player=0,count=1,cells=0,value=0;
+    int player=0,count=1,cells=0,value=0,pillars=0;
     bool gems=false;
     std::vector<Point> sites;
     bool exact=false;

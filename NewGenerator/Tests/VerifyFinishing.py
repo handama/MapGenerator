@@ -486,7 +486,8 @@ def layout_fields(d, prices):
     deposits = defaultdict(list)
     anchors = {}
     for r in rows(d, "minerals"):
-        deposits[r["field"]].append(r)
+        if r["kind"] != "pillar":
+            deposits[r["field"]].append(r)
         anchors[point(r)] = r["field"]
     result = {}
     for obj in entries:
