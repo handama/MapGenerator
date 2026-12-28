@@ -44,14 +44,37 @@ class Native:
         ini.read_string('\n'.join(line.lstrip()[1:] if line.lstrip().startswith('> [') else line
                                   for line in text.splitlines()))
         self.files = {}
+        self.groups = {}
+        self.general = ini['General']
         n = 0
         for section in sorted((s for s in ini.sections() if s.lower().startswith('tileset')),
                               key=lambda s: int(s[7:])):
             count = ini.getint(section, 'TilesInSet', fallback=0)
             prefix = ini.get(section, 'FileName', fallback='blank')
+            self.groups[int(section[7:])] = range(n, n+count)
             for i in range(count):
                 self.files[n] = (assets if flat else assets/'Tile资源'/'温和')/f'{prefix}{i+1:02}.tem'
                 n += 1
+
+    @cache
+    def floor_tiles(self):
+        """Resolve ordinary paint independently of generator tile indices."""
+        tiles = set()
+        for family in ('Rough', 'Sand', 'Green', 'Pave'):
+            for group, limit in ((family+'Tile', 1), ('ClearTo'+family+'Lat', 16)):
+                numbers = self.groups.get(self.general.getint(group, fallback=-1), ())
+                for tile in numbers[:limit]:
+                    if not self.files[tile].is_file():
+                        continue
+                    data = self.files[tile].read_bytes()
+                    if struct.unpack_from('<II', data) != (1, 1):
+                        continue
+                    offset, = struct.unpack_from('<I', data, 16)
+                    if offset:
+                        dz, terrain, slope = data[offset+40:offset+43]
+                        if not dz and not slope and (terrain <= 6 or 11 <= terrain <= 14):
+                            tiles.add(tile)
+        return frozenset(tiles)
 
     @cache
     def frames(self, tile):

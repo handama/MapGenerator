@@ -572,11 +572,25 @@ const RampShape& CliffRules::PathRamp(BoundaryFamily family,int outward) const
     return *found;
 }
 
+CliffRules::PierArt CliffRules::DamagedPier(bool alongX,int tile) const
+{
+    const auto pier=BridgePier(alongX);
+    if (pier.empty() || !tile) return {};
+    const int offset=MapGenBridgeTiles::PavedPierOffset(alongX)+tile-pier.front().tile;
+    const int side=MapGenBridgeTiles::PavedPierIntactSide(offset,alongX);
+    if (side) for (const auto& art : supportImages_)
+        if (!art.empty() && art.front().tile==tile) return {art,side};
+    if (MapGenBridgeTiles::BrokenPavedPier(offset,alongX))
+        return {WreckPier(alongX,offset-MapGenBridgeTiles::BrokenPavedPierOffset(alongX)),0};
+    return {};
+}
+
 const PathFixture* CliffRules::DecodeFixture(int tile) const
 {
     if (!tile) return nullptr;
     const auto found=std::ranges::find(fixtures_,tile,&PathFixture::tile);
     if (found!=fixtures_.end()) return &*found;
+    for (const auto& road : retainedRoads_) if (road.tile==tile) return &road;
     for (const auto& ramp : passages_) if (ramp.passage->tile==tile) return &*ramp.passage;
     return nullptr;
 }
@@ -706,6 +720,9 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
         if (!enabled) continue;
         auto& style=rules.styles_[i+1];
         style={plain.base,lat.base};
+        // The editor can explicitly paint LAT slot 1. Automatic smoothing
+        // uses the plain image for mask zero, so it was not read above.
+        if (flatFloor(lat,1)) rules.flatTransitions_.insert(lat.base);
         style.buildable=true;
         for (int mask=0;mask<16;++mask) {
             const int tile=style.Tile(mask);
@@ -765,17 +782,22 @@ CliffRules CliffRules::Load(const std::filesystem::path& theaterIni,const std::f
                 if (shore) return frame.elevation!=0 || (!WetShoreFrame(frame) && frame.terrain!=14);
                 return frame.elevation!=0 && frame.elevation!=4;
             })) throw std::runtime_error("invalid native boundary TMP frame in "+name);
+            for (const auto& port : group.ports) if (std::none_of(frames.begin(),frames.end(),[&](const auto& frame) {
+                return frame.offset==port.cell;
+            })) throw std::runtime_error("native boundary port has no effective frame in "+name);
             // An ordinary paved link must carry every lane on Road land.
             // PavedRoads also contains damaged art with sand or solid rock
             // across the carriageway. TMP terrain 11 and 12 map to Road
             // (MapGenRecalc.cpp, kLandTypeFromTerrainType).
             if (family==BoundaryFamily::Highway && !std::ranges::all_of(frames,[](const CliffFrame& frame) {
                 return frame.terrain==11 || frame.terrain==12;
-            })) continue;
-            for (const auto& port : group.ports) if (std::none_of(frames.begin(),frames.end(),[&](const auto& frame) {
-                return frame.offset==port.cell;
-            })) throw std::runtime_error("native boundary port has no effective frame in "+name);
-
+            })) {
+                // A hand-placed damaged carriageway still terminates in
+                // two real road sockets. Never offer it as new paving.
+                if (group.ports[0].facing==(group.ports[1].facing^2))
+                    rules.retainedRoads_.push_back({tile,{{group.ports[0],family},{group.ports[1],family}},frames});
+                continue;
+            }
             if (ramps && family==BoundaryFamily::Trail) {
                 // A shelf inside a fixed grade can carry a one-row flat
                 // cross-section or the complete footprint of a bend.

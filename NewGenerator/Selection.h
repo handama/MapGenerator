@@ -31,6 +31,13 @@ struct SelectedPath {
     std::vector<PathEnd> stops;
     std::optional<PathEnd> exit; // real perimeter, including a clipped outer lane
 
+    bool Straight() const {
+        const auto [a,b]=mouths;
+        const auto step=GridStep(a.facing);
+        const int n=static_cast<int>(guide.size())+1;
+        return a.facing==(b.facing^2) && b.cell-a.cell==Point{step.x*n,step.y*n};
+    }
+
     void VisitApproach(const CliffRules& rules,const auto& visit) const {
         for (std::size_t k=0;k<guide.size();++k) {
             const auto step=k ? guide[k]-guide[k-1] : GridStep(mouths.front().facing);
@@ -47,6 +54,16 @@ struct SelectedBoundary {
     std::optional<std::size_t> ring; // common physical face after the last join
     int perimeterEnd=-1; // the other end still belongs to a retained socket
 };
+
+// The available through run ends at the first free continuation,
+// including on a multi-piece carriageway with a retained turn.
+struct HighwayRun {
+    int balance=0;
+    std::optional<CliffPort> end;
+    int level=0;
+};
+HighwayRun TraceHighway(const MapDomain& map,const CliffRules& rules,std::span<const MapCell> cells,
+    CliffPort port,int level);
 
 // A seat is fully specified in map coordinates. Every public socket is
 // assigned exactly one retained mouth before any of its frames is staged.
@@ -86,6 +103,7 @@ struct SelectionPlan {
     std::vector<SelectedPath> paths;
     std::vector<RetainedRing> rings;
     std::vector<SelectedChannel> channels;
+    std::map<Point,int> overhead; // deck ceiling above a planned bank
 };
 
 struct SelectionScene {
@@ -133,6 +151,13 @@ struct SelectionScene {
     std::set<std::pair<int,int>> roadNetworks; // component, level
 };
 
+// A retained three-way junction beside a bridge head exposes both
+// a dry return behind the landing and a shore facing down the channel.
+struct HeadFlank {
+    CliffPort wet,dry,shore;
+};
+std::optional<HeadFlank> FindHeadFlank(const MapDomain& map,const SelectionScene& scene,
+    std::span<const SelectionScene::Mouth> mouths,CliffPort lip,int datum);
 void IndexSelectionFixtures(const MapDomain& map,const CliffRules& rules,SelectionScene& scene);
 std::optional<SelectionSeat> OpenSelectionFixture(const CliffRules& rules,const SelectionOptions& options,
     Point center,int area,int level,int clearance);

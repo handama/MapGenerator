@@ -25,16 +25,17 @@ def box(x0,y0,x1,y1):
 
 
 def solve(args, native, catalog, root, name, art, mask, starts=(), locked=(), wave=50, seed=SEED,
-          unchanged=False):
+          unchanged=False, overlays=None):
     folder = root/name
     folder.mkdir(parents=True)
     before = art if isinstance(art,dict) else sketch(native,art)
     assert before.keys() <= DOMAIN_SET
+    overlays = overlays or {}
     with (folder/'selection.tsv').open('w',encoding='ascii',newline='\n') as out:
         print('FA2SP_SELECTION',2 if starts else 1,80,80,len(DOMAIN),file=out)
         for p in DOMAIN:
             occupied = 2 if p in starts and p in mask else int(p in starts or p in locked)
-            print(*p,*before.get(p,CLEAR),-1,0,int(p in mask),occupied,file=out)
+            print(*p,*before.get(p,CLEAR),*overlays.get(p,(-1,0)),int(p in mask),occupied,file=out)
     cmd = [args.cli.resolve(),'--ini',args.assets.resolve()/'temperatmd.ini',
            '--tiles',args.assets.resolve(),'--width','80','--height','80',
            '--user-seed',str(seed),'--players','0','--tech','0','--ore','16',
@@ -52,7 +53,9 @@ def solve(args, native, catalog, root, name, art, mask, starts=(), locked=(), wa
     assert bool(changed)!=unchanged and changed<=mask and not changed.intersection(before), name
     for p in DOMAIN:
         if p not in mask or p in locked or p in starts:
-            assert raw[p]==(before.get(p,CLEAR),(-1,0)), (name,p,raw[p])
+            assert raw[p]==(before.get(p,CLEAR),overlays.get(p,(-1,0))), (name,p,raw[p])
+        if p in overlays:
+            assert raw[p][1]==overlays[p], (name,p,raw[p],overlays[p])
     # A terminal may be clipped only by the physical diamond. Rebuild
     # every visible frame from the real TMP, including its sub-height.
     checked = set()
@@ -139,6 +142,54 @@ def mixed_tests(run):
         assert any(raw[p][0]==(322,0,level) for p in changed if 59<=p[1]<=101 and p[0]<=58)
     for zone in (box(24,24,61,57),box(97,100,138,137)):
         assert any(raw[p][0][0] not in (0,322,493,494) for p in changed & EDGE & zone)
+
+
+def wet_sketch_tests(run):
+    # The four unmodified TMPs and eight multiplayer starts from the
+    # sparse 80x80 failure-3 map. Both sketches remain in every input.
+    pieces = [(149,(74,59)),(173,(79,52)),(278,(100,83)),(279,(118,83))]
+    def screen(left,top,right,bottom):
+        return {(x,y) for x,y in DOMAIN if left<=x-y<=right and top<=x+y<=bottom}
+
+    for name,mask,cliffs,bridge in [
+        ('cap-diagonal',screen(5,122,37,143),True,False),
+        ('cap-offset',box(68,46,86,66),True,False),
+        ('wet-span-small',box(94,77,125,93),False,True),
+        ('wet-span-thin',screen(5,167,44,222),False,True),
+        ('wet-span-starts',screen(-11,159,60,230),False,True),
+        ('wet-span-beside-starts',box(82,65,137,105),False,True),
+        ('wet-span-offset',screen(-5,157,50,217),False,True),
+        ('wet-split',screen(-2,115,44,150) | box(94,77,125,93),True,True),
+        ('wet-combined',DOMAIN_SET,True,True),
+    ]:
+        raw,changed = run(name,pieces,mask,CENTER)
+        # The CLI owns the terrain, the editor retains the waypoints.
+        # Recheck their full view in the YRM, including starts just
+        # outside the mask. Two height levels cover one diagonal step.
+        for x,y in {(a+i,b+j) for a,b in CENTER for i in range(-2,3) for j in range(-2,3)}:
+            for n in range(1,8):
+                assert raw[x+n,y+n][0][2]<raw[x,y][0][2]+2*n, (name,'blocked view',x,y,n)
+        if cliffs:
+            # High, wet and shore arms of the transition, and both
+            # ends of the detached wet corner must have real neighbours.
+            for p in ((79,51),(78,52),(81,52),(74,58),(75,59)):
+                assert p in changed and 49<=raw[p][0][0]<=175, (name,p,raw[p])
+            assert 89<=raw[81,52][0][0]<=147
+            assert any(raw[p][0]==(0,0,4) for p in changed if p[1]<53)
+            assert any(raw[p][0]==(322,0,0) for p in changed if p[1]<66)
+        deck = {p:o for p,(_,o) in raw.items() if o[0]>=0}
+        assert deck==({(x,85):(24,0) for x in range(102,118)} if bridge else {}), name
+        if bridge:
+            assert all(raw[x,85][0]==(322,0,0) for x in range(103,118)), name
+            for x in (99,120):
+                assert all(raw[x,y][0][2]==4 for y in range(84,87)), name
+                assert raw[x,85][0][0]==293, (name,x,raw[x,85])
+            for p in ((100,82),(100,88),(119,82),(119,88)):
+                assert p in changed and 49<=raw[p][0][0]<=169, (name,p,raw[p])
+        if not cliffs:
+            assert not (changed & box(73,50,81,61)), name
+        if not bridge:
+            assert not (changed & box(99,82,120,88)), name
 
 
 def edge_tests(run):
@@ -347,9 +398,9 @@ def verify(args,root):
         test(lambda *a,**kw: solve(args,native,catalog,root,*a,**kw))
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         rivers = pool.submit(river_tests,args,root,Native(args.assets),catalog)
-        list(pool.map(group,[player_tests,falls_tests,mixed_tests,edge_tests,curves_tests]))
+        list(pool.map(group,[player_tests,falls_tests,mixed_tests,wet_sketch_tests,edge_tests,curves_tests]))
         rivers.result()
-    print('PASS multiplayer markers, campaign terrain, waterfall faces, physical edge contacts, rivers and free guides')
+    print('PASS multiplayer markers, campaign terrain, wet cliffs and bridges, waterfall faces, physical edge contacts, rivers and free guides')
 
 
 if __name__=='__main__':

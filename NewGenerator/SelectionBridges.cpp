@@ -89,6 +89,48 @@ bool RestoreMount(const MapDomain& map,const SelectionScene& scene,std::span<con
     return true;
 }
 
+// A damaged support fixes a gap, not an ordinary deck station. Keep
+// existing end art where present. For a bare sketch, the two native
+// abutments must still have room for both complete carriageway stubs.
+bool IndexPierDamage(const MapDomain& map,const CliffRules& rules,std::span<const MapCell> image,BridgeSpan& span)
+{
+    if (!span.elevated || !span.paved || span.piers.empty()) return true;
+    using namespace MapGenWoodBridges;
+    const bool x=span.AlongX();
+    const auto at=[&](int r) -> const MapCell& {return image[map.Index(span.At(r))];};
+    const auto art=Art::HighDamage(x,true);
+    for (int r : span.piers) {
+        const auto pier=rules.DamagedPier(x,at(r).tile);
+        if (pier.frames.empty()) continue;
+        const int first=span.DeckFirst()+DecorativeStubMinimum-1;
+        const int last=span.DeckPast()-DecorativeStubMinimum;
+        int a=pier.intactSide<0 ? r : -1,b=pier.intactSide>0 ? r : -1;
+        for (int i=span.DeckFirst();i<span.DeckPast();++i) {
+            const auto& c=at(i);
+            if (c.overlay!=Art::HighOverlay(x,true)) continue;
+            if (c.overlayData==art.nearEnd) {
+                if (a>=0) return false;
+                a=i;
+            }
+            if (c.overlayData==art.farEnd) {
+                if (b>=0) return false;
+                b=i;
+            }
+        }
+        if (a<0 && b<0) {
+            // The entire two-row submerged footing belongs in the gap.
+            if (last-first<=DecorativeGapMinimum) return false;
+            a=std::clamp(r-(DecorativeGapMinimum+1)/2,first,last-DecorativeGapMinimum-1);
+        }
+        if (a<0) a=b-DecorativeGapMinimum-1;
+        if (b<0) b=a+DecorativeGapMinimum+1;
+        if (a<first || b>last || b-a-1<DecorativeGapMinimum || b-a-1>DecorativeGapMaximum ||
+            (!pier.intactSide && (r<=a || r+1>=b))) return false;
+        span.scenic=std::pair{a,b};
+    }
+    return true;
+}
+
 // Native wear has a start, repeating interior and finish. A retained side
 // lane identifies a row. If the entire row was lost, only a marker pair
 // can identify its interior art. The reader validates the complete pair.
@@ -101,7 +143,22 @@ bool RestoreDeck(const MapDomain& map,const SelectionScene& scene,std::span<cons
         const auto center=span.At(row);
         if (!map.Contains(center)) return false;
         int worn=-1;
-        for (int lane=-1;lane<=1;++lane) {
+        const bool gap=span.scenic && row>=span.scenic->first && row<=span.scenic->second;
+        if (gap) {
+            const auto& c=scene.cells[map.Index(center)];
+            const auto cut=Art::HighDamage(x,true);
+            const auto deck=span.Deck(row,0);
+            const int frame=row==span.scenic->first ? cut.nearEnd : row==span.scenic->second ? cut.farEnd : -1;
+            if (frame<0 || !deck) {
+                if (c.overlay!=255) return false;
+                continue;
+            }
+            if (c.overlay!=255 && (c.overlay!=deck->type || c.overlayData!=frame)) return false;
+            // Retain the ordinary deck's full lane/object clearance at
+            // both stubs. The open rows do not carry a deck footprint.
+            worn=frame;
+        }
+        if (!gap) for (int lane=-1;lane<=1;++lane) {
             const auto p=span.At(row,lane);
             if (!map.Contains(p)) return false;
             const auto& c=scene.cells[map.Index(p)];
@@ -117,7 +174,8 @@ bool RestoreDeck(const MapDomain& map,const SelectionScene& scene,std::span<cons
         // At the lip of a removed head or pier, the adjacent retained
         // wear marker also fixes a missing start or finish, even if all
         // three lanes of the terminal row disappeared together.
-        if (worn<0 && row+1<span.DeckPast() && map.Contains(span.At(row+1))) {
+        if (worn<0 && (!span.scenic || row+1!=span.scenic->first) &&
+            row+1<span.DeckPast() && map.Contains(span.At(row+1))) {
             const auto& ahead=scene.cells[map.Index(span.At(row+1))];
             const bool hasNext=span.elevated ? ahead.overlay==Art::HighOverlay(x,span.paved) : Art::Low(ahead.overlay);
             if (hasNext) {
@@ -287,7 +345,10 @@ struct BridgeDraft {
         for (int side : {0,1}) {
             const auto head=crossing.span.Head(rules,side ? span.Length() : 0);
             for (const auto& f : head.frames) scene.fixtureFrames.insert(head.origin+f.offset);
-            for (int d=1;d<=Art::HighApproachDepth[span.paved];++d) for (int lane=-1;lane<=1;++lane) {
+            // A trail may land on one clear row, but its native stop
+            // still needs two more cells of level tread behind that row.
+            const int depth=std::max(CliffPortApproach,Art::HighApproachDepth[span.paved]);
+            for (int d=1;d<=depth;++d) for (int lane=-1;lane<=1;++lane) {
                 const auto p=span.At(side ? span.Length()+d : -d,lane);
                 if (map.Contains(p) && scene.editable[map.Index(p)])
                     scene.landings.emplace_back(p,span.level);
@@ -415,7 +476,13 @@ struct BridgeDraft {
         if (span.elevated) {
             LocatePier(span);
             for (int r : {0,span.Length()}) if (!RestoreMount(map,scene,image,span.Head(rules,r),missing)) return;
-            for (int r : span.piers) if (!RestoreMount(map,scene,image,span.Pier(rules,r),missing)) return;
+            if (!IndexPierDamage(map,rules,image,span)) return;
+            for (int r : span.piers) {
+                auto support=span.Pier(rules,r);
+                const auto art=rules.DamagedPier(span.AlongX(),image[map.Index(span.At(r))].tile);
+                if (!art.frames.empty()) support.frames=art.frames;
+                if (!RestoreMount(map,scene,image,support,missing)) return;
+            }
         }
         if (!RestoreDeck(map,scene,image,span,missing)) return;
         if (!existing && missing.empty()) return;
@@ -423,6 +490,20 @@ struct BridgeDraft {
         if (planned || (retainedHeads && span.elevated && NeedsBanks(span))) {
             Sketch(span,missing,planned);
             return;
+        }
+        // A deleted overlay row may have lost a single water frame at
+        // the same time. Only a complete ring of original water frames
+        // on the same plane identifies this missing ground unambiguously.
+        if (existing && span.elevated) for (auto& [p,cell] : missing) {
+            if (cell.overlay==255 || cell.tile || !scene.editable[map.Index(p)]) continue;
+            if (std::ranges::all_of(Direction,[&](Point d) {
+                if (!map.Contains(p+d)) return false;
+                const auto& c=scene.cells[map.Index(p+d)];
+                return c.elevation==span.Floor() && !c.slope && rules.IsWaterFrame(c.tile,c.subTile);
+            })) {
+                cell.tile=rules.WaterTile();
+                cell.elevation=static_cast<std::uint8_t>(span.Floor());
+            }
         }
         // Combining an overlay with a uniquely recovered ground frame
         // is legal. Competing mounts or decks still conflict.
@@ -542,8 +623,15 @@ void PlanSelectionBridges(const MapDomain& map,const CliffRules& rules,Selection
             BridgeSpan span{a->at,b->at,axis.level,axis.paved,axis.elevated};
             if (span.elevated) {
                 span.SetHead(0,a->wet);
-                for (int row=span.DeckFirst();row<span.DeckPast();++row)
-                    if (survey.piers[axis.alongX].contains(span.Pier(rules,row).origin)) span.piers.push_back(row);
+                for (int row=span.DeckFirst();row<span.DeckPast();++row) {
+                    const auto origin=span.Pier(rules,row).origin;
+                    const auto& c=draft.image[map.Index(span.At(row))];
+                    const auto art=rules.DamagedPier(axis.alongX,c.tile);
+                    const auto frame=std::ranges::find(art.frames,c.subTile,&RampFrame::subTile);
+                    if (survey.piers[axis.alongX].contains(origin) ||
+                        (axis.paved && frame!=art.frames.end() && origin+frame->offset==span.At(row)))
+                        span.piers.push_back(row);
+                }
             }
             const auto before=scene.restoredBridges.size()+scene.crossings.size();
             draft.Accept(span,true,true);

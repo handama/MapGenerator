@@ -11,6 +11,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'Tools'))
 from CheckTerrain import map_cells
+from SelectionCases import Native
 
 
 def decode(path):
@@ -36,6 +37,7 @@ def decode(path):
 class Replay:
     def __init__(self,args,folder):
         self.args = args
+        self.paint = Native(args.assets).floor_tiles()
         self.w,self.h,self.cells,self.occupied = decode(folder/'map.yrm')
         layers = (folder/'stages'/'finished-layers.state').read_text(encoding='ascii').splitlines()
         frames = [tuple(map(int,row.split())) for row in layers[1:]]
@@ -90,7 +92,14 @@ class Replay:
         assert pipeline[-2:]==['readback-yrm\tdone','publish-yrm\tdone']
         frozen = (dest/'stages'/'selection-fixed.state').read_text().splitlines()[1:]
         for x,y,t,s,z,_ in (map(int,line.split()) for line in frozen):
-            assert target[x,y][:3]==(t,s,z), (name,x,y)
+            # Editable floor paint is stripped for routing and restored
+            # during commit. The packed result above must match exactly.
+            p = x,y
+            tile,sub,level,overlay,_ = initial[p]
+            painted = (p in chosen and p not in blocked and overlay<0 and level<=14
+                       and not sub and tile in self.paint)
+            expected = (0,0,level) if painted else target[p][:3]
+            assert expected==(t,s,z), (name,p,expected,(t,s,z))
         print('PASS',name,'changed',len(changed),'checked',len(actual),flush=True)
 
 

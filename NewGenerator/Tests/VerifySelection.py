@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'Tools'))
 from CheckTerrain import map_cells
 
 
-def selection(path):
+def selection(path, floor_tiles=()):
     with path.open(encoding='utf-8-sig') as f:
         magic, version, w, h, count = f.readline().split()
         w, h, count = int(w), int(h), int(count)
@@ -28,7 +28,7 @@ def selection(path):
             x, y, t, s, z, o, d, selected, occupied = map(int, line.split())
             if (x,y) in cells or selected not in (0,1) or not 0<=occupied<=int(version):
                 raise ValueError('invalid selection cell')
-            if occupied==2 and (not selected or t not in (0,65535) or s or o!=-1 or not 0<=z<=14):
+            if occupied==2 and (not selected or (t not in (0,65535) and t not in floor_tiles) or s or o!=-1 or not 0<=z<=14):
                 raise ValueError('invalid waypoint permission')
             cells[x,y] = ((0 if t==65535 else t,s,z), (o,d) if 0<=o<255 else (-1,0), bool(selected), occupied or int(o>=255))
         if len(cells) != count:
@@ -78,7 +78,12 @@ def point(s):
 
 
 def verify(folder, args):
-    size, initial = selection(args.selection or folder/'selection.tsv')
+    floor_tiles = frozenset()
+    if args.assets:
+        from SelectionCases import Native
+        native = Native(args.assets)
+        floor_tiles = native.floor_tiles()
+    size, initial = selection(args.selection or folder/'selection.tsv', floor_tiles)
     errors = []
     def check(ok, message):
         if not ok:
@@ -105,8 +110,6 @@ def verify(folder, args):
           'input state differs from selection')
     repairs = {}
     if args.assets:
-        from SelectionCases import Native
-        native=Native(args.assets)
         for p,(image,_,selected,occupied) in initial.items():
             t,sub,z=image
             if not t:
@@ -119,11 +122,20 @@ def verify(folder, args):
             for q,(ss,dz) in native.footprint(origin,t).items():
                 if q in initial and initial[q][0][:2]==(0,0):
                     repairs.setdefault(q,set()).add((t,ss,datum+dz))
-    def permitted(p, old, overlay, selected, occupied, new, bridge):
+    def permitted(p, old, overlay, selected, occupied, new, planning=False):
+        painted = old[0] in floor_tiles and old[1] == 0
+        bare_draft = planning and painted and new[0][:2] == (0,0) and new[1] == overlay
         if occupied == 2:
-            return selected and old[:2]==new[0][:2]==(0,0) and overlay==new[1] and 0<=new[0][2]<=14
+            same = old[:2] == new[0][:2] or bare_draft
+            return selected and same and overlay==new[1] and 0<=new[0][2]<=14
         writable = selected and not occupied and overlay[0]<0 and old[2]<=14
-        return writable and (old[:2]==(0,0) or bridge or new[0] in repairs.get(p,()))
+        # A deck can span newly placed water or a retained shore. Only
+        # ordinary floor may change its ground image beneath the deck.
+        kind = new[1][0]
+        deck = 74<=kind<=101 or 205<=kind<=232 or kind in (24,25,237,238) or kind in args.bridge_overlay
+        structure = painted and new[0][0] != 0 and (kind<0 or deck)
+        return writable and (old[:2]==(0,0) or bare_draft or structure
+                             or (deck and new[0]==old) or new[0] in repairs.get(p,()))
 
     changed = set()
     for p,(old,overlay,selected,occupied) in initial.items():
@@ -134,12 +146,7 @@ def verify(folder, args):
         if new==(old,overlay):
             continue
         changed.add(p)
-        # Overlay-only additions on retained ground are checked against native
-        # bridge art when assets are supplied.
-        kind=new[1][0]
-        native_bridge=74<=kind<=101 or 205<=kind<=232 or kind in (24,25,237,238)
-        bridge = (new[0]==old and overlay[0]<0 and (native_bridge or kind in args.bridge_overlay))
-        check(permitted(p, old, overlay, selected, occupied, new, bridge), f'{p}: unauthorized change')
+        check(permitted(p, old, overlay, selected, occupied, new), f'{p}: unauthorized change')
     for name,cells in snapshots.items():
         for p,(old,overlay,selected,occupied) in initial.items():
             new=cells.get(p)
@@ -148,11 +155,7 @@ def verify(folder, args):
             if new is None:
                 check(False, f'{name}: missing {p}')
                 continue
-            kind=new[1][0]
-            bridge=(new[0]==old and overlay[0]<0 and
-                    (74<=kind<=101 or 205<=kind<=232 or kind in (24,25,237,238)
-                     or kind in args.bridge_overlay))
-            check(permitted(p, old, overlay, selected, occupied, new, bridge),
+            check(permitted(p, old, overlay, selected, occupied, new, planning=name in ('fixed','boundaries')),
                   f'{name}: unauthorized change at {p}')
     for kind,x,y,_ in objects:
         p=x,y

@@ -456,6 +456,11 @@ public:
     std::span<const std::vector<RampFrame>> SupportImages() const { return supportImages_; }
     const std::vector<JunctionShape>& Waterfalls() const { return waterfalls_; }
     std::span<const RampFrame> BridgePier(bool alongX) const { return bridgePiers_[alongX]; }
+    struct PierArt {
+        std::span<const RampFrame> frames;
+        int intactSide; // +/-1 for a terminal, zero for a submerged wreck
+    };
+    PierArt DamagedPier(bool alongX,int tile) const;
     std::span<const RampFrame> WreckPier(bool alongX,int variant) const { return wreckPiers_[alongX][variant]; }
     std::span<const BridgeHeadShape> BridgeHeads() const { return bridgeHeads_; }
     const std::vector<WaterBridgeShape>& WaterBridges() const { return waterBridges_; }
@@ -474,6 +479,7 @@ private:
     std::map<int,CliffShape> gradeRows_;
     std::map<std::pair<int,int>,int> gradedTiles_;
     std::vector<PathFixture> fixtures_;
+    std::vector<PathFixture> retainedRoads_;
     std::map<std::pair<BoundaryFamily,Point>,std::vector<Point>> crossSections_;
     std::map<std::tuple<BoundaryFamily,Point,Point>,int> turnReach_;
     static constexpr int Families=static_cast<int>(BoundaryFamily::Count);

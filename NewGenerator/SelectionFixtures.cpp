@@ -302,6 +302,33 @@ std::optional<SelectionSeat> OpenSelectionFixture(const CliffRules& rules,const 
     return seat;
 }
 
+std::optional<HeadFlank> FindHeadFlank(const MapDomain& map,const SelectionScene& scene,
+    std::span<const SelectionScene::Mouth> mouths,CliffPort lip,int datum)
+{
+    const auto area=scene.components[map.Index(Across(lip).cell)];
+    const auto along=GridStep(lip.facing);
+    const auto out=CliffOutward(lip);
+    std::optional<HeadFlank> result;
+    int best=std::numeric_limits<int>::max();
+    for (const auto& m : mouths) {
+        if (m.datum!=datum || m.family!=Family::WaterCliff || m.port.facing!=(lip.facing^2) ||
+            CliffOutward(m.port)!=out || scene.components[map.Index(Across(m.port).cell)]!=area) continue;
+        const auto d=m.port.cell-lip.cell;
+        const int reach=d.x*along.x+d.y*along.y,offset=std::abs(d.x*along.y-d.y*along.x);
+        if (reach<=0 || offset>reach || reach+offset>=best) continue;
+        std::optional<CliffPort> dry,shore;
+        for (const auto& arm : mouths) {
+            if (arm.anchor!=m.anchor || arm.datum!=datum || scene.components[map.Index(Across(arm.port).cell)]!=area) continue;
+            if (arm.family==Family::Cliff && arm.port.facing==(out^2)) dry=arm.port;
+            if (arm.family==Family::Shore && arm.port.facing==lip.facing && CliffOutward(arm.port)==out) shore=arm.port;
+        }
+        if (!dry || !shore) continue;
+        best=reach+offset;
+        result=HeadFlank{m.port,*dry,*shore};
+    }
+    return result;
+}
+
 std::vector<SelectionSeat> SelectionSeats(const MapDomain& map,const CliffRules& rules,
     const SelectionScene& scene,const SelectionOptions& options)
 {
@@ -589,9 +616,12 @@ std::vector<SelectionSeat> SelectionSeats(const MapDomain& map,const CliffRules&
             choices.emplace_back(Price{-int(seat.sockets.size()),total,-directly,offset,0},std::move(seat));
         }
     }
-    // A single water transition has three different outgoing families.
-    // With all three ends free, the mirrored cap closes the dry shelf
-    // and the pond on opposite sides of one common submerged wall.
+    // A transition has three different outgoing families. An ordinary
+    // wet run continues its wall, but cannot terminate the two other
+    // arms. In that case seat the complementary cap at the far socket
+    // of the run and leave the near socket for ordinary rim matching.
+    const auto starts=[](CliffPort p){return (CliffOutward(p)+1)%4==p.facing;};
+    struct WetRun { std::optional<std::size_t> entry,exit; };
     for (std::size_t k=0;k<scene.mouths.size();++k) {
         const auto& wet=scene.mouths[k];
         if (wet.family!=Family::WaterCliff || wet.anchor<scene.pieces.size()) continue;
@@ -599,27 +629,77 @@ std::vector<SelectionSeat> SelectionSeats(const MapDomain& map,const CliffRules&
         const auto free=[&](Point p){return map.Contains(p) && scene.components[map.Index(p)]==area;};
         std::map<Family,std::size_t> tips;
         const auto tangent=GridStep(wet.port.facing);
-        bool isolated=true;
+        std::map<std::size_t,WetRun> runs;
+        bool paired=false;
         for (std::size_t j=0;j<scene.mouths.size();++j) {
             const auto& other=scene.mouths[j];
             if (other.datum!=wet.datum || !free(Across(other.port).cell)) continue;
-            if (other.anchor==wet.anchor) tips.emplace(other.family,j);
-            else if (other.family==Family::WaterCliff) {
-                // A dry hill, a waterfall or another outward-facing
-                // headland in the same mask cannot supply this wet end.
+            if (other.anchor==wet.anchor) {
+                tips.emplace(other.family,j);
+                continue;
+            }
+            if (other.family!=Family::WaterCliff) continue;
+            const bool entry=starts(other.port)!=starts(wet.port);
+            if (other.anchor<scene.pieces.size()) {
+                auto& run=runs[other.anchor];
+                (entry ? run.entry : run.exit)=j;
+            } else if (entry) {
+                // Do not consume a bridge head or a detached wet wall
+                // as the missing shore end of another fixture.
                 const auto delta=other.port.cell-wet.port.cell;
                 const auto back=GridStep(other.port.facing);
                 if (delta.x*tangent.x+delta.y*tangent.y>=0 &&
-                    delta.x*back.x+delta.y*back.y<=0) isolated=false;
+                    delta.x*back.x+delta.y*back.y<=0 &&
+                    std::ranges::any_of(scene.mouths,[&](const Mouth& m){
+                        return m.anchor==other.anchor && m.family==Family::Shore && m.datum==wet.datum;
+                    })) paired=true;
             }
         }
-        if (!isolated || tips.size()!=3 || !tips.contains(Family::Cliff) || !tips.contains(Family::Shore)) continue;
-        int reach=0;
-        for (auto p=wet.port.cell+tangent;free(p);p=p+tangent) ++reach;
-        const int span=std::min(2*MaximumBoundaryDirectionLength+1,reach/2);
-        if (span<2*CliffPortApproach+1) continue;
-        auto mate=Across(wet.port);
-        mate.cell=wet.port.cell+Point{span*tangent.x,span*tangent.y};
+        if (paired || tips.size()!=3 || !tips.contains(Family::Cliff) || !tips.contains(Family::Shore)) continue;
+        int farthest=-1;
+        for (const auto& [owner,run] : runs) {
+            if (!run.entry || !run.exit) continue;
+            const auto near=scene.mouths[*run.entry].port;
+            const auto delta=near.cell-wet.port.cell;
+            const auto back=GridStep(near.facing);
+            const int forward=delta.x*tangent.x+delta.y*tangent.y;
+            if (forward<0 || delta.x*back.x+delta.y*back.y>0 || forward<=farthest) continue;
+            tips[Family::WaterCliff]=*run.exit;
+            farthest=forward;
+        }
+        auto tip=scene.mouths[tips.at(Family::WaterCliff)].port;
+        // Where a known abutment lies between the two caps, continue
+        // from its other lip. Expose the new sockets for collective
+        // matching: none is a direct splice across the head or deck.
+        int flankDistance=0;
+        if (farthest<0) for (const auto& crossing : scene.crossings) {
+            const auto& span=crossing.span;
+            if (span.Floor()!=wet.datum || !span.WetHead(0) || !span.WetHead(span.Length())) continue;
+            for (int side : {0,1}) {
+                const auto wall=BridgeSpan::HeadWall({side ? span.last : span.first,(span.AlongX() ? 1 : 2)^(side*2)});
+                const std::array lips{PortAtEdge(wall.front(),true),PortAtEdge(wall.back(),false)};
+                for (int i : {0,1}) {
+                    if (!free(Across(lips[i]).cell) || !free(Across(lips[1-i]).cell)) continue;
+                    const auto anchor=FindHeadFlank(map,scene,scene.mouths,lips[i],wet.datum);
+                    if (!anchor || anchor->wet!=wet.port) continue;
+                    const auto d=lips[i].cell-wet.port.cell;
+                    const auto length=d.x*tangent.x+d.y*tangent.y;
+                    if (flankDistance && length>=flankDistance) continue;
+                    flankDistance=length;
+                    tip=lips[1-i];
+                }
+            }
+        }
+        const auto step=GridStep(tip.facing);
+        int span=flankDistance ? flankDistance : 1;
+        if (farthest<0 && !flankDistance) {
+            int reach=0;
+            for (auto p=tip.cell+step;free(p);p=p+step) ++reach;
+            span=std::min(2*MaximumBoundaryDirectionLength+1,reach/2);
+            if (span<2*CliffPortApproach+1) continue;
+        }
+        auto mate=Across(tip);
+        mate.cell=tip.cell+Point{span*step.x,span*step.y};
         for (const auto& shape : rules.Transitions()) {
             const auto end=std::ranges::find(shape.sockets,Family::WaterCliff,&JunctionSocket::family);
             if (end==shape.sockets.end() || end->port.facing!=mate.facing || end->port.side!=mate.side) continue;
@@ -631,12 +711,12 @@ std::vector<SelectionSeat> SelectionSeats(const MapDomain& map,const CliffRules&
                 const auto id=tips.at(socket.family);
                 const auto& src=scene.mouths[id];
                 const auto dest=At(socket.port,origin);
-                const auto starts=[](CliffPort p){return (CliffOutward(p)+1)%4==p.facing;};
-                if (starts(src.port)==starts(dest) || !free(Across(dest).cell)) break;
+                if (starts(src.port)==starts(dest) || (Across(dest)!=src.port && !free(Across(dest).cell))) break;
                 seat.sockets.push_back({dest,socket.family,wet.datum+socket.level});
                 seat.tips.push_back(id);
             }
             if (seat.tips.size()!=shape.sockets.size()) continue;
+            if (flankDistance) seat.tips.clear();
             for (const auto& f : shape.frames) {
                 if (!free(origin+f.offset) || wet.datum+f.elevation>14) break;
                 seat.frames.emplace_back(origin+f.offset,Image(f,wet.datum));

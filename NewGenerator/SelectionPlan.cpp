@@ -1,6 +1,8 @@
 #include "Selection.h"
 #include "ContourEdit.h"
 #include "TerrainRules/BoundaryWindows.h"
+#include "../MapGenerator/MapGenBridgeTiles.h"
+#include "../MapGenerator/MapGenConnectionAudit.h"
 
 #include <algorithm>
 #include <cmath>
@@ -30,10 +32,19 @@ struct PlanningSpace {
     const SelectionOptions& tuning;
     std::vector<bool> reserved;
     SelectionPlan plan;
-    // A raised circuit with a wet outside face needs a second, enclosing
-    // shoreline on bare land. Collect only guide vertices and actual
-    // contacts. No elevation or water cells are assigned here.
-    std::map<std::pair<int,int>,std::vector<Point>> wetMargins;
+    // A wet wall can enclose a raised island or a pool cut into a
+    // plateau. Only collect guide vertices and physical contacts here.
+    std::map<std::tuple<int,int,Family>,std::vector<Point>> margins;
+    std::map<CliffPort,CliffPort> oppositeBanks;
+    struct OpenBank {
+        CliffPort first,last;
+        Point across;
+    };
+    std::map<const BridgeSpan*,OpenBank> openBanks;
+    std::set<CliffPort> shoreEnds,headReturns,innerHeads;
+    std::map<Point,int> landingLevels;
+    std::map<CliffPort,CliffPort> crossingEnds;
+    std::vector<std::size_t> approachRims;
     std::set<Point> perimeterBanks;
     std::map<int,std::set<Point>> perimeter; // vertices on the physical diamond, by editable area
 
@@ -250,20 +261,31 @@ struct PlanningSpace {
     bool Free(Point p) const {
         return map.Contains(p) && scene.components[map.Index(p)]>=0 && !reserved[map.Index(p)];
     }
+    static bool Encloses(const Contour& guide,Point p) {
+        const auto& edges=guide.Edges();
+        if (edges.empty()) return false;
+        const auto center=p+p+Point{1,1};
+        const auto first=edges.front().Start(),last=edges.back().End();
+        int inside=WindingStep(last+last,first+first,center);
+        for (const auto e : edges) inside+=WindingStep(e.Start()+e.Start(),e.End()+e.End(),center);
+        return inside!=0;
+    }
     int Level(Point p) const {
+        if (const auto it=landingLevels.find(p);it!=landingLevels.end()) return it->second;
         // A newly enclosed shelf can carry a road from the upper end
         // of a retained ramp. Query the guide; the paved surface is
         // still independently checked before writing any road frames.
-        const auto center=p+p+Point{1,1};
+        // A pool's outer wall carries the two high bridge approaches.
+        // Unrelated hills added later are not part of the landing.
+        for (auto index : approachRims) {
+            const auto& guide=plan.boundaries[index].guide;
+            if (Encloses(guide,p)) return guide.low+guide.heightStep;
+        }
         for (const auto& arc : plan.boundaries) {
             if (!arc.mouths || arc.perimeterEnd>=0 || !arc.guide.heightStep) continue;
             const auto [a,b]=*arc.mouths;
             if (a.facing!=(b.facing^2) || Dot(b.cell-a.cell,GridStep(a.facing))>=0) continue;
-            const auto& edges=arc.guide.Edges();
-            const auto first=edges.front().Start(),last=edges.back().End();
-            int inside=WindingStep(last+last,first+first,center);
-            for (const auto e : edges) inside+=WindingStep(e.Start()+e.Start(),e.End()+e.End(),center);
-            if (inside) return arc.guide.low+arc.guide.heightStep;
+            if (Encloses(arc.guide,p)) return arc.guide.low+arc.guide.heightStep;
         }
         return scene.cells[map.Index(p)].elevation;
     }
@@ -273,6 +295,25 @@ struct PlanningSpace {
     void Hold(Point p) {
         if (map.Contains(p)) reserved[map.Index(p)]=true;
     }
+    // The two incident rows of an enclosing shore must stay between
+    // the wet wall and the crop. A previously planned bank needs its
+    // own dry apron, even when both sketches share one selection.
+    std::set<Point> OtherBanks() const {
+        std::set<Point> banks;
+        for (const auto& arc : plan.boundaries) if (ProfileFor(arc.guide).needsFlatApron) {
+            for (const auto edge : arc.guide.Edges()) {
+                banks.insert(edge.high);
+                banks.insert(edge.Low());
+                for (auto step : Direction) banks.insert(edge.high+step);
+            }
+        }
+        return banks;
+    }
+    bool InsideBankLimit(Point p,const std::set<Point>& banks) const {
+        if (!map.Contains(p)) return true;
+        const auto i=map.Index(p);
+        return !scene.exterior[i] && !scene.occupied[i] && !banks.contains(p);
+    }
     // Routes need room for the selected bank image, its dry apron and
     // the path's own shoulders. Only guides and actual retained frames
     // are known here. Final placement checks the physical apron again.
@@ -280,7 +321,7 @@ struct PlanningSpace {
         const auto margin=[&](Point at,int reach) {
             for (int y=-reach;y<=reach;++y) for (int x=-reach;x<=reach;++x) {
                 const auto p=at+Point{x,y};
-                if (!scene.waterLandings.contains(p)) Hold(p);
+                if (!scene.waterLandings.contains(p) && !landingLevels.contains(p)) Hold(p);
             }
         };
         for (const auto& piece : scene.pieces) {
@@ -479,7 +520,7 @@ struct PlanningSpace {
     // Measure across the whole mouth as well as down its two flanks.
     // A locked low patch between the flanks must remain outside a high
     // return. A multiplayer marker can rise with it but cannot be wet.
-    int ReturnDepth(Point a,Point b,Point step,int limit,const BoundaryProfile& profile,bool parallel) const {
+    int ReturnDepth(Point a,Point b,Point step,int limit,const BoundaryProfile& profile,int datum,bool parallel) const {
         const auto span=b-a;
         const auto length=Length(span);
         if (!length || Dot(span,step)) return limit;
@@ -488,16 +529,39 @@ struct PlanningSpace {
         // The back of an enclosing guide can bow in between the two
         // flanks. Leave space for both contacts and the apron across
         // the whole span, including the far side of the proposed turn.
-        const auto allowTurn=[&](Point p) {
+        const auto allowTurn=[&](Point p,int room) {
             const int i=Dot(p-a,cross),j=Dot(p-a,step);
-            if (i>0 && i<length && j>clearance) limit=std::min(limit,j-clearance);
+            if (i>0 && i<length && j>room) limit=std::min(limit,j-room);
         };
         // Parallel lips turn before the outer wall. Opposed tips wrap
         // around the full retained run, including its earlier splices.
         // A bridge landing likewise belongs inside its own return.
         if (parallel) for (const auto& arc : plan.boundaries) for (auto edge : arc.guide.Edges()) {
-            allowTurn(edge.high);
-            allowTurn(edge.Low());
+            allowTurn(edge.high,clearance);
+            allowTurn(edge.Low(),clearance);
+        }
+        // A dry shelf may lift a marker with it. A headland's low face
+        // is water, so leave sight of the landing on the opposite side.
+        // Outside the crop the protocol reports a marker as locked ground.
+        if (!parallel && profile.heightStep && profile.fillWater[0]) {
+            const int crest=datum+profile.heightStep;
+            // A native corner may carry high frames beyond the guide.
+            // Keep the whole shoulder outside the protected sight line.
+            const int shoulder=std::max(clearance,profile.curve.minimumShoulder);
+            const int pad=MapGenConnections::StartingViewRadius+
+                std::min(MapGenConnections::TerrainViewDistance,crest/2);
+            for (int i=1-pad;i<length+pad;++i) for (int j=1-pad;j<=limit+shoulder+pad;++j) {
+                const auto p=a+Offset(cross,i)+Offset(step,j);
+                if (!map.Contains(p)) continue;
+                const auto k=map.Index(p);
+                if (!scene.heightOnly[k] && (scene.selected[k] || !scene.occupied[k] || scene.cells[k].tile)) continue;
+                MapGenConnections::ForEachStartingViewCell({p.x,p.y},[&](auto at) {
+                    const Point q{at.first,at.second};
+                    if (!map.Contains(q)) return;
+                    MapGenConnections::ForEachTerrainViewHeightLimit(at,scene.cells[map.Index(q)].elevation,crest,
+                        [&](MapGenConnections::XY xy,int) {allowTurn({xy.first,xy.second},shoulder);});
+                });
+            }
         }
         for (int i=1;i<length;++i) for (int j=clearance+1;j<=limit+clearance;++j) {
             const auto p=a+Offset(cross,i)+Offset(step,j);
@@ -597,13 +661,32 @@ struct PlanningSpace {
     }
 
     bool Boundary(Family family,int datum,CliffPort start,CliffPort finish,bool sameOwner=false,
-        bool retainedRun=false,Passage passage={}) {
+        bool retainedRun=false,Passage passage={},std::vector<Point> goals={}) {
         const auto& profile=ProfileFor(family);
         if (datum+profile.heightStep>14) return false;
         const auto first=ApproachEdge(start,1),last=ApproachEdge(finish,1);
         const bool pinch=retainedRun && first.Start()==last.End() && first.End()==last.Start();
+        const auto u=GridStep(start.facing),v=GridStep(finish.facing);
+        const bool returning=u+v==Point{} && Dot(finish.cell-start.cell,u)<int(retainedRun);
+        const bool enclosing=sameOwner && returning && profile.heightStep && profile.fillWater[0];
+        const bool surrounded=enclosing && innerHeads.contains(start);
+        const auto banks=enclosing ? OtherBanks() : std::set<Point>{};
+        const auto bankRoom=[&](Point vertex) {
+            // Vertex coordinates lie between four cells. Test the same
+            // two incident rows that EncloseWetFaces will use, including
+            // on a diagonal crop where axis lengths alone are misleading.
+            if (!enclosing) return true;
+            const int rows=surrounded ? ProfileFor(Family::Shore).ContactWidth()+FlatApronReach : 2;
+            for (int y=-1-rows;y<=rows;++y) {
+                const int pad=rows-std::max(y,-1-y);
+                for (int x=-1-pad;x<=pad;++x)
+                    if (const auto p=vertex+Point{x,y}; (surrounded && !map.Contains(p)) || !InsideBankLimit(p,banks)) return false;
+            }
+            return true;
+        };
         const auto legal=[&](RimEdge e) {
-            return e.InMap(map) && profile.CoversEdge(Free(e.high),Free(e.Low()));
+            return e.InMap(map) && profile.CoversEdge(Free(e.high),Free(e.Low()))
+                && bankRoom(e.Start()) && bankRoom(e.End());
         };
         if (!legal(first) || !legal(last)) return false;
         std::vector<RimEdge> arc{first};
@@ -612,10 +695,7 @@ struct PlanningSpace {
             // A single retained assembly often has two outward-facing
             // ends. Give its missing return room for native corners and
             // both landings. Same-direction contacts form a channel.
-            const auto u=GridStep(start.facing),v=GridStep(finish.facing);
-            const bool returning=u+v==Point{} && Dot(finish.cell-start.cell,u)<int(retainedRun);
-            std::vector<Point> goals;
-            if (!Dot(u,v)) {
+            if (goals.empty() && !Dot(u,v)) {
                 const auto delta=last.Start()-first.End();
                 const auto outward=Direction[CliffOutward(start)];
                 const auto inside=profile.heightStep ? Point{}-outward : outward;
@@ -637,6 +717,9 @@ struct PlanningSpace {
                 const int wanted=std::clamp(width+2,8,16);
                 const int reach=returning ? std::max(4,wanted/2) : retainedRun ? wanted/2 : wanted;
                 const int shift=retainedRun && u==v ? Dot(last.Start()-first.End(),u) : 0;
+                const int bank=enclosing ? ProfileFor(Family::Shore).ContactWidth()+FlatApronReach : 0;
+                const auto normal=Direction[CliffOutward(start)];
+                const auto inside=profile.heightStep ? Point{}-normal : normal;
                 // Parallel tips of a slanted stroke may be many cells
                 // apart along their common tangent. Measure the entire
                 // approach, including that offset, against each side of
@@ -658,8 +741,22 @@ struct PlanningSpace {
                 };
                 const int front=room(start,shift),tail=room(finish,-shift);
                 if (front<0 || tail<0) return false;
-                const int extension=returning ? std::min(front,tail) :
-                    ReturnDepth(first.End(),last.Start(),u,std::min(front,tail),profile,true);
+                int extension=returning ? std::min(front,tail) :
+                    ReturnDepth(first.End(),last.Start(),u,std::min(front,tail),profile,datum,true);
+                // In a diagonal crop a long flank consumes the room for
+                // the next bend. Measure both corners, including the bank
+                // beyond an island, before setting the common extension.
+                if (returning && (profile.fillWater[0] || headReturns.contains(start))) {
+                    const auto elbow=[&](Point end,Point step,int extra) {
+                        const int reserve=std::max(bank,profile.ContactWidth())+CliffPortApproach+extra;
+                        int n=0;
+                        while (n<extension && Free(end+Offset(step,n+1)+Offset(inside,reserve))) ++n;
+                        return n;
+                    };
+                    const int delta=Dot(last.Start()-first.End(),inside);
+                    extension=std::min(elbow(first.End(),u,std::max(0,delta)),
+                                       elbow(last.Start(),v,std::max(0,-delta)));
+                }
                 const auto left=first.End()+Offset(u,std::min(front,extension+std::max(0,shift)));
                 const auto right=last.Start()+Offset(v,std::min(tail,extension+std::max(0,-shift)));
                 // A two-lane water bridge has a short parallel throat.
@@ -679,14 +776,14 @@ struct PlanningSpace {
                 if (goals.empty()) goals.push_back(left);
                 bool swingAllowed=true;
                 if (returning) {
-                    const auto outward=Direction[CliffOutward(start)];
-                    const auto side=profile.heightStep ? Point{}-outward : outward;
+                    const auto side=inside;
                     // Measure the back of a return from the farther of
                     // its two ends. A long offset must not collapse the
                     // second bend onto the top of a joined ramp.
                     const int shiftAcross=Dot(right-left,side);
-                    const auto a=left+Offset(side,std::max(0,shiftAcross));
-                    const auto b=right+Offset(side,std::max(0,-shiftAcross));
+                    const int frontOffset=std::max(0,shiftAcross),tailOffset=std::max(0,-shiftAcross);
+                    const auto a=left+Offset(side,frontOffset);
+                    const auto b=right+Offset(side,tailOffset);
                     int depth=std::min(24,2*wanted);
                     // The two flanks can be clear while another fixed
                     // seat is between them. Turn before that seat, with
@@ -699,27 +796,35 @@ struct PlanningSpace {
                     // A diagonal crop shortens one flank before the other.
                     // Measure both independently or a short flank can cut
                     // straight through the return space of an inner arm.
-                    const auto freeDepth=ReturnDepth(a,b,side,depth,profile,false);
+                    const auto freeDepth=ReturnDepth(a,b,side,depth,profile,datum,false);
                     swingAllowed=freeDepth==depth;
                     depth=freeDepth;
-                    const auto back=[&](Point p) {
-                        // A raised edge with a wet exterior needs room
-                        // for the enclosing bank before a dry crop.
-                        const int clearance=profile.heightStep && profile.fillWater[0] ?
-                            ProfileFor(Family::Shore).ContactWidth()+FlatApronReach : 0;
+                    const auto back=[&](Point p,int extra) {
                         int run=0;
-                        while (run<depth+clearance && Free(p+Offset(side,run+1))) ++run;
-                        if (run<depth+clearance)
-                            return std::max(0,run-std::max(clearance,profile.ContactWidth()));
-                        return depth;
+                        const int limit=depth+extra;
+                        while (run<limit+bank && Free(p+Offset(side,run+1))) ++run;
+                        if (run<limit+bank)
+                            run=std::max(0,run-std::max(bank,profile.ContactWidth()));
+                        run=std::min(run,limit);
+                        while (run && !bankRoom(p+Offset(side,run))) --run;
+                        return run;
                     };
-                    const int frontDepth=back(a),tailDepth=back(b);
-                    if (!frontDepth || !tailDepth) return false;
+                    const int frontRun=back(left,frontOffset),tailRun=back(right,tailOffset);
+                    if ((!frontRun || !tailRun) && !headReturns.contains(start)) return false;
+                    int frontDepth=frontRun-frontOffset,tailDepth=tailRun-tailOffset;
+                    if (surrounded) {
+                        // A diagonal limit can admit a very long thin spur
+                        // on just one flank. Leave a usable back corner
+                        // between both banks, including its outside apron.
+                        const int limit=std::min(frontDepth,tailDepth)+profile.ContactWidth();
+                        frontDepth=std::min(frontDepth,limit);
+                        tailDepth=std::min(tailDepth,limit);
+                    }
                     goals.push_back(a+Offset(side,frontDepth));
-                    if (std::abs(frontDepth-tailDepth)>=2*CliffPortApproach) {
+                    if (std::abs(frontDepth-tailDepth)>=2*CliffPortApproach || headReturns.contains(start)) {
                         const auto mid=a+Offset(u,Dot(b-a,u)/2);
                         const int arm=std::min(CliffPortApproach,Length(b-a)/4);
-                        auto roomBehind=(frontDepth+tailDepth)/2;
+                        auto roomBehind=headReturns.contains(start) ? depth : (frontDepth+tailDepth)/2;
                         const auto clear=[&](int n) {
                             for (int j=-arm;j<=arm;++j) {
                                 const auto pivot=mid+Offset(u,j)+Offset(side,n);
@@ -742,6 +847,7 @@ struct PlanningSpace {
                 // first corner clearance with the cliff return.
                 if (width>2*CliffPortApproach || family==Family::Shore)
                     goals=RoundReturn(first.End(),last.Start(),goals,swingAllowed);
+                if (enclosing) std::erase_if(goals,[&](Point p){return !bankRoom(p);});
             }
             if (goals.empty() && !sameOwner && u+v==Point{}) {
                 const int shoulder=std::max(profile.curve.minimumShoulder,profile.ContactWidth());
@@ -1037,41 +1143,50 @@ struct PlanningSpace {
         return true;
     }
 
-    void Extend(const Mouth& mouth,bool branch=false) {
+    bool Extend(const Mouth& mouth,bool branch=false,int minimum=0) {
         const auto& material=*CliffRules::Material(mouth.family);
         const auto from=mouth.port;
         const auto step=GridStep(from.facing);
         std::optional<PathEnd> terminal;
         // Keep outgoing branches local to their junction. A solitary
         // stub may still use the entire selected corridor.
-        const int span=6+int(CoordinateHash(from.cell.x,from.cell.y,tuning.seed)%7);
-        if (ExitRoad(mouth,branch ? std::max(span,2*material.cellsPerBend) : 2*map.Extent(),!branch)) return;
+        const int span=std::max(minimum,6+int(CoordinateHash(from.cell.x,from.cell.y,tuning.seed)%7));
+        if (ExitRoad(mouth,branch ? std::max(span,2*material.cellsPerBend) : 2*map.Extent(),!branch)) return true;
         for (auto p=from.cell+step;Lane(p,from.facing,material,mouth.datum);p=p+step) {
             if (branch && terminal && Length(p-from.cell)>span) break;
             if (p==from.cell+step) continue;
-            if (auto end=Stop(mouth.family,p,from.facing^2,mouth.datum)) terminal=end;
+            if (auto end=Stop(mouth.family,p,from.facing^2,mouth.datum)) {
+                // Leave a shoulder behind the actual terminal image on
+                // a high landing, especially under a diagonal crop.
+                if (terminal && scene.approaches.contains(from) &&
+                    std::ranges::any_of(end->fixed->frames,[&](const auto& f) {
+                        return !Flat(end->Origin()+f.offset+step,mouth.datum);
+                    })) break;
+                terminal=end;
+            }
         }
-        if (terminal) {
-            Road(mouth.family,mouth.datum,from,terminal->Mouth(),{*terminal});
-            return;
-        }
-        // A tight branch can end directly on the retained mouth.
+        if (terminal) return Road(mouth.family,mouth.datum,from,terminal->Mouth(),{*terminal});
+        // A tight branch can end directly on an existing or planned junction.
         // Stage that terminal as a real fixed image, with no zero-length
         // path or artificial gap between its two reciprocal sockets.
-        if (!branch) return;
+        if (!branch && mouth.family!=Family::Highway) return false;
         const auto stop=Stop(mouth.family,from.cell+step,from.facing^2,mouth.datum);
-        if (!stop || stop->Mouth()!=Across(from)) return;
+        if (!stop || stop->Mouth()!=Across(from)) return false;
         const auto tip=std::ranges::find_if(scene.mouths,[&](const auto& input){
             return input.port==from && input.family==mouth.family && input.datum==mouth.datum;
         });
-        if (tip==scene.mouths.end()) return;
         SelectionSeat seat{SelectionSeat::Stop,scene.components[map.Index(stop->Mouth().cell)]};
-        seat.tips.push_back(static_cast<std::size_t>(tip-scene.mouths.begin()));
+        if (tip!=scene.mouths.end()) seat.tips.push_back(static_cast<std::size_t>(tip-scene.mouths.begin()));
+        else if (std::ranges::none_of(plan.seats,[&](const auto& junction) {
+            return std::ranges::any_of(junction.sockets,[&](const auto& s) {
+                return s.port==from && s.family==mouth.family && s.level==mouth.datum;
+            });
+        })) return false;
         seat.sockets.push_back({stop->Mouth(),mouth.family,mouth.datum});
         for (const auto& f : stop->fixed->frames)
             seat.frames.emplace_back(stop->Origin()+f.offset,
                 MapCell{stop->fixed->tile,f.subTile,static_cast<std::uint8_t>(mouth.datum),f.slope});
-        Seat(seat);
+        return Seat(seat);
     }
 
     bool Seat(const SelectionSeat& seat) {
@@ -1097,6 +1212,35 @@ struct PlanningSpace {
         return true;
     }
 
+    // Include prior straight splices and the unobstructed approach at
+    // the far end. A retained elbow still uses one bend of that run.
+    int HighwayRoom(int level,CliffPort port) const {
+        const auto& profile=CliffRules::Highway();
+        std::set<CliffPort> seen;
+        int room=0;
+        while (seen.insert(port).second) {
+            const auto run=TraceHighway(map,rules,scene.cells,port,level);
+            room+=run.balance;
+            if (!run.end) break;
+            const auto tail=*run.end;
+            const auto link=std::ranges::find_if(plan.paths,[&](const auto& path){
+                return path.family==Family::Highway && path.datum==run.level &&
+                    (path.mouths[0]==tail || path.mouths[1]==tail);
+            });
+            if (link==plan.paths.end()) {
+                const auto d=GridStep(tail.facing);
+                for (auto p=tail.cell+d;Lane(p,tail.facing,profile,run.level);p=p+d) ++room;
+                break;
+            }
+            if (!link->Straight()) break;
+            room+=static_cast<int>(link->guide.size());
+            if (link->exit || !link->stops.empty()) break;
+            port=link->mouths[link->mouths[0]==tail];
+            level=run.level;
+        }
+        return room;
+    }
+
     // A short blocked straight needs four bends to leave its axis and
     // return. Use the two stubs as side streets of a continuous U-shaped
     // highway instead. Its two through ends must fit real stops, and
@@ -1105,8 +1249,41 @@ struct PlanningSpace {
         const auto& profile=CliffRules::Highway();
         const auto u=GridStep(a.facing);
         const int span=Length(b.cell-a.cell);
-        if (a.facing!=(b.facing^2) || Dot(b.cell-a.cell,u)!=span ||
-            span>=4*profile.cellsPerBend || span<4*profile.lanes) return false;
+        const auto advance=Dot(b.cell-a.cell,u);
+        if (a.facing!=(b.facing^2) || advance<=0 || span>=4*profile.cellsPerBend) return false;
+        const bool offset=advance!=span;
+        const int cross=(a.facing+1)%4;
+        const int direction=Dot(b.cell-a.cell,GridStep(cross))>0 ? cross : cross^2;
+        int station=0;
+        if (offset) {
+            // Staggered side streets can meet a single transverse road
+            // when there is insufficient run for two additional turns.
+            // The T arms must also pay for any existing turns upstream.
+            if (span-advance<=profile.lanes || advance<2*profile.lanes) return false;
+            const int before=HighwayRoom(level,a),after=HighwayRoom(level,b);
+            if (before+after+span-1>=2*profile.cellsPerBend) return false;
+            const int low=std::max(profile.lanes,-before),high=advance-std::max(profile.lanes,-after);
+            if (low>high) return false;
+            // Project the full transverse lane and a terminal row past
+            // each junction into the mask. A diagonal edge can cut the
+            // midpoint even when both stubs have a common clear station.
+            const auto across=GridStep(direction);
+            const int shoulder=profile.lanes/2+1;
+            const int separation=span-advance;
+            int distance=advance+1;
+            for (int i=low;i<=high;++i) {
+                const int shift=std::abs(2*i-advance);
+                if (shift>=distance) continue;
+                const auto begin=a.cell+Offset(u,i);
+                int row=-shoulder;
+                for (;row<=separation+shoulder;++row)
+                    if (!Lane(begin+Offset(across,row),direction,profile,level)) break;
+                if (row<=separation+shoulder) continue;
+                station=i;
+                distance=shift;
+            }
+            if (!station) return false;
+        } else if (span<4*profile.lanes) return false;
         struct Node {
             Point center;
             const PathFixture* art=nullptr;
@@ -1116,11 +1293,14 @@ struct PlanningSpace {
         for (int k : {0,1}) {
             const auto mouth=k ? b : a;
             const auto along=GridStep(mouth.facing);
-            int reach=0;
-            for (auto q=mouth.cell+along;reach<span-1 && Lane(q,mouth.facing,profile,level);q=q+along) ++reach;
-            if (reach==span-1 || reach<2*profile.lanes+1) return false;
             auto& node=nodes[k];
-            node.center=mouth.cell+Point{along.x*(reach/2),along.y*(reach/2)};
+            if (offset) node.center=mouth.cell+Offset(along,k ? advance-station : station);
+            else {
+                int reach=0;
+                for (auto q=mouth.cell+along;reach<span-1 && Lane(q,mouth.facing,profile,level);q=q+along) ++reach;
+                if (reach==span-1 || reach<2*profile.lanes+1) return false;
+                node.center=mouth.cell+Offset(along,reach/2);
+            }
             for (const auto& art : rules.PathFixtures()) {
                 if (art.ports.size()!=3 || art.frames.empty() ||
                     !std::ranges::all_of(art.ports,[&](const auto& p) {
@@ -1158,7 +1338,14 @@ struct PlanningSpace {
         }
         if (!Road(Family::Highway,level,a,nodes[0].arms[b.facing]) ||
             !Road(Family::Highway,level,b,nodes[1].arms[a.facing])) return cancel();
-        const int cross=(a.facing+1)%4;
+        if (offset) {
+            if (!Road(Family::Highway,level,nodes[0].arms[direction],nodes[1].arms[direction^2])) return cancel();
+            for (int k : {0,1}) {
+                const auto arm=nodes[k].arms[k ? direction : direction^2];
+                if (!Extend({Family::Highway,arm,level,scene.cells.size()},true)) return cancel();
+            }
+            return true;
+        }
         const auto room=[&](int d) {
             int length=0;
             const auto step=GridStep(d);
@@ -1169,12 +1356,150 @@ struct PlanningSpace {
         const int trunk=room(cross)>=room(cross^2) ? cross : cross^2;
         for (const auto& node : nodes) {
             const auto start=node.arms[trunk^2];
-            const auto count=plan.paths.size();
-            Extend({Family::Highway,start,level,scene.cells.size()});
-            if (plan.paths.size()==count) return cancel();
+            if (!Extend({Family::Highway,start,level,scene.cells.size()})) return cancel();
         }
         if (!Road(Family::Highway,level,nodes[0].arms[trunk],nodes[1].arms[trunk])) return cancel();
         return true;
+    }
+
+    using MouthGroups=std::map<std::tuple<int,Family,int>,std::vector<Mouth>>;
+
+    // A narrow shelf can carry a dry return but not another shoreline
+    // behind it. Terminate both wet arms on real transition sockets.
+    // The two seats and their public mouths are one planning decision.
+    std::optional<std::array<HeadFlank,2>> ShortHead(const std::array<CliffPort,2>& lips,int datum,
+        MouthGroups& groups) {
+        std::array<HeadFlank,2> flanks;
+        std::array<SelectionSeat,2> seats;
+        std::set<Point> footprint;
+        for (int i : {0,1}) {
+            const auto lip=lips[i];
+            auto tip=Across(lip);
+            const auto ahead=GridStep(lip.facing),back=Direction[CliffOutward(lip)^2];
+            // The dry turn needs both a transverse and a longitudinal
+            // shoulder. Shorten the straight wet leg on a diagonal cut.
+            const int elbow=ProfileFor(Family::Cliff).curve.cornerRoom;
+            int distance=CliffPortApproach;
+            while (distance>2 && !Free(lip.cell+Offset(ahead,distance+elbow)+Offset(back,elbow))) --distance;
+            tip.cell=lip.cell+Offset(ahead,distance);
+            auto& seat=seats[i];
+            seat.kind=SelectionSeat::Transition;
+            seat.area=scene.components[map.Index(Across(lip).cell)];
+            for (const auto& shape : rules.Transitions()) {
+                const auto arm=[&](Family family){return std::ranges::find(shape.sockets,family,&JunctionSocket::family);};
+                const auto wet=arm(Family::WaterCliff),dry=arm(Family::Cliff),shore=arm(Family::Shore);
+                if (wet==shape.sockets.end() || dry==shape.sockets.end() || shore==shape.sockets.end() ||
+                    wet->port.facing!=tip.facing || wet->port.side!=tip.side || dry->port.facing!=lip.facing) continue;
+                const auto origin=tip.cell-wet->port.cell;
+                flanks[i]={tip,At(dry->port,origin),At(shore->port,origin)};
+                seat.junction=BoundaryJunction{&shape,origin,datum};
+                for (const auto& f : shape.frames) {
+                    const auto p=origin+f.offset;
+                    if (!Free(p) || scene.components[map.Index(p)]!=seat.area || !footprint.insert(p).second) return {};
+                    seat.frames.emplace_back(p,MapCell{f.tile,f.subTile,static_cast<std::uint8_t>(datum+f.elevation),f.slope});
+                }
+                for (const auto& s : shape.sockets) {
+                    const auto dest=At(s.port,origin);
+                    if (!Free(Across(dest).cell)) return {};
+                    seat.sockets.push_back({dest,s.family,datum+s.level});
+                }
+                break;
+            }
+            if (!seat.junction) return {};
+        }
+        for (const auto& seat : seats) {
+            for (const auto& [p,c] : seat.frames) Hold(p);
+            plan.seats.push_back(seat);
+            const auto owner=std::numeric_limits<std::size_t>::max()-plan.seats.size();
+            for (const auto& s : seat.sockets)
+                groups[{seat.area,s.family,s.level}].push_back({s.family,s.port,s.level,owner});
+        }
+        return flanks;
+    }
+
+    // A headland needs room behind the road landing for both its wall
+    // and an enclosing shore. With less space, join the facing banks
+    // along the span instead. The low face then encloses the water and
+    // one dry contour returns the high approaches to the original floor.
+    void IndexCrossings(MouthGroups& groups) {
+        std::vector<Mouth> mouths;
+        for (const auto& [key,group] : groups) mouths.insert(mouths.end(),group.begin(),group.end());
+        const auto pair=[&](CliffPort a,CliffPort b) {
+            oppositeBanks.emplace(a,b);
+            oppositeBanks.emplace(b,a);
+        };
+        for (const auto& crossing : scene.crossings) {
+            const auto& span=crossing.span;
+            // A crossing already spans these two approaches. A second
+            // path around (or through) the channel would occupy its bank.
+            const auto passage=span.Passage();
+            const auto first=At(passage.ports.front().seam,span.first),last=At(passage.ports.back().seam,span.first);
+            crossingEnds.emplace(first,last);
+            crossingEnds.emplace(last,first);
+            if (!span.WetHead(0) || !span.WetHead(span.Length())) continue;
+            const int reach=std::max(CliffPortApproach,MapGenBridgeTiles::HighApproachDepth[span.paved])
+                +ProfileFor(Family::WaterCliff).curve.cornerRoom+ProfileFor(Family::Shore).ContactWidth();
+            std::array<std::array<CliffPort,2>,2> ends;
+            std::array<bool,2> tight{};
+            bool complete=true;
+            for (int side : {0,1}) {
+                const auto center=side ? span.last : span.first;
+                const int facing=(span.AlongX() ? 1 : 2)^(side*2);
+                const auto wall=BridgeSpan::HeadWall({center,facing});
+                ends[side]={PortAtEdge(wall.front(),true),PortAtEdge(wall.back(),false)};
+                for (auto lip : ends[side]) {
+                    complete&=std::ranges::any_of(mouths,[&](const Mouth& m) {
+                        return m.family==Family::WaterCliff && m.port==lip && m.datum==span.Floor();
+                    });
+                    const auto start=Across(lip).cell;
+                    for (int i=1;i<=reach;++i) {
+                        const auto p=start-Offset(Direction[facing],i);
+                        if (map.Contains(p) && scene.exterior[map.Index(p)]) tight[side]=true;
+                    }
+                }
+            }
+            if (!complete) continue;
+            // Both flanks belong to the same high shelf. Its dry wall
+            // turns behind the approach, its wet arms meet the actual
+            // lips, and the shore runs around the far end of the span.
+            std::array<std::optional<OpenBank>,2> banks;
+            const auto attach=[&](int side,const HeadFlank& f,const HeadFlank& g) {
+                const auto [a,b]=ends[side];
+                pair(a,f.wet);
+                pair(b,g.wet);
+                pair(f.dry,g.dry);
+                headReturns.insert(f.dry);
+                headReturns.insert(g.dry);
+                auto first=f.shore,last=g.shore;
+                if (!Starts(first)) std::swap(first,last);
+                banks[side]=OpenBank{first,last,Direction[CliffOutward(a)]};
+            };
+            for (int side : {0,1}) {
+                const auto [a,b]=ends[side];
+                const auto f=FindHeadFlank(map,scene,mouths,a,span.Floor());
+                const auto g=FindHeadFlank(map,scene,mouths,b,span.Floor());
+                if (f && g && !oppositeBanks.contains(f->wet) && !oppositeBanks.contains(g->wet)) attach(side,*f,*g);
+            }
+            for (int side : {0,1}) if (tight[side] && !banks[side] && banks[1-side])
+                if (const auto caps=ShortHead(ends[side],span.Floor(),groups)) attach(side,caps->front(),caps->back());
+            if (banks[0] && banks[1]) {
+                for (int side : {0,1}) pair(banks[side]->first,banks[1-side]->last);
+                continue;
+            }
+            if (banks[0] || banks[1]) {
+                const auto& bank=banks[banks[1].has_value()].value();
+                openBanks.emplace(&span,bank);
+                const auto& far=ends[banks[0].has_value()];
+                innerHeads.insert(far.begin(),far.end());
+                shoreEnds.insert(bank.first);
+                shoreEnds.insert(bank.last);
+                continue;
+            }
+            if (!tight[0] && !tight[1]) continue;
+            for (const auto a : ends[0]) for (const auto b : ends[1]) if (a.facing==b.facing) {
+                pair(a,b);
+            }
+        }
     }
 
     void Match(std::span<const Mouth> mouths) {
@@ -1209,7 +1534,10 @@ struct PlanningSpace {
         for (std::size_t i=0;i<mouths.size();++i) for (std::size_t j=i+1;j<mouths.size();++j) {
             auto a=mouths[i].port,b=mouths[j].port;
             if (!path && Starts(a)==Starts(b)) continue;
-            if (path && mouths[i].anchor==mouths[j].anchor) continue;
+            if ((oppositeBanks.contains(a) && oppositeBanks.at(a)!=b) ||
+                (oppositeBanks.contains(b) && oppositeBanks.at(b)!=a)) continue;
+            if (path && (mouths[i].anchor==mouths[j].anchor ||
+                (crossingEnds.contains(a) && crossingEnds.at(a)==b))) continue;
             const auto delta=b.cell-a.cell;
             const auto u=GridStep(a.facing),v=GridStep(b.facing);
             if (network && (u==v || Dot(delta,u)<=0 || Dot(delta,v)>=0)) continue;
@@ -1248,6 +1576,7 @@ struct PlanningSpace {
         // A successful splice turns two retained strokes into a single
         // longer stroke. Its last two tips must enclose the combined run.
         std::set<std::pair<std::size_t,std::size_t>> streets;
+        std::map<std::size_t,int> straight;
         std::vector<std::size_t> runs;
         std::map<std::size_t,std::size_t> openings;
         for (const auto& mouth : mouths) {
@@ -1311,9 +1640,10 @@ struct PlanningSpace {
                 (mouths[i].anchor<scene.pieces.size() && scene.pieces[mouths[i].anchor].shape));
             const bool stroke=retained && mouths[i].anchor==mouths[j].anchor;
             const bool returnRun=retained && a.facing==(b.facing^2) && Dot(b.cell-a.cell,GridStep(a.facing))<=0;
-            const bool banks=!path && a.facing==b.facing && mouths[i].anchor!=mouths[j].anchor &&
+            const bool shelf=headReturns.contains(a);
+            const bool banks=shelf || (!path && a.facing==b.facing && mouths[i].anchor!=mouths[j].anchor &&
                 mouths[i].anchor<scene.pieces.size() && mouths[j].anchor<scene.pieces.size() &&
-                std::abs(Dot(b.cell-a.cell,GridStep(a.facing)))<=2 && Length(b.cell-a.cell)>2*CliffPortApproach;
+                std::abs(Dot(b.cell-a.cell,GridStep(a.facing)))<=2 && Length(b.cell-a.cell)>2*CliffPortApproach);
             const bool wrap=inlet || mouths[i].anchor==mouths[j].anchor || returnRun || banks ||
                 (same && !retained);
             if (stroke && perimeter.contains(area)) {
@@ -1337,8 +1667,15 @@ struct PlanningSpace {
             if ((family==Family::Highway && HighwayDetour(datum,a,b)) ||
                 (path ? Road(family,datum,a,b,{},network ? mouths : std::span<const Mouth>{}) :
                     Boundary(family,datum,a,b,wrap,inlet || stroke || returnRun || banks,passage))) {
+                if (shelf) approachRims.push_back(plan.boundaries.size()-1);
                 joined[i]=joined[j]=true;
                 if (network) streets.insert(street);
+                if (network && family==Family::Highway && a.facing==(b.facing^2) &&
+                    Dot(b.cell-a.cell,GridStep(a.facing))!=Length(b.cell-a.cell)) {
+                    // An offset consumes two bends. Give the through
+                    // tails their real run-out before capping either.
+                    straight[mouths[i].anchor]=straight[mouths[j].anchor]=2*CliffRules::Highway().cellsPerBend;
+                }
                 if (!path && !same && rim(runs[i]) && rim(runs[j])) {
                     const auto next=runs[j],root=runs[i];
                     if (openings.contains(next)) openings.emplace(root,openings.at(next));
@@ -1348,7 +1685,16 @@ struct PlanningSpace {
         }
         for (std::size_t k=0;k<mouths.size();++k) if (!joined[k]) {
             if (path) {
-                if (network || scene.approaches.contains(mouths[k].port)) Extend(mouths[k],true);
+                if (network || scene.approaches.contains(mouths[k].port)) {
+                    const auto& m=mouths[k];
+                    int run=straight[m.anchor];
+                    if (network && family==Family::Highway && m.piece<scene.pieces.size()) {
+                        const auto* shape=scene.pieces[m.piece].shape;
+                        if (shape && shape->ports[0].facing!=(shape->ports[1].facing^2))
+                            run=std::max(run,CliffRules::Highway().cellsPerBend);
+                    }
+                    Extend(m,true,run);
+                }
                 else ExitRoad(mouths[k],2*map.Extent());
             } else {
                 std::optional<std::size_t> opening;
@@ -1532,7 +1878,7 @@ struct PlanningSpace {
                     }
                     const auto& arc=plan.boundaries[arcs.front()];
                     const auto entry=Across(arc.mouths->at(arc.perimeterEnd==0)).cell;
-                    auto& points=wetMargins[{scene.components[map.Index(entry)],datum}];
+                    auto& points=margins[{scene.components[map.Index(entry)],datum,Family::Shore}];
                     for (auto p : outline) points.push_back({p.x/2,p.y/2});
                 }
                 continue;
@@ -1561,7 +1907,7 @@ struct PlanningSpace {
                     prev=p;
                 }
                 if (area>0 && ring.areas.size()==1) {
-                    auto& points=wetMargins[{*ring.areas.begin(),datum}];
+                    auto& points=margins[{*ring.areas.begin(),datum,Family::Shore}];
                     for (auto p : outline) points.push_back({p.x/2,p.y/2});
                 }
             }
@@ -1629,31 +1975,105 @@ struct PlanningSpace {
         }
     }
 
+    // The same offset used for a closed coast can have a retained
+    // opening. Keep its outer run around the channel, then splice its
+    // two shoulders to the true transition mouths in Boundary().
+    void JoinOpenBanks(int datum,const std::vector<OpenBank>& banks,const Contour& rim) {
+        const auto& edges=rim.Edges();
+        const auto n=edges.size();
+        // Several crossings can share one body of water. Measure the
+        // two cuts local to each opening, then walk the outer contour
+        // in order rather than closing through a neighbouring island.
+        std::map<std::size_t,CliffPort> breaks;
+        for (const auto& [a,b,axis] : banks) {
+            const auto front=ApproachEdge(a,1).End(),tail=ApproachEdge(b,1).Start();
+            const int cut=std::max(Dot(front,axis),Dot(tail,axis))+CliffPortApproach;
+            for (auto port : {a,b}) {
+                const bool first=Starts(port);
+                const auto tip=first ? front : tail;
+                std::optional<std::pair<int,std::size_t>> nearest;
+                for (std::size_t i=0;i<n;++i) {
+                    const auto p=edges[i].Start();
+                    if (Dot(p,axis)!=cut) continue;
+                    const auto q=first ? edges[i].End() : edges[(i+n-1)%n].Start();
+                    if (Dot(q,axis)<=cut) continue;
+                    const auto distance=std::pair{Length(p-tip),i};
+                    if (!nearest || distance<*nearest) nearest=distance;
+                }
+                if (!nearest || !breaks.emplace(nearest->second,port).second) return;
+            }
+        }
+        const auto turn=[&](Point tip,Point step,Point target) {
+            return tip+Offset(step,std::max(0,Dot(target-tip,step)));
+        };
+        for (auto it=breaks.begin();it!=breaks.end();++it) {
+            const auto [l,a]=*it;
+            if (!Starts(a)) continue;
+            const auto [r,b]=*(std::next(it)==breaks.end() ? breaks.begin() : std::next(it));
+            if (Starts(b)) return;
+            const auto front=ApproachEdge(a,1).End(),tail=ApproachEdge(b,1).Start();
+            std::vector<Point> goals{turn(front,GridStep(a.facing),edges[l].Start())};
+            for (auto i=l;i!=r;i=(i+1)%n) goals.push_back(edges[i].Start());
+            goals.push_back(edges[r].Start());
+            goals.push_back(turn(tail,GridStep(b.facing),edges[r].Start()));
+            if (!Boundary(Family::Shore,datum,a,b,false,false,{},std::move(goals))) return;
+        }
+    }
+
     void EncloseWetFaces() {
+        using Key=std::tuple<int,int,Family>;
+        std::map<Key,std::vector<OpenBank>> coasts;
         // A bridge links two islands through a fixed channel. Follow
         // their real wall sockets, including the span between the banks.
         for (const auto& crossing : scene.crossings) {
             const auto& span=crossing.span;
+            // A broken elevated crossing over dry abutments still
+            // needs open water in its gap. The bank may pass under
+            // a level deck. A cliff or other fixed frame never may.
+            if (span.scenic && !span.WetHead(0)) {
+                const auto [first,last]=*span.scenic;
+                int area=-1;
+                for (int r=first;r<=last && area<0;++r) area=scene.components[map.Index(span.At(r))];
+                if (area>=0) {
+                    auto& points=margins[{area,span.Floor(),Family::Shore}];
+                    for (int r=first;r<=last;++r) points.push_back(span.At(r));
+                    for (int r=span.DeckFirst();r<span.DeckPast();++r) {
+                        if (r>=first && r<=last) continue;
+                        for (int k=-1;k<=1;++k) plan.overhead.emplace(span.At(r,k),span.level);
+                    }
+                }
+            }
             if (!span.WetHead(0) || !span.WetHead(span.Length())) continue;
-            std::set<CliffPort> lips;
+            std::map<CliffPort,int> lips;
             for (int side : {0,1}) {
                 const auto p=side ? span.last : span.first;
                 const auto wall=BridgeSpan::HeadWall({p,(span.AlongX() ? 1 : 2)^(side*2)});
-                lips.insert(PortAtEdge(wall.front(),true));
-                lips.insert(PortAtEdge(wall.back(),false));
+                lips.emplace(PortAtEdge(wall.front(),true),side);
+                lips.emplace(PortAtEdge(wall.back(),false),side);
             }
             for (const auto& arc : plan.boundaries) {
                 if (!arc.mouths || !lips.contains(arc.mouths->front()) || !lips.contains(arc.mouths->back())) continue;
                 const auto area=scene.components[map.Index(Across(arc.mouths->front()).cell)];
-                auto& points=wetMargins[{area,span.Floor()}];
-                for (auto e : arc.guide.Edges()) points.push_back(e.Low());
-                for (int r=0;r<=span.Length();++r) points.push_back(span.At(r));
+                const bool pool=lips.at(arc.mouths->front())!=lips.at(arc.mouths->back());
+                const Key key{area,span.Floor(),pool ? Family::Cliff : Family::Shore};
+                const auto it=openBanks.find(&span);
+                auto& points=margins[key];
+                for (auto e : arc.guide.Edges()) points.push_back(pool ? e.high : e.Low());
+                const int approach=pool ? std::max(CliffPortApproach,MapGenBridgeTiles::HighApproachDepth[span.paved]) : 0;
+                for (int r=-approach;r<=span.Length()+approach;++r) points.push_back(span.At(r));
+                if (it!=openBanks.end()) {
+                    coasts[key].push_back(it->second);
+                    for (auto tip : {it->second.first,it->second.last}) points.push_back(ApproachEdge(tip,1).Low());
+                }
             }
         }
-        const auto& shore=ProfileFor(Family::Shore);
-        const int radius=shore.ContactWidth()+shore.curve.minimumShoulder;
-        for (const auto& [key,points] : wetMargins) {
-            const auto [area,datum]=key;
+        const auto banks=OtherBanks();
+        for (const auto& [key,points] : margins) {
+            const bool open=coasts.contains(key);
+            const auto [area,datum,family]=key;
+            const auto& profile=ProfileFor(family);
+            const int radius=profile.ContactWidth()+profile.curve.minimumShoulder;
+            const bool raised=profile.heightStep!=0;
             // Preserve existing water and user-authored banks. A nearby
             // shore or water transition already specifies that boundary.
             const auto hasBank=[&](Point p) {
@@ -1663,7 +2083,7 @@ struct PlanningSpace {
                 return !perimeterBanks.contains(p) && !scene.fixtureFrames.contains(p) && c.elevation==datum && (rules.IsWaterFrame(c.tile,c.subTile) ||
                     (art && art->family==Family::Shore));
             };
-            if (std::ranges::any_of(points,[&](Point p) {
+            if (!open && !raised && std::ranges::any_of(points,[&](Point p) {
                 return std::ranges::any_of(Direction,[&](Point d){return hasBank(p+d);});
             })) continue;
             std::vector<RegionSpan> margin;
@@ -1678,26 +2098,46 @@ struct PlanningSpace {
             // Keep the off-map closure until the common diamond clip.
             // Cutting it to the last editable row would draw a spurious
             // bank along the map edge, across the wall's exit.
-            const auto inside=[&](Point p){return !map.Contains(p) || !scene.exterior[map.Index(p)];};
+            const auto inside=[&](Point p){return (!open || map.Contains(p)) && InsideBankLimit(p,banks);};
             std::vector<RegionSpan> clipped;
             for (const auto row : UnionRegionSpans(std::move(margin))) {
                 int start=row.first;
                 for (int x=row.first;x<row.past;++x) {
                     const Point p{x,row.y};
-                    if (inside(p) && std::ranges::all_of(Direction,[&](Point d){return inside(p+d);})) continue;
+                    if (inside(p) && std::ranges::all_of(Direction,[&](Point d){
+                        return inside(p+d) && (!open || std::ranges::all_of(Direction,[&](Point e){
+                            return inside(p+d+e);
+                        }));
+                    })) continue;
                     if (start<x) clipped.push_back({row.y,start,x});
                     start=x+1;
                 }
                 if (start<row.past) clipped.push_back({row.y,start,row.past});
             }
-            for (const auto& rim : OutlineRegionSpans(clipped,false)) {
+            for (const auto& rim : OutlineRegionSpans(clipped,raised)) {
                 const auto& edges=rim.Edges();
-                if (!rim.closed || TwiceDirectedArea(edges)>=0) continue;
-                const auto clear=[&](Point p) {return Free(p) && scene.components[map.Index(p)]==area;};
+                if (!rim.closed || (raised ? TwiceDirectedArea(edges)<=0 : TwiceDirectedArea(edges)>=0)) continue;
+                // A crop or a protected start can sever a piece of the
+                // offset. Only a loop enclosing an actual contact belongs
+                // to the sketch, regardless of how small that loop is.
+                if (std::ranges::none_of(points,[&](Point p){return Encloses(rim,p);})) continue;
+                if (open) {
+                    std::vector<OpenBank> openings;
+                    for (const auto& bank : coasts.at(key))
+                        if (Encloses(rim,ApproachEdge(bank.first,1).Low())) openings.push_back(bank);
+                    if (!openings.empty()) {
+                        JoinOpenBanks(datum,openings,rim);
+                        continue;
+                    }
+                }
+                const auto clear=[&](Point p) {
+                    return (Free(p) || (!raised && plan.overhead.contains(p))) && scene.components[map.Index(p)]==area;
+                };
                 for (const auto& arc : ClipContourToMap(map,rim)) {
                     if (!std::ranges::all_of(arc.Edges(),[&](auto e){return clear(e.high) && clear(e.Low());})) continue;
                     for (auto e : arc.Edges()) { Hold(e.high); Hold(e.Low()); }
-                    plan.boundaries.push_back({Contour(datum,arc.closed,arc.Edges(),unsigned(datum+1),shore.heightStep),{}});
+                    if (raised && arc.closed) approachRims.push_back(plan.boundaries.size());
+                    plan.boundaries.push_back({Contour(datum,arc.closed,arc.Edges(),raised ? 0u : unsigned(datum+1),profile.heightStep),{}});
                 }
             }
         }
@@ -1943,10 +2383,14 @@ SelectionPlan PlanSelection(const MapDomain& map,const CliffRules& rules,Selecti
     for (auto p : scene.deckFloor) space.Hold(p);
     space.IndexPerimeter();
     space.IndexRetained();
-    std::map<std::tuple<int,Family,int>,std::vector<Mouth>> groups;
+    PlanningSpace::MouthGroups groups;
     std::vector<bool> assigned(scene.mouths.size());
     for (const auto& seat : SelectionSeats(map,rules,scene,options)) if (space.Seat(seat)) {
         for (auto k : seat.tips) assigned[k]=true;
+        if (seat.tips.empty() && seat.pairedTransition) {
+            const auto owner=std::numeric_limits<std::size_t>::max()-space.plan.seats.size();
+            for (const auto& s : seat.sockets) groups[{seat.area,s.family,s.level}].push_back({s.family,s.port,s.level,owner});
+        }
         if (seat.wings.empty()) continue;
         const auto owner=seat.wings.front();
         for (auto& m : scene.mouths)
@@ -1963,11 +2407,13 @@ SelectionPlan PlanSelection(const MapDomain& map,const CliffRules& rules,Selecti
         const auto component=scene.components[map.Index(Across(m.port).cell)];
         groups[{component,m.family,m.datum}].push_back(m);
     }
+    space.IndexCrossings(groups);
     // Use the same landing clearance in the guide as in the native
     // footprint check. These rows are free for the road phase again.
     std::vector<Point> aisles;
     const auto keepLandings=[&](const auto& landings) {
         for (const auto& [p,z] : landings) if (space.Free(p)) {
+            space.landingLevels.emplace(p,z);
             aisles.push_back(p);
             space.Hold(p);
         }
@@ -1980,7 +2426,7 @@ SelectionPlan PlanSelection(const MapDomain& map,const CliffRules& rules,Selecti
         for (const auto& m : group)
             if (m.anchor<scene.pieces.size() && scene.pieces[m.anchor].shape && space.BlockedContact(m))
                 blocked.insert(m.anchor);
-        std::erase_if(group,[&](const Mouth& m){return blocked.contains(m.anchor);});
+        std::erase_if(group,[&](const Mouth& m){return blocked.contains(m.anchor) || space.shoreEnds.contains(m.port);});
         space.Match(group);
     }
     space.SurveyRims(scene.repair);
@@ -2001,6 +2447,11 @@ SelectionPlan PlanSelection(const MapDomain& map,const CliffRules& rules,Selecti
         space.NewRoad(area,Family::Highway,options.highways,options.seed);
         space.NewRoad(area,Family::Trail,options.trails,options.seed);
     }
+    // Pave straight extensions first so a turn sees the full run on
+    // both sides of its retained fragments, regardless of input order.
+    std::stable_partition(space.plan.paths.begin(),space.plan.paths.end(),[](const SelectedPath& path) {
+        return CliffRules::Material(path.family)->cellsPerBend && path.Straight();
+    });
     return std::move(space.plan);
 }
 }

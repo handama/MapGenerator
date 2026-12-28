@@ -54,7 +54,7 @@ void ReplaceSupport(const MapDomain& domain,std::span<MapCell> cells,Point cente
         const auto p=origin+from[i].offset;
         if (!domain.Contains(p)) throw std::runtime_error("partial exit pier at "+At(p));
         auto& c=cells[domain.Index(p)];
-        if (c.tile!=from[i].tile || c.subTile!=from[i].subTile || c.elevation!=floor+from[i].elevation ||
+        if (from[i].offset!=to[i].offset || c.tile!=from[i].tile || c.subTile!=from[i].subTile || c.elevation!=floor+from[i].elevation ||
             c.slope!=from[i].slope || (p==center && c.overlay!=255))
             throw std::runtime_error("invalid exit pier frame at "+At(p));
         c.tile=to[i].tile;
@@ -64,7 +64,7 @@ void ReplaceSupport(const MapDomain& domain,std::span<MapCell> cells,Point cente
     }
 }
 
-bool On(const BridgeSpan& span,const BridgeDamage& change)
+bool On(const BridgeSpan& span,const BridgeDamage& change,const std::set<Point>* damaged=nullptr)
 {
     if (span.elevated!=change.elevated || span.paved!=change.paved ||
         span.AlongX()!=(change.begin.y==change.end.y)) return false;
@@ -83,7 +83,11 @@ bool On(const BridgeSpan& span,const BridgeDamage& change)
         return std::ranges::none_of(span.piers,[&](int r){return std::abs(r-a)<2;});
     }
     return a>=std::max(1,span.DeckFirst()) && b<std::min(span.Length(),span.DeckPast()) &&
-        std::ranges::none_of(span.piers,[&](int row){return row>=a && row<=b;});
+        std::ranges::none_of(span.piers,[&](int row) {
+            if (row<a || row>b) return false;
+            return !change.broken || !change.elevated || !change.paved ||
+                !(span.scenic==std::pair{a,b} || (damaged && damaged->contains(span.At(row))));
+        });
 }
 
 // A lone native end needs an open water corridor. As in the original
@@ -158,6 +162,18 @@ std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules
     std::vector<MapCell> restored;
     std::set<Point> wrecks;
     std::set<Point> used;
+    // A raised, one-sided pier is itself the terminal of a broken
+    // carriageway. Its centre has no overlay. Locate it from the TMP
+    // subframe, then verify all frames before reading the underlying span.
+    const auto support=[&](Point p,bool x) -> CliffRules::PierArt {
+        if (!domain.Contains(p)) return {};
+        const auto& c=cells[domain.Index(p)];
+        if (c.overlay!=255 || !c.tile) return {};
+        const auto art=rules.DamagedPier(x,c.tile);
+        const auto f=std::ranges::find(art.frames,c.subTile,&RampFrame::subTile);
+        if (f==art.frames.end() || f->offset!=(x ? Point{0,2} : Point{2,0})) return {};
+        return art;
+    };
     // A local read follows just the retained centreline. Damage endpoints
     // and all their side lanes go through the same checks as a full map.
     if (only && (!domain.Contains(only->first) || !domain.Contains(only->last) || !only->NativeExtent()))
@@ -168,11 +184,14 @@ std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules
             const Point p{x,y};
             const auto& head=cells[domain.Index(p)];
             const int t=head.overlay;
-            if (!Art::High(t) && (!Art::Low(t) || head.overlayData!=1)) continue;
-            const bool elevated=Art::High(t);
-            const Deck deck{elevated,elevated ? Art::PavedHigh(t) : Art::PavedLow(t),
-                elevated ? Art::HighX(t) : Art::LowAlongX(t)};
-            if (elevated && deck.paved && !used.contains(p)) {
+            const bool possiblePier=t==255 && head.tile;
+            const bool pierX=possiblePier && support(p,true).intactSide<0;
+            const bool pierStart=pierX || (possiblePier && support(p,false).intactSide<0);
+            if (!pierStart && !Art::High(t) && (!Art::Low(t) || head.overlayData!=1)) continue;
+            const bool elevated=pierStart || Art::High(t);
+            const Deck deck{elevated,elevated ? pierStart || Art::PavedHigh(t) : Art::PavedLow(t),
+                elevated ? pierX || Art::HighX(t) : Art::LowAlongX(t)};
+            if (elevated && deck.paved && !pierStart && !used.contains(p)) {
                 const auto art=deck.Pattern(true);
                 const int side=head.overlayData==art.nearEnd ? 1 : head.overlayData==art.farEnd ? 0 : -1;
                 if (side>=0) {
@@ -202,15 +221,25 @@ std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules
             }
             for (bool broken : {false,true}) {
                 const auto art=deck.Pattern(broken);
-                if (Layer(head)!=deck.Worn(art.nearEnd,0)) continue;
+                if (pierStart ? !broken : Layer(head)!=deck.Worn(art.nearEnd,0)) continue;
                 if (restored.empty()) restored.assign(cells.begin(),cells.end());
                 const auto step=deck.Along();
                 auto q=p;
                 for (int length=1;;++length,q=q+step) {
-                    const auto last=domain.Contains(q) && Layer(cells[domain.Index(q)])==deck.Worn(art.farEnd,0);
+                    const auto pier=broken && elevated && deck.paved ? support(q,deck.x) : CliffRules::PierArt{};
+                    const bool last=pier.intactSide>0 ||
+                        (domain.Contains(q) && Layer(cells[domain.Index(q)])==deck.Worn(art.farEnd,0));
                     if (!domain.Contains(q) || (!broken && length>MaxWorn) || (last && broken && length<3))
                         throw std::runtime_error("unpaired bridge damage at "+At(p));
                     const int symbol=length==1 ? art.nearEnd : last ? art.farEnd : art.middle;
+                    if (!pier.frames.empty()) {
+                        if (!used.insert(q).second || pier.intactSide!=(length==1 ? -1 : last ? 1 : 0))
+                            throw std::runtime_error("reversed bridge support at "+At(q));
+                        ReplaceSupport(domain,restored,q,deck.x,pier.frames,rules.BridgePier(deck.x));
+                        wrecks.insert(q);
+                        if (last) break;
+                        continue;
+                    }
                     for (int lane=-deck.Half();lane<=deck.Half();++lane) {
                         const auto at=q+deck.Lane(lane);
                         if (!domain.Contains(at) || !used.insert(at).second ||
@@ -227,7 +256,7 @@ std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules
     auto spans=ReadIntactSpans(domain,rules,restored.empty() ? cells : std::span<const MapCell>(restored),only);
     std::set<Point> cuts;
     for (const auto& change : found) {
-        const auto span=std::ranges::find_if(spans,[&](const auto& s){return On(s,change);});
+        const auto span=std::ranges::find_if(spans,[&](const auto& s){return On(s,change,&wrecks);});
         if (span==spans.end() || (change.broken && !cuts.insert(span->first).second))
             throw std::runtime_error("damage has no single span at "+At(change.begin));
         if (change.exitSide>=0) {
@@ -238,11 +267,25 @@ std::vector<BridgeSpan> ReadBridgeSpans(const MapDomain& domain,const CliffRules
         } else if (change.broken && change.paved) {
             const auto index=[&](Point p) { return p.x+p.y-span->first.x-span->first.y; };
             const int a=index(change.begin),b=index(change.end);
+            for (const int row : span->piers)
+                if (row>=a && row<=b && !wrecks.erase(span->At(row)))
+                    throw std::runtime_error("intact pier in broken span at "+At(span->At(row)));
             using namespace MapGenWoodBridges;
             if (!span->elevated || a-span->DeckFirst()+1<DecorativeStubMinimum ||
                 span->DeckPast()-b<DecorativeStubMinimum || b-a-1<DecorativeGapMinimum ||
                 b-a-1>DecorativeGapMaximum)
                 throw std::runtime_error("invalid scenic bridge arms at "+At(change.begin));
+            for (int r=a+1;r<b;++r) for (int lane=-1;lane<=1;++lane) {
+                const auto p=span->At(r,lane);
+                const auto& c=cells[domain.Index(p)];
+                const auto art=rules.DamagedPier(span->AlongX(),c.tile);
+                const auto frame=std::ranges::find(art.frames,c.subTile,&RampFrame::subTile);
+                const bool supportFrame=frame!=art.frames.end() && (!art.intactSide ||
+                    (art.intactSide<0 && (span->AlongX() ? frame->offset.x : frame->offset.y)==1));
+                if (c.overlay!=255 || c.slope || (supportFrame ? c.elevation!=span->Floor()+frame->elevation :
+                    c.elevation!=span->Floor() || !rules.IsWaterFrame(c.tile,c.subTile)))
+                    throw std::runtime_error("interrupted scenic sea gap at "+At(p));
+            }
             span->scenic=std::pair{a,b};
         }
         const auto step=Direction[span->AlongX() ? 1 : 2];

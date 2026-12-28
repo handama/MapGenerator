@@ -258,13 +258,22 @@ void Partition(const MapDomain& map,SelectionScene& scene)
         }
     });
     scene.repair.resize(scene.areas.size());
-    // A selected intact support can have no outgoing sockets at all
-    // (e.g. a ruined pier). Keep its footprint clear of unrelated fills.
-    for (auto p : scene.fixtureFrames) if (scene.selected[map.Index(p)])
+    // A finished assembly can have no open sockets. Its roads, banks
+    // and walls may partition the selection into several clear areas.
+    // They remain part of the edit on a second Apply; an independent
+    // empty selection can still receive new terrain.
+    const auto retain=[&](Point p) {
+        if (!map.Contains(p) || !scene.selected[map.Index(p)]) return;
         for (auto d : Direction) if (map.Contains(p+d)) {
             const int id=labels[map.Index(p+d)];
             if (id>=0) scene.repair[id]=true;
         }
+    };
+    for (auto p : scene.fixtureFrames) retain(p);
+    for (const auto& piece : scene.pieces) {
+        const auto& frames=piece.shape ? piece.shape->frames : piece.fixture->frames;
+        for (const auto& f : frames) retain(piece.origin+f.offset);
+    }
     for (const auto& wing : scene.wings) if (map.Contains(wing.tread)) {
         const int id=labels[map.Index(wing.tread)];
         if (id>=0) scene.repair[id]=true;
@@ -318,8 +327,11 @@ SelectionScene ReadSelection(const MapDomain& map,const CliffRules& rules,const 
         const auto i=map.Index(p);
         seen[i]=true;
         if (tile==65535) tile=0;
-        if (occupied==2 && (!selected || tile || sub || overlay>=0 || level>MaxLevel))
-            throw std::runtime_error("height-only permissions require selected clear land");
+        // Only validated single-cell floor styles are paint. Walkability
+        // alone would incorrectly unlock road, bridge and shore frames.
+        const bool floor=!sub && (!tile || (rules.MaterialOf(tile)!=Cover::Clear && rules.IsFlatGround(tile,sub)));
+        if (occupied==2 && (!selected || !floor || overlay>=0 || level>MaxLevel))
+            throw std::runtime_error("height-only permissions require selected flat ground");
         scene.heightOnly[i]=occupied==2;
         const bool packed=overlay>=0 && overlay<255;
         scene.cells[i]={tile,static_cast<std::uint8_t>(sub),static_cast<std::uint8_t>(level),
@@ -330,12 +342,9 @@ SelectionScene ReadSelection(const MapDomain& map,const CliffRules& rules,const 
         // Keep its clearance occupied for landings and elevated spans.
         scene.occupied[i]=occupied!=0 || overlay>=255;
         scene.writable[i]=selected && !occupied && overlay<0 && level<=MaxLevel;
-        scene.editable[i]=scene.writable[i] && !tile && !sub;
+        scene.editable[i]=scene.writable[i] && floor;
     }
     if (!(in>>std::ws).eof()) throw std::runtime_error("unexpected extra selection data");
-    IndexSelectionFixtures(map,rules,scene);
-    IndexPieces(map,rules,scene);
-    Partition(map,scene);
     return scene;
 }
 
@@ -347,6 +356,19 @@ bool PhysicalSocket(const MapDomain& map,const CliffRules& rules,const Selection
     if (!map.Contains(socket.cell)) return false;
     const auto& c=cells[map.Index(socket.cell)];
     const auto* shape=c.slope ? rules.DecodeGradeRow(c.tile) : rules.DecodeShape(c.tile);
+    // A narrow approach may end directly on another fixed road piece.
+    // Check both native sockets even when no paving row lies between them.
+    if (!shape && !c.slope && CliffRules::Material(family)) {
+        const auto* fixture=rules.DecodeFixture(c.tile);
+        if (!fixture || !fixture->componentTiles.empty()) return false;
+        const auto frame=std::ranges::find(fixture->frames,c.subTile,&CliffFrame::subTile);
+        if (frame==fixture->frames.end()) return false;
+        const auto origin=socket.cell-frame->offset;
+        return std::ranges::any_of(fixture->ports,[&](const auto& m) {
+            return m.family==family && At(m.seam,origin)==socket &&
+                c.elevation-frame->elevation+m.elevation==datum;
+        });
+    }
     if (!shape) return false;
     const auto frame=std::ranges::find(shape->frames,c.subTile,&CliffFrame::subTile);
     if (frame==shape->frames.end()) return false;
@@ -360,13 +382,16 @@ bool PhysicalSocket(const MapDomain& map,const CliffRules& rules,const Selection
     return a==datum && b==datum;
 }
 
+}
+
 // Each half of a cut highway contributes its real through length minus
 // its existing bends. Trace the opposite exit at intersections, never
 // borrowing an unrelated side branch to pay for a new turn.
-int HighwayBalance(const MapDomain& map,const CliffRules& rules,std::span<const MapCell> cells,
+HighwayRun TraceHighway(const MapDomain& map,const CliffRules& rules,std::span<const MapCell> cells,
     CliffPort port,int level)
 {
-    int credit=0;
+    HighwayRun run;
+    auto& credit=run.balance;
     std::set<CliffPort> seen;
     while (map.Contains(port.cell) && seen.insert(port).second) {
         const auto& c=cells[map.Index(port.cell)];
@@ -395,6 +420,7 @@ int HighwayBalance(const MapDomain& map,const CliffRules& rules,std::span<const 
             if (through==ends.end()) {
                 const auto d=origin+fixture->Anchor()-port.cell;
                 credit+=1+std::abs(d.x)+std::abs(d.y);
+                run.end.reset();
                 break;
             }
             other=At(through->seam,origin);
@@ -402,11 +428,15 @@ int HighwayBalance(const MapDomain& map,const CliffRules& rules,std::span<const 
         }
         const auto d=other.cell-port.cell;
         credit+=1+std::abs(d.x)+std::abs(d.y);
+        run.end=other;
         port=Across(other);
     }
-    return credit;
+    run.level=level;
+    return run;
 }
 
+namespace
+{
 void CommitSelectionSeats(const MapDomain& map,const CliffRules& rules,SelectionScene& scene,
     const SelectionPlan& plan,SelectionResult& result,const std::filesystem::path& stages)
 {
@@ -519,7 +549,7 @@ void CheckSelectionResult(const MapDomain& map,const CliffRules& rules,const Sel
         const auto& cell=result.cells[i];
         const bool same=SameImage(old,cell);
         if (same && old.overlay==cell.overlay && old.overlayData==cell.overlayData) return;
-        const bool lift=scene.heightOnly[i] && !cell.tile && !cell.subTile && !cell.slope
+        const bool lift=scene.heightOnly[i] && cell.tile==old.tile && !cell.subTile && !cell.slope
             && cell.overlay==old.overlay && cell.overlayData==old.overlayData;
         if ((!scene.editable[i] && !(same && scene.writable[i]) && !lift) || cell.elevation>MaxLevel)
             throw std::runtime_error("selection attempted to replace a retained frame");
@@ -555,9 +585,22 @@ SelectionResult TerrainGeneration::CompleteSelection(const MapDomain& map,const 
     const auto& stages=options.stages;
     next("read-selection");
     auto scene=ReadSelection(map,rules,options.source);
+    if (!stages.empty()) SaveMapState(stages/"selection-input.state",map,scene.cells);
+    // Route on the same ground for a bare sketch and a painted one. Keep
+    // each original LAT image so unused ground retains its exact material.
+    std::vector<std::pair<std::size_t,int>> paint;
+    VisitMap(map,[&](Point,std::size_t i) {
+        auto& cell=scene.cells[i];
+        if ((scene.editable[i] || scene.heightOnly[i]) && cell.tile) {
+            paint.emplace_back(i,cell.tile);
+            cell.tile=0;
+        }
+    });
+    IndexSelectionFixtures(map,rules,scene);
+    IndexPieces(map,rules,scene);
+    Partition(map,scene);
     SelectionResult result;
     result.open=scene.mouths.size();
-    if (!stages.empty()) SaveMapState(stages/"selection-input.state",map,scene.cells);
     next("plan-selection-guides");
     auto plan=PlanSelection(map,rules,scene,options);
     if (!stages.empty()) {
@@ -618,6 +661,13 @@ SelectionResult TerrainGeneration::CompleteSelection(const MapDomain& map,const 
     }
     fixed.boundaryClearance.resize(scene.cells.size());
     for (auto p : scene.deckFloor) fixed.boundaryClearance[map.Index(p)]=true;
+    if (!plan.overhead.empty()) {
+        fixed.overhead.resize(scene.cells.size());
+        for (const auto& [p,z] : plan.overhead) {
+            fixed.boundaryClearance[map.Index(p)]=false;
+            fixed.overhead[map.Index(p)]=static_cast<std::uint8_t>(z);
+        }
+    }
     for (const auto& seat : plan.seats) {
         for (const auto& [p,image] : seat.frames) {
             const auto i=map.Index(p);
@@ -718,9 +768,14 @@ SelectionResult TerrainGeneration::CompleteSelection(const MapDomain& map,const 
         std::array<int,2> retained{};
         if (profile.cellsPerBend) for (int side : {0,1}) {
             if (side && path.exit) continue;
-            retained[side]=HighwayBalance(map,rules,result.cells,path.mouths[side],path.datum);
+            retained[side]=TraceHighway(map,rules,result.cells,path.mouths[side],path.datum).balance;
             for (const auto& end : path.stops) if (end.Mouth()==path.mouths[side]) ++retained[side];
         }
+        // A short straight can continue an existing bend before the
+        // opposite arm has been paved. Charge the inherited deficit up
+        // to this entire length; it still cannot finance a new bend.
+        if (profile.cellsPerBend && path.Straight())
+            retained[0]=std::max(retained[0],-int(path.guide.size())-retained[1]);
         path.VisitApproach(rules,[&](Point p) {
             if (map.Contains(p)) fixed.clearLandings[map.Index(p)]=false;
         });
@@ -753,6 +808,13 @@ SelectionResult TerrainGeneration::CompleteSelection(const MapDomain& map,const 
     }
     next("commit-selection");
     CommitSelectionSeats(map,rules,scene,plan,result,stages);
+    // Preserve the solved height on both sides of a cliff. Restore paint
+    // before decoration and compare against the real input on readback.
+    for (const auto& [i,tile] : paint) {
+        scene.cells[i].tile=tile;
+        auto& cell=result.cells[i];
+        if (!cell.tile && !cell.subTile && !cell.slope) cell.tile=tile;
+    }
     if (!stages.empty()) SaveMapState(stages/"selection-structure.state",map,result.cells);
     // A repair island belongs to its unfinished structures, including
     // those that could not be joined. Keep unrelated decoration out.
