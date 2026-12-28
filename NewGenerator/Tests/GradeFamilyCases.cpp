@@ -10,11 +10,15 @@
 using namespace NewGenerator;
 
 namespace {
-enum class Form { Single, Nested, Terrace, Separate, Fork, Twins };
+enum class Form { Single, Nested, Terrace, Separate, Fork, Twins, TwinStacks, SharedRidge, Satellite, Collar, OffsetShelf, Staggered };
 struct Model {const char* name; Form form; bool challenge=false;};
 const Model models[]={
     {"single",Form::Single},{"nested",Form::Nested},{"separate",Form::Separate},
-    {"terrace",Form::Terrace,true},{"fork",Form::Fork,true},{"twins",Form::Twins,true}
+    {"terrace",Form::Terrace,true},{"fork",Form::Fork,true},{"twins",Form::Twins,true},
+    {"twin-stacks",Form::TwinStacks,true},{"shared-ridge",Form::SharedRidge,true},
+    {"satellite",Form::Satellite,true},
+    {"collar",Form::Collar,true},{"offset-shelf",Form::OffsetShelf,true},
+    {"staggered",Form::Staggered,true}
 };
 
 // A stepped shoulder taken from a four-lobed access survey.
@@ -55,8 +59,8 @@ void Check(const CliffRules& rules,Form form,int extension,int rate,bool trail)
     HeightField map(172,172);
     using T=MapSymmetry::Transform;
     const bool shared=form==Form::Terrace;
-    const bool separate=form==Form::Separate || form==Form::Fork;
-    const bool twins=form==Form::Twins;
+    const bool separate=form==Form::Separate || form==Form::Fork || form==Form::Collar || form==Form::OffsetShelf;
+    const bool twins=form==Form::Twins || form==Form::TwinStacks || form==Form::SharedRidge || form==Form::Satellite;
     const int count=twins ? 2 : 4;
     const MapSymmetry sectors{twins ? T::Center : T::Rotate,count,344,center};
     if (!separate) map.symmetry=sectors;
@@ -74,8 +78,39 @@ void Check(const CliffRules& rules,Form form,int extension,int rate,bool trail)
         }
         return id;
     };
-    if (form==Form::Single) add(center,Shoulder(center,extension),0,4,0);
-    else if (form==Form::Nested) {
+    if (form==Form::Collar || form==Form::OffsetShelf) {
+        // A narrow annulus competes for both the exit and the summit.
+        // An off-centre summit leaves a single broad shoulder instead.
+        const bool shifted=form==Form::OffsetShelf;
+        auto shelf=add(center,Plateau(center,shifted?32:25),0,1,0);
+        const auto p=center+Point{shifted?10:0,0};
+        add(p,Plateau(p,16+extension),shelf,1,0);
+    } else if (form==Form::Staggered) {
+        // Opposite summits share one floor, but their actual contacts
+        // drift tangentially on alternating arms of the four-way orbit.
+        auto base=add(center,Plateau(center,79),0,4,0);
+        for (int k=0;k<4;++k) {
+            auto p=sectors.Map(center+Point{k%2?14:-14,-49},k);
+            add(p,Shoulder(p,extension),base,4,1+(k+1)%4);
+        }
+    } else if (form==Form::Single) add(center,Shoulder(center,extension),0,4,0);
+    else if (form==Form::TwinStacks) {
+        // Independent lower approaches. Each must also serve its own summit.
+        for (int k=0;k<2;++k) {
+            const auto p=sectors.Map(center+Point{0,-56},k);
+            auto base=add(p,Plateau(p,36),0,2,2*(1-k));
+            add(p,Shoulder(p,extension),base,2,2*(1-k)+1);
+        }
+    } else if (form==Form::SharedRidge || form==Form::Satellite) {
+        // Paired branches on one shelf. An optional third, self-mapped
+        // summit competes for the same low approach between them.
+        auto base=add(center,Plateau(center,76),0,2,0);
+        for (int k=0;k<2;++k) {
+            auto p=sectors.Map(center+Point{0,-45},k);
+            add(p,Shoulder(p,extension),base,2,2-k);
+        }
+        if (form==Form::Satellite) add(center,Plateau(center,12),base,2,3);
+    } else if (form==Form::Nested) {
         auto ledge=add(center,Plateau(center,45),0,4,0);
         auto middle=add(center,Shoulder(center,extension),ledge,4,1);
         add(center,Plateau(center,6),middle,1,2);

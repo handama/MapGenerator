@@ -523,6 +523,25 @@ void CurveArrangement::IndexWitnesses(const MapDomain& domain)
     for (const auto& mount : domain.fixtures.All().mounted)
         for (const auto& frame : mount.frames)
             landmarks_.insert(mount.origin+frame.offset);
+    // A continuous ground strip may be wholly inside a returning
+    // arm. Taking a shortcut past both ends never touches a frame
+    // and would put the whole road on the opposite bank. Keep one
+    // supporting landmark per connected part of each incident face.
+    std::map<Point,Id> strips;
+    for (auto [p,z]:domain.fixtures.Strips().Cells())
+        if (const auto face=Containing(p)) strips.emplace(p,face);
+    while (!strips.empty()) {
+        const auto [first,face]=*strips.begin();
+        strips.erase(first);
+        std::vector<Point> part{first};
+        for (std::size_t k=0;k<part.size();++k) for (auto d:Direction) {
+            const auto it=strips.find(part[k]+d);
+            if (it==strips.end() || it->second!=face) continue;
+            part.push_back(it->first);
+            strips.erase(it);
+        }
+        if (part.size()>=2*CliffPortApproach) landmarks_.insert(part[part.size()/2]);
+    }
     std::map<Id,std::vector<Witness>> byFace;
     for (auto p : landmarks_) if (auto face=Containing(p)) byFace[face].push_back({p,{}});
 

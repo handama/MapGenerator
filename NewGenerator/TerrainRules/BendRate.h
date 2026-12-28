@@ -14,13 +14,17 @@ struct BendRate {
     // A continuation not yet priced can only extend the visible run
     // touching that end. Losing the centre seam starts a new run.
     std::array<bool,2> deferred{};
+    // An elbow or a short offset beside a side junction is assessed
+    // from the actual corner locations by the independent road audit.
+    bool sideJunction=false;
 
     bool FitsVisible(int cells,int bends,bool fromEntry,bool toExit) const {
-        return (fromEntry && deferred[0]) || (toExit && deferred[1]) || Fits(cells,bends);
+        return (fromEntry && deferred[0]) || (toExit && deferred[1]) ||
+            (sideJunction && bends<=2) || Fits(cells,bends);
     }
 
     bool AllowsTurns(int bends) const {
-        return !straightCells || Fits(*straightCells+ends[0]+ends[1],bends);
+        return !straightCells || (sideJunction && bends<=2) || Fits(*straightCells+ends[0]+ends[1],bends);
     }
 
     bool Fits(int cells,int bends) const {

@@ -463,11 +463,11 @@ std::array<Point,2> PathCurve::TravelGoals(const MapDomain& domain) const
 {
     std::array<Point,2> goals{ends_[0].terminal,ends_[1].terminal};
     if (!closed_) for (int end=0; end<2; ++end) {
-        // A drawn cap may sit in the decorative margin, short of an
+        // A drawn or generated cap may sit in the decorative margin, short of an
         // actual edge exit. Keep its artwork, but measure the playable
         // part of this route just as for an open exit. Fixed structural
         // mouths and explicit demand-file stops remain exact goals.
-        if ((ends_[end].fixed && !(drawn_ && ends_[end].IsStop())) ||
+        if ((ends_[end].fixed && !((drawn_ || clipStops_) && ends_[end].IsStop())) ||
             domain.InsideLocalSize(goals[end],EndLevel(end))) continue;
         // A clipped approach can reach LocalSize halfway across a span
         // or grade. Only an actual dry landing is a walking vertex.

@@ -481,6 +481,26 @@ WaterBody GuideFromWalk(const HeightField& map,std::vector<Position>& walk,int w
 {
     WaterBody river{WaterKind::River,{},{},{},{},{}};
     if (walk.empty()) return river;
+    // A through mouth on the reflection axis straddles the physical
+    // corner. Keep the approach on that axis until the channel clears
+    // the corner, then taper the lateral correction to zero.
+    const auto& action=map.symmetry;
+    if (action.Reflection() && !toBasin && walk.size()>2) for (bool reverse:{false,true}) {
+        const auto end=reverse ? walk.back() : walk.front();
+        if (map.Contains(end.Cell())) continue;
+        const auto point=reverse ? walk[walk.size()-2] : walk[1];
+        const auto reflected=action.Map(point.Cell());
+        if (std::abs(reflected.x-point.Cell().x)+std::abs(reflected.y-point.Cell().y)>2*(width+ShoreClearance)) continue;
+        const double run=std::max(width,2*CliffPortApproach)+ShoreClearance;
+        for (std::size_t i=0;i<walk.size()/2;++i) {
+            auto& p=walk[reverse ? walk.size()-1-i : i];
+            const auto dist=Distance(point,p);
+            if (i>1 && dist>=2*run) break;
+            const auto [x,y]=action.Project(p.x-.5,p.y-.5,1);
+            const auto weight=i==0 ? .5 : .5*std::clamp(2.-dist/run,0.,1.);
+            p=p+(Position{x+.5,y+.5}-p)*weight;
+        }
+    }
     auto sections=SurveyBanks(map,walk,width,seed,profile);
     if (area && walk.size()>3) {
         // The widths belong to one water budget. An S bend or a

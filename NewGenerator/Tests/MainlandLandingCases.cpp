@@ -90,6 +90,34 @@ void BeforeRamps(const HeightField& map,WaterPlan plan,const CliffRules& rules,c
     Check(held.empty(),"reserved unrequested decks");
 }
 
+// A single through course can separate the mainland as completely
+// as a fork. Exercise an offset neck, a meander and two opposed bays.
+void Through(const Axis& axis,int shape)
+{
+    HeightField map(200,200);
+    auto body=axis.Channel(map,[&](int x,int y) {
+        const int middle=shape==1 ? int(18*std::sin(y*.04)) : 0;
+        const int half=shape==0 ? (std::abs(y-35)<20 ? 7 : 14) :
+            shape==1 ? 8 : (std::abs(y)<38 ? 18 : 8);
+        return std::abs(x-middle)<=half;
+    });
+    body.kind=WaterKind::River;
+    std::vector<RegionSpan> held;
+    const auto links=PlanMainlandLandings(map,std::span(&body,1),held);
+    Check(!links.empty(),"unserved through river");
+    WaterPlan plan;
+    plan.regions.push_back(body);
+    plan.approaches=links;
+    plan.settlement.connectivity=80;
+    held.clear();
+    plan.GrowthRoom(map,{},100,held);
+    const auto wet=MapInterior(map,body.rims);
+    for (const auto& link:links) {
+        Check(link.from!=link.to && !Covers(wet,link.a) && !Covers(wet,link.b),"lost dry bank");
+        Check(Covers(held,link.a) && Covers(held,link.b),"unreserved landing");
+    }
+}
+
 void Direct(const Axis& axis,int width,bool fork,int shift,const CliffRules& rules)
 {
     HeightField map(200,200);
@@ -180,6 +208,7 @@ try
     int direct=0,moved=0,unchanged=0,changed=0,controls=0;
     for (int d=0;d<4;++d) for (int side:{1,3}) {
         const Axis axis{Direction[(d+side)%4],Direction[d]};
+        for (int shape=0;shape<3;++shape) Through(axis,shape);
         for (int width:{10,14,18,19}) for (int shift:{-13,0,7}) for (bool fork:{false,true}) {
             Direct(axis,width,fork,shift,rules);
             ++direct;

@@ -1751,9 +1751,19 @@ public:
             Release(k);
             order_.push_back(k);
         }
-        std::ranges::stable_sort(order_,std::greater<>{},[&](auto k) {
-            const auto& ends=arms_[k].access.ends;
-            return int(bool(ends[0]))+int(bool(ends[1]));
+        // A short arm between two fixed contacts has fewer ways
+        // around a disputed lane. Connect those before long returns.
+        std::ranges::stable_sort(order_,{},[&](auto k) {
+            const auto& arm=arms_[k];
+            const auto& ends=arm.access.ends;
+            const int fixed=int(bool(ends[0]))+int(bool(ends[1]));
+            const auto span=support_ && support_->intersections && fixed==2 ? arm.source.size() : 0;
+            bool wraps=false;
+            if (span && arm.first && arm.last) {
+                const auto delta=arm.Tip(0)-arm.Tip(1);
+                wraps=span>std::size_t(4*(std::abs(delta.x)+std::abs(delta.y)+CliffPortApproach));
+            }
+            return std::tuple{-fixed,!wraps,span};
         });
         for (auto k : order_) if (auto why=Connect(k,0)) return why;
         // Nothing has been exposed to the map. Assemble the new owners
@@ -2213,7 +2223,24 @@ private:
                 seam->high=p;
             }
         }
-        GuideIncidence incidence{moving_,arm.slides,ReturnWitnesses(arm,guide)};
+        auto witnesses=ReturnWitnesses(arm,guide);
+        // A winding return has a measured route through the moving arms.
+        // Keep its full winding and let the usual peer exchange give way
+        // at movable contacts. Fixed seats still participate in tracing.
+        bool measured=false;
+        if (!depth && support_ && support_->intersections && !arm.ring && !seam &&
+            arm.slides[0].empty() && arm.slides[1].empty() &&
+            original.size()>std::size_t(4*(std::abs(a.x-b.x)+std::abs(a.y-b.y)+CliffPortApproach))) {
+            const auto it=support_->routes.find({arm.line,*arm.first,*arm.last});
+            if (it!=support_->routes.end() && !it->second.empty() && it->second.front().Start()==a &&
+                it->second.back().End()==b && arm.PreservesFaces(it->second,graph_) &&
+                PreservesFacePoints(guide,it->second,a,b,witnesses)) {
+                guide=it->second;
+                measured=true;
+            }
+        }
+        const std::set<Point> none;
+        GuideIncidence incidence{measured ? none : moving_,arm.slides,std::move(witnesses)};
         if (seam) incidence.witnesses.push_back(seam->high);
         bool searchCapped=false;
         arm.route=TraceNativeArc(domain_,original,guide,{},[&](RimEdge edge) {

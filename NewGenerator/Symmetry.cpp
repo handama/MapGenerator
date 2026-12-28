@@ -364,6 +364,26 @@ std::vector<std::size_t> MapSymmetry::RimPeers(std::span<const Contour> rims) co
                     gap(reverse ? first : last,edges.back().End()));
             if (error<best) { best=error; nearest[i]=j; }
         }
+        // A lone opening can win the nearest-endpoint comparison merely
+        // because its partner is missing. A genuine self-image must meet
+        // its transformed envelope. Include the whole arc: a shared rim
+        // can cross the symmetry axis well away from either endpoint.
+        if (!rims[i].closed && nearest[i]==i && step%order) {
+            for (Point axis:{Point{1,0},Point{0,1},Point{1,1},Point{1,-1}}) {
+                const double inf=std::numeric_limits<double>::infinity();
+                double lo=inf,hi=-inf,otherLo=inf,otherHi=-inf;
+                const auto include=[&](Point p) {
+                    const double a=p.x-.5,b=p.y-.5;
+                    const auto [u,v]=ProjectRim(a,b,water,step);
+                    const auto at=a*axis.x+b*axis.y,image=u*axis.x+v*axis.y;
+                    lo=std::min(lo,at); hi=std::max(hi,at);
+                    otherLo=std::min(otherLo,image); otherHi=std::max(otherHi,image);
+                };
+                include(first);
+                for (auto e:source) include(e.End());
+                if (hi<otherLo || otherHi<lo) { nearest[i]=none; break; }
+            }
+        }
     }
     for (std::size_t i=0;i<none;++i) {
         auto j=i;

@@ -997,6 +997,36 @@ public:
             }
         }
         if (open && !water && pitch_==1 && action.Enabled() && action.Exact()) {
+            // A grazing shelf may touch the shorter diagonal in only
+            // some sectors. Keep an outer contact only when that contact
+            // exists at every in-map image. Where a notch reaches the
+            // shorter edge, continue it through the extra outer row.
+            std::vector<Point> retreat;
+            const auto high=[&](Point p){return Has(shape,p-origin);};
+            for(int y=1;y<map.Extent();++y) {
+                const auto [lo,hi]=map.AxisRange(y);
+                for(int x:{lo,hi}) {
+                    const Point p{x,y};
+                    if (!map.Contains(p)) continue;
+                    for(int k=1;k<action.order;++k) {
+                        const auto q=action.Map(p,k);
+                        if (!map.Contains(q) || !high(p) || high(q)) continue;
+                        if (std::ranges::any_of(Direction,[&](Point d){return !map.Contains(q+d);})) continue;
+                        retreat.push_back(p);
+                        for (auto d:Direction) if (map.Contains(p+d) && high(p+d) &&
+                            !map.InsideLocalSize(p+d,4*stats.tier)) retreat.push_back(p+d);
+                    }
+                    if (high(p)) continue;
+                    for (auto d:Direction) if (!map.Contains(p+d)) {
+                        for(int k=1;k<action.order;++k) {
+                            const auto q=action.Map(p+d,k);
+                            if (map.Contains(q) && high(q) && !high(action.Map(p,k))) retreat.push_back(q);
+                        }
+                    }
+                }
+            }
+            for(auto p:retreat) shape[Index(p-origin)]=0;
+            if(!retreat.empty()) parts=partition();
             const auto tips=UnevenFrameContacts(map,action,[&](Point p){return Has(shape,p-origin);});
             for (auto p:tips) shape[Index(p-origin)]=0;
             if (!tips.empty()) parts=partition();
@@ -1352,7 +1382,7 @@ private:
                         }
                     }
                 }
-                if (!free || owner<0 || int(cells.size())>=minimum) cells.clear();
+                if (!free || owner<0) cells.clear();
             }
         }
         // Require a complete permutation. One protected station, a second
@@ -1377,7 +1407,7 @@ private:
             }
             if (j!=i) continue;
             const bool outside=!most && size<=MaximumDiscardedLoopArea;
-            const bool partial=most>=MinimumConnectedRegionArea && least<MinimumConnectedRegionArea;
+            const bool partial=most>=MinimumConnectedRegionArea && least<MinimumConnectedRegionArea && most<minimum;
             if (!outside && !partial) continue;
             for (auto p:parts[i]) shape[Index(p)]=1;
             changed=true;

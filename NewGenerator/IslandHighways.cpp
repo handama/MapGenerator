@@ -483,9 +483,9 @@ static std::optional<PathEnd> ProjectBankStop(const TerrainPlan& terrain,CliffPo
             {station,mouth.facing^2,CliffPort::Center},free);
         if (!terminal || !full(terminal->socket.cell)) continue;
         if (!longest) longest=terminal;
-        if (other.room.flatArms.empty() || std::ranges::none_of(terminal->fixed->frames,[&](const auto& f) {
+        if (std::ranges::none_of(terminal->fixed->frames,[&](const auto& f) {
             return FixedSpaceProjection::CrowdsTurn(terrain.levels,terminal->Origin()+f.offset,
-                [&](Point q){return other.room.flatArms.contains(q);});
+                [&](Point q){return other.room.flatArms.contains(q) || other.sockets.contains(q) || other.SurfaceBody(q);});
         })) return terminal;
     }
     return longest;

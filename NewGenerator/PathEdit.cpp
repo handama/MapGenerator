@@ -958,6 +958,20 @@ void PathGraph::BindStreetEnds(const TerrainPlan& terrain,std::span<const PathFi
         std::vector<Stem> stems;
         if (const int end=shortEnd(a,at); end>=0) stems.push_back({i,end});
         if (const int end=shortEnd(b,at); end>=0) stems.push_back({j,end});
+        // Removing both short tails replaces a crossing by an elbow.
+        // Charge that turn to the joined run before losing either tail.
+        if (stems.size()==2) {
+            int cells=1,turns=1;
+            for (const auto stem:stems) {
+                const auto g=sections_[stem.slot].Guide();
+                const auto pos=std::ranges::find(g,at)-g.begin();
+                const auto kept=stem.end ? g.first(pos+1) : g.subspan(pos);
+                cells+=int(kept.size())-1;
+                for (std::size_t k=2;k<kept.size();++k)
+                    turns+=kept[k]-kept[k-1]!=kept[k-1]-kept[k-2];
+            }
+            if (cells<turns*a.Profile().cellsPerBend) continue;
+        }
         if (!stems.empty()) bind(stems.size()==2 ? nullptr : stems.front().slot==i ? &b : &a,at,stems);
     }
     for (auto& [id,link] : districts_) {

@@ -323,7 +323,7 @@ void BindDrops(const HeightField& map,WaterPlan& water,const CliffRules& rules,
             constrain(b,right,1);
         }
         std::ranges::stable_sort(order,std::greater<>{},[](const Outlet& o) {
-            return std::pair{o.displacement,o.constrained};
+            return std::pair{-int(o.displacement),o.constrained};
         });
         std::optional<Mouth> seated;
         for (auto& entry : order) {
@@ -344,8 +344,32 @@ void BindDrops(const HeightField& map,WaterPlan& water,const CliffRules& rules,
                 origin.vertices.push_back(section.U(edge.Start())==side ? edge.Start() : edge.End());
             }
             for (auto e : lip) origin.seams.push_back({e,datum,datum+4,int(lower+1),int(upper+1)});
-            const auto target=seated && order.size()==2
+            auto target=seated && order.size()==2
                 ? DividerTurn(map,*seated,mouth,shape,datum,retained,entry.seats) : std::nullopt;
+            // An aligned opening on a short divider does not consume
+            // the two turns needed for an offset. Respect the full
+            // native approaches and any explicit broad divider bend.
+            if (seated && !target && order.size()==2) {
+                const auto aligned=std::ranges::find_if(entry.seats.positions,
+                    [&](Point p){return !seated->V(p);});
+                if (aligned!=entry.seats.positions.end()) target=*aligned;
+                else {
+                    // Project directly along the divider when the first
+                    // mouth also moved normal to the original cross section.
+                    const int v=mouth.V(seated->origin);
+                    const Point lateral=mouth.Horizontal() ? Point{0,v} : Point{v,0};
+                    const Point along=mouth.Horizontal() ? Point{1,0} : Point{0,1};
+                    const auto sign=seated->U(mouth.origin)<0 ? -1 : 1;
+                    const auto frame=DropFrame(mouth,shape,datum).Space();
+                    auto d=lateral;
+                    while (frame.VisibleAt(map.Bounds(),d) && Covers(entry.seats.forbidden,d))
+                        d=d+Point{along.x*sign,along.y*sign};
+                    if (frame.VisibleAt(map.Bounds(),d) && !CoversAnchor(frame,d,retained)) {
+                        target=mouth.origin+d;
+                        entry.seats.positions.back()=*target;
+                    }
+                }
+            }
             SeatDrop(map,mouth,shape,datum,required,retained,water.junctions,faces,guides,sources,entry.seats.positions,target);
             seated=mouth;
             joint.origin=mouth.XY(-1,first);
@@ -2318,7 +2342,7 @@ void SeatDrop(const MapDomain& map,Mouth& mouth,const JunctionShape& shape,int d
         auto draft=initial;
         auto next=edit;
         auto space=joint.Space();
-        const bool touches=FixedSpaceProjection::CrowdsTurn(map,space.room,required);
+        const bool touches=(!target || *target!=candidate) && FixedSpaceProjection::CrowdsTurn(map,space.room,required);
         ExtendContacts(draft,guides,faces,next,joint,joints.size(),sources.at(joints.size()),std::move(space));
         // Compare the existing contact projections as a group. A longer
         // connection can release a bank turn beside the landing of a
@@ -2792,10 +2816,19 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
             options[i-base].push_back(std::move(space));
         }
     }
+    std::vector<int> pressure(order.size());
+    for (std::size_t i=0;i<order.size();++i) {
+        const auto p=order[i]->turn.vertex;
+        for (auto q : required.body) {
+            const auto d=q-p;
+            pressure[i]+=std::max(0,2*CliffPortApproach-std::max(std::abs(d.x),std::abs(d.y)));
+        }
+    }
     while (!pending.empty()) {
         const auto nextSite=std::ranges::min_element(pending,{},[&](auto site) {
             const auto p=order[site-water.junctions.data()-base]->turn.vertex;
-            return std::pair{options[site-water.junctions.data()-base].size(),
+            const auto i=site-water.junctions.data()-base;
+            return std::tuple{options[i].size(),options[i].empty() ? -pressure[i] : 0,
                 faces.ContactDistance(p,map.fixtures,pins)};
         });
         const auto index=std::size_t(*nextSite-water.junctions.data());
@@ -2831,6 +2864,21 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
         for (const auto& [ends,edges] : prior.routes) for (auto e : edges) {
             adjacent.insert(e.high);
             adjacent.insert(e.Low());
+        }
+        // Follow the nonincident stretches of the guide as well as
+        // prior attachments. A returning arm can belong to the same
+        // contour. Only its local approach moves with the socket.
+        std::set<Point> returns;
+        for (const auto& line:original) {
+            const auto& edges=line.Edges();
+            if (edges.empty()) continue;
+            const bool start=edges.front().Start()==turn.vertex,end=edges.back().End()==turn.vertex;
+            for (std::size_t k=0;k<edges.size();++k) {
+                if ((start && k<2*CliffPortApproach) || (end && edges.size()-k<=2*CliffPortApproach)) continue;
+                const auto d=edges[k].Start()-turn.vertex;
+                if (std::max(std::abs(d.x),std::abs(d.y))<=4*CliffPortApproach)
+                    returns.insert(edges[k].Start());
+            }
         }
         const auto ordinary=FixedSpaceProjection::Rows(adjacent);
         const JointSource at{std::vector<Point>(turn.Shape(rules).sockets.size(),turn.vertex),{},owner};
@@ -2965,7 +3013,27 @@ static std::vector<Contour> AttachBankContacts(HeightField& map,WaterPlan& water
                             [&](Point p){return beside.contains(p);});
                     })) ++entry.fit->separated;
                 }
-                entry.fit->length+=turnLength;
+                // Side witnesses on one open arm cannot certify the
+                // strip swept by the adjacent sockets. Prefer the same
+                // quadrant for landmarks in the approach to a junction.
+                for (auto p:faces.Landmarks()) {
+                    const auto near=[](int x,int a,int b) {
+                        return x>=std::min(a,b)-CliffPortApproach && x<std::max(a,b)+CliffPortApproach;
+                    };
+                    const auto a=turn.vertex,b=entry.position;
+                    if (near(p.x,a.x,b.x) && near(p.y,a.y,b.y) &&
+                        ((p.x<a.x)!=(p.x<b.x) || (p.y<a.y)!=(p.y<b.y))) ++entry.fit->separated;
+                }
+                const auto d=entry.position-turn.vertex;
+                const auto drift=std::max(std::abs(d.x),std::abs(d.y));
+                if (options[index-base].size()==4 && !entry.fit->intersections) for (auto p:returns) {
+                    const auto offset=p-entry.position;
+                    if (std::max(std::abs(offset.x),std::abs(offset.y))<=CliffPortApproach+1) {
+                        ++entry.fit->separated;
+                        break;
+                    }
+                }
+                entry.fit->length+=turnLength+std::max(0,drift-CliffPortApproach)*int(faces.Ends(turn.vertex).size());
                 // An outside bend is optional. Prefer room for one at
                 // equal cost, but don't displace the joint past a usable
                 // bank or a nearby arm just to avoid a possible turn.

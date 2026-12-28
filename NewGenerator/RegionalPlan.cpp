@@ -1331,7 +1331,7 @@ struct Drawing {
         }
         std::string issue;
         Rows landings;
-        if (course.openMouths.size()>2 && Connectivity::Main(water.settlement.connectivity)) {
+        if (course.openMouths.size()>=2 && Connectivity::Main(water.settlement.connectivity)) {
             const auto waterFrame=WaterSurveyFrame(plan.composition.waterOrder);
             water.approaches=PlanMainlandLandings(waterFrame ? *waterFrame : map,std::span(&course,1),landings);
         }
@@ -2163,6 +2163,38 @@ struct Drawing {
             plan.trips.push_back({plan.seats[k*members].slot.target,plan.seats[((k+1)%n)*members].slot.target,true});
         return SurveyPlots(water.SurveyExtent(map));
     }
+    // A split spring can rejoin its trunk twice, creating an inner bank
+    // before the basin is even attached. Select the most constrained fork
+    // as a unit, including its island, courses and width survey. A point
+    // copied into the other arm alone need not be surrounded by water.
+    template<class Fits>
+    void CompleteSpringFamily(std::vector<WaterBody>& arms,const std::vector<Contour>& pool,Fits fits) const {
+        const int count=int(arms.size());
+        if (count<2 || !action.Exact() || n%count || action.Reflection()) return;
+        const auto holes=[](const WaterBody& a) {
+            return std::ranges::count_if(a.rims,[](const auto& r){return TwiceDirectedArea(r.Edges())>0;});
+        };
+        const auto source=std::ranges::max_element(arms,{},holes);
+        if (!holes(*source) || std::ranges::all_of(arms,[&](const auto& a){return holes(a)==holes(*source);})) return;
+        if (std::ranges::any_of(arms,[&](const auto& a){
+            return !a.openMouths.empty() || a.tributaries.size()!=source->tributaries.size() ||
+                a.course.empty() || !a.joinedRivers.empty() || !a.lakeBasins.empty() || !a.seaBasins.empty();
+        })) return;
+        std::vector<WaterBody> family;
+        for (int i=0;i<count;++i) {
+            const int step=(i+count-int(source-arms.begin()))%count*(n/count);
+            auto& image=family.emplace_back(*source);
+            image.rims=action.Images(source->rims,step);
+            for (auto& p:image.course) p=action.Map(p,step);
+            for (auto& branch:image.tributaries) for (auto& p:branch) p=action.Map(p,step);
+            for (auto& width:image.bankWidths) width.at=action.Map(width.at,step);
+            if (!Covers(pool,image.course.back()) || Covers(pool,image.course.front())) return;
+            for (auto row:RegionInterior(image.rims,map.Extent()))
+                for (int x=row.first;x<row.past;++x) if (!fits(Point{x,row.y})) return;
+        }
+        arms.swap(family);
+    }
+
     bool JoinStreams(std::span<const Front> groups,int field,Vec joint,const Rows& plots,const Catchment& basin) {
         const int count=int(groups.size())/basin.stride;
         const auto volume=basin.volume,apron=basin.apron;
@@ -2273,13 +2305,11 @@ struct Drawing {
                 if (!network) return Reject("invalid tributary junction",meet);
                 stream=std::move(*network);
                 demand-=int((start-Position(meet)).Length()*width);
-                for (auto p : stream.tributaries.back()) plan.stations.push_back({pond,p,double(width)});
             }
             const auto& a=groups[first];
             const auto& b=groups[(first+1)%groups.size()];
             // These are stations of one shared body, never separate
             // shores requiring a second copy of the centre.
-            for (auto p : stream.course) plan.stations.push_back({pond,p,double(width)});
             for (auto row : MapInterior(map,stream.rims)) for (int x=row.first;x<row.past;++x)
                 if (Covers(plots,{x,row.y}) || (!open && !map.FitsInteriorShelf({x,row.y},0,level,margin))) {
                     if (action.Enabled()) throw std::runtime_error("stream conflicts with plot or margin at "+std::to_string(x)+","+std::to_string(row.y));
@@ -2306,6 +2336,15 @@ struct Drawing {
                 !Covers(plots,p) && map.FitsInteriorShelf(p,0,level,margin);});
         if (island) rims=CombineRegionRims(rims,bar,RimOperation::Subtract,false);
         if (rims.empty()) return Reject("empty receiving basin",joint.Cell());
+        if (!open && basin.station && forks)
+            CompleteSpringFamily(inflow,rims,[&](Point p) {
+                return map.Contains(p) && !Covers(plots,p) && map.FitsInteriorShelf(p,0,level,margin);
+            });
+        for (const auto& stream:inflow) {
+            for (const auto& branch:stream.tributaries)
+                for (auto p:branch) plan.stations.push_back({pond,p,double(width)});
+            for (auto p:stream.course) plan.stations.push_back({pond,p,double(width)});
+        }
         if (!Lake(pond,std::move(rims),plots,inflow)) return Reject("invalid receiving shoreline",joint.Cell());
         if (island && Covers(water.regions.back().rims,joint.Cell())) return Reject("central island flooded",joint.Cell());
         Record(pond,bowl);
@@ -3887,6 +3926,20 @@ struct Drawing {
         if (section) {
             // The two actual sides of an open cut can have different
             // numbers of homes. They retain distinct bank owners.
+            // A symmetry orbit identifies matching seats, not a bank.
+            // Individual members of one sector can straddle the valley.
+            if (n==2 && members && section->open && !section->divide) {
+                const auto side=[&](Point p) { return Dot(Position(p)-centre,section->axis.Side())>0; };
+                const auto first=side(plan.seats.front().slot.target);
+                if (first!=side(plan.seats[members].slot.target)) {
+                    for (auto i:homes) plan.places[i].players=0;
+                    for (int i=0;i<players;++i) {
+                        auto& seat=plan.seats[i];
+                        seat.place=homes[side(seat.slot.target)!=first];
+                        plan.places[seat.place].players|=1u<<i;
+                    }
+                }
+            }
             if (!action.Enabled() && section->open) {
                 plan.places[homes.front()].players=0;
                 const auto opposite=Place("bank",0,centre,centre);
@@ -3988,6 +4041,44 @@ struct Drawing {
                 detail+=" "+std::to_string(face.area)+"/"+std::to_string(face.overlap)+"->"+std::to_string(face.next);
             return Reject("no supported "+std::string(requested)+" contour, faces"+detail+", target="+std::to_string(s.target)+", room="+std::to_string(s.room)+
                 " selected="+std::to_string(s.selected)+" spaced="+std::to_string(s.spaced),centre.Cell());
+        }
+        // Two projected basins can leave very different dry caps at a
+        // diamond corner. Carry the complete playable cap to the other
+        // basin before surveying landings. Never split a wet component.
+        const auto& frame=waterFrame ? *waterFrame : map;
+        const auto& turn=frame.symmetry;
+        if (turn.Enabled() && turn.Exact()) for (int i=0;i<int(lakes.size());++i) {
+            const auto& source=lakes[i];
+            if (source.next==i || source.next<0 || source.next>=int(lakes.size())) continue;
+            auto dry=CombineRegionRims(MapRims(map),source.rims,RimOperation::Subtract);
+            for (const auto& rim:dry) {
+                const int size=TwiceDirectedArea(rim.Edges())/2;
+                if (size<MinimumConnectedRegionArea || size>4*MinimumMainPlateauArea ||
+                    std::ranges::all_of(rim.Edges(),[&](RimEdge e){return e.InMap(map);})) continue;
+                const auto rows=MapInterior(map,{rim});
+                int j=i;
+                for (int k=1;k<turn.order;++k) {
+                    j=lakes[j].next;
+                    if(j<0 || j>=int(lakes.size()) || j==i) break;
+                    auto& target=lakes[j].rims;
+                    int covered=0;
+                    Rows projected;
+                    for(auto r:rows) for(int x=r.first;x<r.past;++x) {
+                        const auto q=turn.Map({x,r.y},k);
+                        if (!map.Contains(q)) continue;
+                        covered+=Covers(target,q);
+                        projected.push_back({q.y,q.x,q.x+1});
+                        for(auto d:Direction) if(!map.Contains(Point{x,r.y}+d)) {
+                            const auto p=turn.Map(Point{x,r.y}+d,k);
+                            projected.push_back({p.y,p.x,p.x+1});
+                        }
+                    }
+                    if (covered*2<size) continue;
+                    auto cap=OutlineRegionSpans(UnionRegionSpans(std::move(projected)),true);
+                    auto edited=CombineRegionRims(target,cap,RimOperation::Subtract,false);
+                    if (edited.size()==target.size()) target=std::move(edited);
+                }
+            }
         }
         if (action.Enabled() || Connectivity::Main(settlement.connectivity)) {
             std::vector<Point> positions;

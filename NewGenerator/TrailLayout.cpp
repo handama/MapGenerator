@@ -2211,6 +2211,18 @@ void PathGraph::PlanTrails(TerrainPlan& terrain,RampPlan& ramps,std::span<const 
         length=before;
     }
     for (auto [bridge,side] : constrained) bank(bridges.spans[bridge],side);
+    // A span may have been declared while it had no served banks. Publish
+    // the actual accepted mouths together, including a lone far-bank arm.
+    // Preserve the registered head, crossing and clearance geometry.
+    for (const auto& b:bridges.spans) if (b.fixture && !b.passage.ports.empty()) {
+        const auto& declared=map.fixtures.Items().at(*b.fixture);
+        if (std::ranges::all_of(b.passage.ports,[&](const auto& port) {
+            return declared.portSpace.contains(At(port.seam,b.span.first));
+        })) continue;
+        FixedSpace updated=declared;
+        updated.ReserveMouths(b.passage,b.span.first);
+        map.fixtures.Set(*b.fixture,std::move(updated));
+    }
     if (length==0 && !space.CanBranch(*this))
         connect(space.Grow(*this,std::min(target,reach*2),minimum,{}, {},true),"spine");
     while (length<target) {

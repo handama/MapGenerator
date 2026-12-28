@@ -2742,6 +2742,20 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                                 low=stops[i];
                                 high=stops[j-1];
                             }
+                            // Leave room beyond the terminal's shoulders for a
+                            // complete turning approach. Prefer this interval only
+                            // on shelves with two supported ends.
+                            if (onIslands) {
+                                const auto clear=[&](int t) {
+                                    const auto p=c.At(t);
+                                    return survey.LevelGround(p-side,2*CliffPortApproach) &&
+                                        survey.LevelGround(p+side,2*CliffPortApproach);
+                                };
+                                int a=low,b=high;
+                                while (a+9<=b && !clear(a)) ++a;
+                                while (a+9<=b && !clear(b)) --b;
+                                if (a+9<=b) { low=a; high=b; }
+                            }
                             const int reach=std::min(length,high-low);
                             if (reach>=9) {
                                 auto island=c;
@@ -2998,6 +3012,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                     [&](Point q){return survey.At(q)==survey.At(p);});
                 if (!stop) throw std::runtime_error("missing interior highway terminal");
                 line.ends_[end]=*stop;
+                line.clipStops_=true;
                 line.reasons_[end]=coordinated && std::size_t(n)<paired ? "upland" : compose && arterial ? "district" :
                     onIslands ? "island" : "low-density";
             }

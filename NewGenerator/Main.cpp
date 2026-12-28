@@ -790,6 +790,32 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
                     return Covers(r.rims,seat.slot.target);
                 })) seat.level=upland;
             }
+            // A projected high home needs its entire disk, even when
+            // a rotated inner rim clips the edge of the surveyed plot.
+            // Repair the supporting outline before deriving any contacts.
+            for (auto& region:terraces) {
+                if (region.parent || region.heightDifference!=upland) continue;
+                std::vector<RegionSpan> needed;
+                for (const auto& seat:drawing.seats) {
+                    if (!Covers(region.rims,seat.slot.target)) continue;
+                    for (const auto row:drawing.plots) {
+                        const auto at=seat.slot.target;
+                        const int dx=std::max({0,row.first-at.x,at.x-row.past+1});
+                        if (dx*dx+(row.y-at.y)*(row.y-at.y)>StartPlot::DiskSquared(water.startArea)) continue;
+                        needed.push_back(row);
+                    }
+                }
+                if (needed.empty()) continue;
+                auto core=OutlineRegionSpans(UnionRegionSpans(std::move(needed)),true);
+                if (CombineRegionRims(core,region.rims,RimOperation::Subtract).empty()) continue;
+                auto apron=ExpandRegionRims(ground,core,CliffPortApproach);
+                auto extra=CombineRegionRims(apron,region.rims,RimOperation::Subtract);
+                if (std::ranges::any_of(water.regions,[&](const auto& lake) {
+                    return !CombineRegionRims(extra,lake.rims,RimOperation::Intersect).empty();
+                })) continue;
+                auto joined=CombineRegionRims(region.rims,apron,RimOperation::Join);
+                if (joined.size()==region.rims.size()) region.rims=std::move(joined);
+            }
             auto& art=drawing.composition;
             if (localSections && (art.upperBanks || !art.valley.cuts.empty()) && settings.density>=50) {
                 // A cut and its complement expose the same cliff. The
@@ -1228,6 +1254,12 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     water.DeclareContacts(ground,rules);
     plan.DeclareRamps(ground);
     auto rampReserve=withClearance(water.GuideLocks(ground));
+    // A retained headwater needs a bank between its tip and any
+    // future tread. Include the clearance in the ramp survey.
+    if (generateGuides) for (auto p:water.RetainedEndpoints(ground)) {
+        rampReserve.resize(std::size_t(ground.Extent())*ground.Extent());
+        VisitClearanceVicinity(ground,p,[&](Point q){ rampReserve[ground.Index(q)]=true; },CliffPortApproach);
+    }
     FixedSpace bankSeats;
     if (automatic && path && density.walking)
         path->ReserveBankSeats(landscape,pathBridges,pathClearance,rules,rampReserve,bankSeats,settings.stages);

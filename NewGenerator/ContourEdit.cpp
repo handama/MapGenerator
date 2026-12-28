@@ -928,6 +928,30 @@ bool ContourEditor::CanChange(Point at,int layer,const std::vector<bool>* locks)
         && (keep.empty() || !keep[ground_.Index(at)]);
 }
 
+static bool CreatesNarrowRun(Point cell,const auto& original,const auto& layer)
+{
+    constexpr int left=BoundaryProfile::LeftLayer, right=BoundaryProfile::RightLayer;
+    const auto pinched=[&](Point at,Point axis,auto&& sideAt) {
+        const int side=sideAt(at);
+        return (side==left || side==right) && sideAt(at-axis)==(side^1) && sideAt(at+axis)==(side^1);
+    };
+    const auto newPinch=[&](Point at) {
+        for (int i=0; i<2; ++i) {
+            const auto axis=Direction[i],along=Direction[i^1];
+            if (!pinched(at,axis,layer) || pinched(at,axis,original)) continue;
+            int length=1;
+            for (const auto step : {along,Direction[(i^1)^2]}) {
+                auto next=at+step;
+                for (int n=0; n<2 && layer(next)==layer(at) && pinched(next,axis,layer); ++n,next=next+step)
+                    ++length;
+            }
+            if (length>=3) return true;
+        }
+        return false;
+    };
+    return newPinch(cell) || std::ranges::any_of(Direction,[&](Point step) {return newPinch(cell+step);});
+}
+
 bool ContourEditor::Apply(std::span<const RimEdge> oldEdges,std::span<const RimEdge> newEdges,RimObstacle clearance,
     bool keepsNativeRoom,std::span<const RimEdge> perimeter)
 {
@@ -956,30 +980,8 @@ bool ContourEditor::Apply(std::span<const RimEdge> oldEdges,std::span<const RimE
         }
     }
     const auto layer=[&](Point at) { return LayerAt(at)^int(sweep.contains(at)); };
-    if (keepsNativeRoom) {
-        const auto pinched=[&](Point at,Point axis,auto&& sideAt) {
-            const int side=sideAt(at);
-            return (side==left || side==right) && sideAt(at-axis)==(side^1) && sideAt(at+axis)==(side^1);
-        };
-        const auto newPinch=[&](Point at) {
-            const auto original=[&](Point p) { return LayerAt(p); };
-            for (int i=0; i<2; ++i) {
-                const auto axis=Direction[i],along=Direction[i^1];
-                if (!pinched(at,axis,layer) || pinched(at,axis,original)) continue;
-                int length=1;
-                for (const auto step : {along,Direction[(i^1)^2]}) {
-                    auto next=at+step;
-                    for (int n=0; n<2 && layer(next)==layer(at) && pinched(next,axis,layer); ++n,next=next+step)
-                        ++length;
-                }
-                if (length>=3) return true;
-            }
-            return false;
-        };
-        for (auto at : sweep) {
-            if (newPinch(at) || std::ranges::any_of(Direction,[&](Point step) { return newPinch(at+step); })) return false;
-        }
-    }
+    if (keepsNativeRoom) for (auto at:sweep)
+        if (CreatesNarrowRun(at,[&](Point p){return LayerAt(p);},layer)) return false;
     if (std::ranges::any_of(newEdges,[&](const RimEdge& edge) {
         return layer(edge.high)!=right || layer(edge.Low())!=left;
     })) return false;
@@ -2063,6 +2065,10 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                     : taperPercent ? TrimOverlappingJoins(TaperSection(source,taperNormal,taperOffset,taperPercent))
                         : TrimOverlappingJoins(displaced(source,delta));
                 if (!std::ranges::all_of(replacement,[&](const RimEdge& edge) {
+                    // A pair reversal changes only its pivot cell. Adjacent
+                    // unchanged faces can be locked, just as on the original
+                    // edge. Apply checks every cell in the exact sweep.
+                    if (cornersOnly && !faceLocks && !styleWindow) return edge.InMap(ground_);
                     const auto normal=Direction[edge.outward];
                     // The sweep is always checked against the full
                     // clearance in Apply. A one-cell elbow may look into
@@ -2280,6 +2286,8 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                 return improvesFit(project(edit),edit) && commit(edit);
             });
             if (changed) break;
+            repairs.clear();
+            settling.clear();
             // Fallback only when the original displacement/wave candidates
             // could not advance this reach. A narrow translation inside a
             // long reach leaves Scan fitting across it, so apply tapered
@@ -2306,6 +2314,41 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                             for (int depth : {4,7,10}) {
                                 // Spend the first tapered proposal on the
                                 // measured one-cell turns of a tight stair.
+                                // A uniform shift cannot pass staggered locks on
+                                // opposite banks. Accentuate the existing bends
+                                // by swapping only movable perpendicular pairs
+                                // on the outer side of their fitted chord.
+                                if (active && broad && depth==4 && chord.x && chord.y) {
+                                    auto path=std::vector<RimEdge>(source.begin(),source.end());
+                                    const auto from=edges[rf].Start(),baseline=edges[rl-1].End()-from;
+                                    const auto error=[&](Point p){return baseline.x*(p.y-from.y)-baseline.y*(p.x-from.x);};
+                                    std::set<Point> taken,flipped;
+                                    for (auto e:edges) taken.insert(e.Start());
+                                    taken.insert(edges.back().End());
+                                    int lo=width,hi=0;
+                                    for(int k=0;k+1<width;++k) {
+                                        const auto a=source[k],b=source[k+1];
+                                        if (a.outward%2==b.outward%2) continue;
+                                        const auto tip=a.Start()+(b.End()-b.Start());
+                                        if (side*error(tip)<=0 || std::abs(error(tip))<=std::abs(error(a.End()))) continue;
+                                        const Point pivot=a.high==b.high ? a.high : a.Low();
+                                        if (!room(pivot) || taken.contains(tip) || !flipped.insert(pivot).second) continue;
+                                        const auto old=[&](Point p){return LayerAt(p);};
+                                        const auto next=[&](Point p){return old(p)^int(flipped.contains(p));};
+                                        if (CreatesNarrowRun(pivot,old,next)) { flipped.erase(pivot); continue; }
+                                        taken.insert(tip);
+                                        path[k]=FromCorner(a.Start(),(b.outward+1)%4);
+                                        path[k+1]=FromCorner(tip,(a.outward+1)%4);
+                                        lo=std::min(lo,k);
+                                        hi=k+2;
+                                        ++k;
+                                    }
+                                    if (hi>lo) {
+                                        std::vector<RimEdge> bend(path.begin()+lo,path.begin()+hi);
+                                        if (tryEdit(begin+lo,begin+hi,{},0,{},0,0,std::move(bend),true)) { changed=true; break; }
+                                        continue;
+                                    }
+                                }
                                 const bool elbows=faceLocks && active && pinched && depth==4 && chord.x && chord.y;
                                 if (elbows ? tryEdit(begin,begin+width,{},0,{},0,0,StaggerElbows(source,side,room),true)
                                            : tryEdit(begin,begin+width,{},0,normal,side*depth,50)) {
@@ -2319,6 +2362,10 @@ int ContourEditor::ShapeMacroGuide(std::uint32_t seed,const std::function<bool(c
                     }
                 }
             }
+            if (!changed) changed=std::ranges::any_of(repairs,commit);
+            if (!changed) changed=std::ranges::any_of(settling,[&](const Splice& edit) {
+                return improvesFit(project(edit),edit) && commit(edit);
+            });
             if (changed) break;
             if (seam) {
                 std::rotate(edges.begin(),edges.end()-seam,edges.end());
@@ -2757,6 +2804,12 @@ void ExposeBoundaryContacts(const MapDomain& map,std::span<const Contour> rims,
     std::set<Point> retained;
     for (const auto& group : {cells,std::span<const CurveFootprint>(seams)})
         for (const auto& area : group) retained.insert(area.body.begin(),area.body.end());
+    // Moving an exterior tip to the opposite side also creates a
+    // boundary along its neighbours. Leave tips beside an occupied
+    // footprint to the footprint edit, which moves the rim away.
+    std::set<Point> beside;
+    for (const auto& area:cells) for (auto p:area.body)
+        for (auto d:Direction) beside.insert(p+d);
     const auto onFrame=[&](Point v) {
         for (const auto d : {Point{},Point{-1,0},Point{0,-1},Point{-1,-1}})
             if (!map.Contains(v+d)) return true;
@@ -2799,7 +2852,7 @@ void ExposeBoundaryContacts(const MapDomain& map,std::span<const Contour> rims,
             for (auto edge : rim.Edges()) {
                 const auto at=side ? edge.high : edge.Low();
                 if (!map.Contains(at) || map.InsideLocalSize(at,current.level)
-                    || claimed(at)
+                    || claimed(at) || beside.contains(at)
                     || std::ranges::all_of(Direction,[&](Point d) { return map.Contains(at+d); })) {
                     flush();continue;
                 }

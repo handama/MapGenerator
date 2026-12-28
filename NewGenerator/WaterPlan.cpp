@@ -733,6 +733,21 @@ static void ShareRiverShoulders(const MapDomain& map,std::vector<WaterBody>& sys
         std::set<Point> centers;
         for (auto [a,b,d]:conflicts) if (d<=std::min(from[a],to[b])+3)
             centers.insert(left[a]+right[b]);
+        // At a bend the mutual-nearest contacts can jump from one
+        // flank to the other. Fill only the missing chords bracketed
+        // by two nearby contacts, without extending either cap.
+        const auto anchors=centers;
+        for (auto [a,b,d]:conflicts) {
+            const auto mid=left[a]+right[b];
+            if (anchors.contains(mid)) continue;
+            for (auto it=anchors.lower_bound({mid.x-r,mid.y-r});
+                it!=anchors.end() && it->x<=mid.x+r;++it) {
+                const auto v=mid-*it;
+                if (std::abs(v.y)>r) continue;
+                const auto other=mid+v;
+                if (anchors.contains(other)) { centers.insert(mid); break; }
+            }
+        }
         for (const auto mid:centers) {
             for (int y=std::max(0,(mid.y-2*r-1)/2);y<=std::min(map.Extent()-1,(mid.y+2*r+2)/2);++y) {
                 const int span=std::min(2*r+2,3*r+2-std::abs(2*y-mid.y));

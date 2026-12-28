@@ -272,7 +272,8 @@ private:
     std::vector<Point> guide_;
     std::vector<Point> excluded_;
     std::optional<std::size_t> via_;
-    bool closed_=false,levelOnly_=false,allowSupport_=false,drawn_=false;
+    bool closed_=false,levelOnly_=false,allowSupport_=false;
+    bool drawn_:1=false,clipStops_:1=false;
     int level_=0, range_=2;
     std::optional<int> finishLevel_;
 };

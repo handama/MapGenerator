@@ -2051,9 +2051,18 @@ void PlayableMap::PlaceFields(int budget,const AccessCosts& distance,std::vector
         const MineralBudget money(budget,seed);
         const int reserve=DepositsFor(MineralBudget::OutsideFloor(money.home),true);
         std::vector<int> available(players);
-        Each([&](Point,std::size_t i) {
+        Each([&](Point p,std::size_t i) {
             const int id=district[i];
-            if (owner[i]<0 && id>=0 && id<players && !used[i]) ++available[id];
+            if (owner[i]>=0 || id<0 || id>=players || used[i]) return;
+            // Home fields consume the separation ring as well as their
+            // deposits. Count an interior, not scattered boundary cells.
+            for (int d=0;d<8;++d) {
+                const auto q=p+GridStep(d);
+                if (!domain.Contains(q)) return;
+                const auto j=domain.Index(q);
+                if (owner[j]>=0 || district[j]!=id || used[j] || cells[j].elevation!=cells[i].elevation) return;
+            }
+            ++available[id];
         });
         for (int a=0;a<players;++a) scarce[a]=available[a]<reserve;
         Each([&](Point,std::size_t i) {
@@ -2662,10 +2671,18 @@ void PlayableMap::PlaceFields(int budget,const AccessCosts& distance,std::vector
             // one dense grant cannot be counted for both kinds of ore.
             const int balance=std::max(0,MineralBudget::OutsideFloor(money.lower)-rockMinimum);
             const int need=DepositsFor(viable,false)+std::min(2,wildPillars)+DepositsFor(balance,true);
-            std::vector<int> room(players);
+            std::vector<int> room(formation.members);
             Each([&](Point p,std::size_t i) {
                 const int id=district[i];
-                if (id<0 || id>=players || owner[i]>=0 || used[i] || room[id]>=need) return;
+                if (id<0 || id>=formation.members || owner[i]>=0 || used[i] || room[id]>=need) return;
+                // Only complete orbits can host the second centre. The
+                // interior of one district alone cannot secure a grant.
+                for (int k=1;k<formation.order;++k) {
+                    const auto q=domain.symmetry.Map(p,k);
+                    if (!domain.Contains(q)) return;
+                    const auto j=domain.Index(q);
+                    if (district[j]!=formation.Slot(id,k) || owner[j]>=0 || used[j]) return;
+                }
                 // Count the interior after the same eight-neighbour
                 // clearance used by commitField. Isolated rim cells
                 // cannot accommodate a second independent field.
