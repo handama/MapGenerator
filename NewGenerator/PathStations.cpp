@@ -13,6 +13,7 @@ namespace NewGenerator
 namespace
 {
 constexpr int MinSpan=BridgeSpan::MinimumHighLength;
+bool InvadesPlot(const FixedSpace& seat,const WaterPlan& water,bool includeApproaches=false);
 
 // Between two straight spans the guide has to be on land, including
 // the outside lanes of its bends. A long straight run inside this interval
@@ -148,7 +149,9 @@ bool DivideHighReach(const PathCurve& path,const CliffRules& rules,CurveCut cut,
         if (next!=pins.end() && *next<=cut.first+p.b+BridgeSpan::HeadDepth-1) return false;
         if (splitCoasts && platforms.size()==1 && !canBreak(0,p.a) && !canBreak(p.b,last)) return false;
         const auto space=platformSpace(p);
-        return !occupied.PlacementConflict(domain,space);
+        // A relay adds two new heads after the outer stations have
+        // been assigned. Their sockets need the same dry plot clearance.
+        return !InvadesPlot(space,terrain.water,true) && !occupied.PlacementConflict(domain,space);
     };
     if (straightWater && !platforms.empty()) {
         // Two individually well-centred landings can leave a new cliff
@@ -290,6 +293,56 @@ struct Change {
     }
 };
 
+RimEdge UpperFace(std::span<const Point> line,const Change& change,CurveCut seat)
+{
+    const bool down=change.before.level>change.after.level;
+    const int i=down ? seat.first : seat.last;
+    const auto step=line[i+(down ? 1 : -1)]-line[i];
+    return {line[i],int(std::ranges::find(Direction,step)-Direction.begin())};
+}
+
+// A grade can clear every fixed cell and still extend its upper
+// terrace across the low return of a parallel seam. Compare the
+// actual upper landing with the seam, not the middle of the ramp.
+// The two approaches may meet within one turn length of each end.
+bool OverrunsReturn(std::span<const FixedSeam> seams,RimEdge landing,int datum)
+{
+    const auto normal=Direction[landing.outward];
+    for (const auto& seam:seams) {
+        if (seam.leftLevel!=datum || seam.rightLevel!=datum+4 ||
+            seam.edge.outward!=landing.outward) continue;
+        const auto d=landing.high-seam.edge.high;
+        if (d.x*normal.x+d.y*normal.y>0 &&
+            std::max(std::abs(d.x),std::abs(d.y))<=2*CliffPortApproach) return true;
+    }
+    return false;
+}
+
+// An exposed socket can face another high return across a low
+// channel. Its approach would then consume the whole channel. Prefer
+// a shifted grade with a clear turn on the low side of the socket.
+bool SpansLowReturn(const FixedSpace& seat,RimEdge landing,int datum,
+    const MapDomain& map,const PathSurface& surface)
+{
+    const auto normal=Direction[landing.outward];
+    for (const auto& [port,area]:seat.portSpace) {
+        const auto step=Direction[port.facing];
+        if (step.x*normal.x+step.y*normal.y!=0) continue;
+        Point p=port.cell;
+        for (int n=1;n<=CliffPortApproach;++n) {
+            p=p+step;
+            if (!map.InsideLocalSize(p,datum)) break;
+            const auto at=surface(p);
+            if (at.waterOwner) break;
+            if (at.level!=datum) {
+                if (n>1 && at.level>datum) return true;
+                break;
+            }
+        }
+    }
+    return false;
+}
+
 // A fixed rim socket consumes its first high cell. Rank a station
 // lower when that cell would be the only local link between two
 // strands of an existing shelf after accounting for the fixed body.
@@ -343,9 +396,9 @@ bool ClipsShoulder(const FixedSpace& seat,const MapDomain& map)
 // Path pavement can cross a buildable plot. A rising wing and the
 // compulsory cells of its exposed sockets cannot. Use the same surveyed
 // disks as BindSurveyedSeats before handing the stations to clearance.
-bool InvadesPlot(const FixedSpace& seat,const WaterPlan& water)
+bool InvadesPlot(const FixedSpace& seat,const WaterPlan& water,bool includeApproaches)
 {
-    if (seat.sockets.empty() && seat.uneven.empty()) return false;
+    if (!includeApproaches && seat.sockets.empty() && seat.uneven.empty()) return false;
     const int radius=StartPlot::DiskSquared(water.startArea);
     for (const auto& home:water.settlement.slots) {
         const auto inside=[&](Point p) {
@@ -353,8 +406,52 @@ bool InvadesPlot(const FixedSpace& seat,const WaterPlan& water)
             return d.x*d.x+d.y*d.y<=radius;
         };
         if (std::ranges::any_of(seat.sockets,inside) || std::ranges::any_of(seat.uneven,inside)) return true;
+        if (includeApproaches) for (const auto& part:seat.approaches.Parts())
+            if (std::ranges::any_of(part.footprint,inside)) return true;
     }
     return false;
+}
+
+// A level road may share a buildable disk. Two individually clear
+// interfaces can still raise the entire intervening strip across that
+// disk. Keep one station in each connected reach on the home plane.
+// A station bounds this projection only, not a physical landing or
+// a junction for subsequent support design.
+std::set<int> SharedLand(const PathCurve& path,const PathIntervals& plan,
+    const TerrainPlan& terrain,const CliffRules& rules,int first,int last)
+{
+    auto limits=plan.Anchors();
+    const auto line=path.Guide();
+    const int radius=StartPlot::DiskSquared(terrain.water.startArea);
+    for (const auto& home:terrain.water.settlement.slots) {
+        const auto at=home.target;
+        if (!terrain.levels.Contains(at)) continue;
+        const PathRun flat{PathRun::Land,terrain.levels.Level(at)};
+        int closest=-1,best=0;
+        for (int i=first;i<=last;++i) {
+            const auto p=line[i];
+            const auto d=p-at;
+            const int distance=d.x*d.x+d.y*d.y;
+            const auto touches=[&](Point step) {
+                for (auto offset:rules.CrossSection(path.Profile().family,step)) {
+                    const auto q=d+offset;
+                    if (q.x*q.x+q.y*q.y<=radius) return true;
+                }
+                return false;
+            };
+            const int reach=path.Profile().lanes/2;
+            const int dx=std::max(0,std::abs(d.x)-reach),dy=std::max(0,std::abs(d.y)-reach);
+            if (dx*dx+dy*dy<=radius && plan.At(i)==flat && (distance<=radius ||
+                (i<last && touches(line[i+1]-p)) || (i>first && touches(p-line[i-1])))) {
+                if (closest<0 || distance<best) { closest=i; best=distance; }
+            } else if (closest>=0) {
+                limits.insert(closest);
+                closest=-1;
+            }
+        }
+        if (closest>=0) limits.insert(closest);
+    }
+    return limits;
 }
 
 // A declaration borrows only the footprint of a fixed interface.
@@ -363,11 +460,8 @@ FixedSpace Declaration(const PathCurve& path,const Change& change,CurveCut seat,
     const auto line=path.Guide();
     const auto [before,after,goal]=change;
     if (before.level!=after.level) {
-        const bool down=before.level>after.level;
-        const int i=down ? seat.first : seat.last;
-        const auto step=line[i+(down ? 1 : -1)]-line[i];
-        const auto side=int(std::ranges::find(Direction,step)-Direction.begin());
-        return ReturnGradeSpace(rules,line[i],side,std::min(before.level,after.level),path.Profile());
+        const auto face=UpperFace(line,change,seat);
+        return ReturnGradeSpace(rules,face.high,face.outward,std::min(before.level,after.level),path.Profile());
     }
     FixedSpace space;
     const bool entry=before.form==PathRun::Land;
@@ -524,6 +618,7 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
     // room to turn as well as room for the incident edge. The envelope
     // affects only placement preference, never the actual shoreline.
     const auto endpoints=terrain.water.RetainedEndpoints(map);
+    const auto seams=terrain.water.BoundarySeams();
     std::set<Point> contacts;
     const int reach=ProfileFor(BoundaryFamily::Shore).curve.cornerRoom;
     for (auto p : endpoints) for (int y=-reach;y<=reach;++y)
@@ -572,8 +667,9 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
         return side.level==run.level-4 ? side.waterOwner : 0;
     };
     std::map<int,int> projected;
+    const auto limits=SharedLand(path,plan,terrain,rules,first,last);
     std::vector<int> ends{first};
-    for (int i : plan.Anchors()) if (i>first && i<last) ends.push_back(i);
+    for (int i : limits) if (i>first && i<last) ends.push_back(i);
     ends.push_back(last);
     PathIntervals result(plan.Size());
     for (std::size_t k=1; k<ends.size(); ++k) {
@@ -643,6 +739,38 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
             }
             return true;
         };
+        // Two elevated heads on a single low interval synthesize a
+        // down/up pair. Keep that pair only if both grades can seat
+        // their wings on dry ground in station order. Otherwise carry
+        // the common landing through the turn, keeping both heads.
+        // True changes on land and anchored stations are independent.
+        for (std::size_t j=1;j+2<steps.size();) {
+            const auto& left=steps[j-1];
+            const auto& right=steps[j+2];
+            const auto& down=steps[j];
+            const auto& up=steps[j+1];
+            if (left.before.form!=PathRun::HighBridge || right.after.form!=PathRun::HighBridge ||
+                down.before!=up.after || down.before.level<=down.after.level ||
+                down.after.form!=PathRun::Land || down.Station(down.seat)!=left.seat.last ||
+                up.Station(up.seat)!=right.seat.first+1) {++j;continue;}
+            int from=left.seat.last-a;
+            const int end=right.seat.first-a;
+            const auto dry=[&](const Change& change) {
+                for (;from+change.Width()<=end;++from) {
+                    const CurveCut cut{from,from+change.Width()};
+                    if (!fits(change,cut)) continue;
+                    const auto grade=declare(change,cut);
+                    if (std::ranges::any_of(grade.sockets,[&](Point p) {
+                        return !map.Contains(p) || surface(p).waterOwner;
+                    })) continue;
+                    from=cut.last;
+                    return true;
+                }
+                return false;
+            };
+            if (dry(down) && dry(up)) ++j;
+            else steps.erase(steps.begin()+j,steps.begin()+j+2);
+        }
         const auto capacity=[&]() {
             int start=0;
             for (const auto& item : steps) {
@@ -654,7 +782,7 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
             return true;
         };
         const auto terminal=[&](int side,PathRun run) {
-            return !path.Ends()[side].fixed && !plan.Anchors().contains(side ? b : a)
+            return !path.Ends()[side].fixed && !limits.contains(side ? b : a)
                 && (run.form!=PathRun::HighBridge || path.Profile().family==BoundaryFamily::Highway);
         };
         while (Required(steps)>length || !capacity()) {
@@ -682,9 +810,9 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
             // already next to an anchored station, in either direction.
             const auto target=step.Contact(step.seat);
             int distance=plan.Size();
-            if (plan.Anchors().contains(a) || (a==first && path.Ends()[0].fixed))
+            if (limits.contains(a) || (a==first && path.Ends()[0].fixed))
                 distance=std::min(distance,std::max(0,target-a));
-            if (plan.Anchors().contains(b) || (b==last && path.Ends()[1].fixed))
+            if (limits.contains(b) || (b==last && path.Ends()[1].fixed))
                 distance=std::min(distance,std::max(0,b-target));
             return std::pair{!step.Head(),distance};
         });
@@ -774,7 +902,12 @@ void ProjectPathStations(const PathCurve& path,PathIntervals& plan,const Terrain
                 if (path.Ends()[side].CrowdsTurn(line[i],line[i]-line[i+(side ? -1 : 1)],rules)) return {1,displaced};
             }
             const auto& space=claim(j,cut);
-            return {space.CrowdsContacts(contacts) || ClipsShoulder(space,map),displaced || occupied.MeetsOtherApproach(map,space)
+            const bool overruns=!seams.empty() && change.before.level!=change.after.level &&
+                OverrunsReturn(seams,UpperFace(line.subspan(a),change,cut),std::min(change.before.level,change.after.level));
+            const bool closes=change.before.level!=change.after.level && SpansLowReturn(space,
+                UpperFace(line.subspan(a),change,cut),std::min(change.before.level,change.after.level),map,surface);
+            return {overruns || closes || space.CrowdsContacts(contacts) || ClipsShoulder(space,map),
+                displaced || occupied.MeetsOtherApproach(map,space)
                 || PinchesShelf(space,map,surface)};
         };
         if (!TrySeparateCurveIntervals(cuts,length+1,[&](std::size_t j,CurveCut cut){return fits(steps[j],cut);},

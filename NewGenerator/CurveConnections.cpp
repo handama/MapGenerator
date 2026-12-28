@@ -737,6 +737,14 @@ bool FixedSpace::CrowdsApron(const FixedSpace& proposal) const
 bool FixedSpace::BesideLanding(const FixedSpace& proposal) const
 {
     if (CrowdsApron(proposal)) return true;
+    // A turn under the deck may be clear on the tile plane yet open
+    // onto the wrong side of a pier. Price its first mate and both
+    // shoulders before comparing the lengths of the incident guides.
+    if (!overhead.empty()) for (const auto& [port,area] : proposal.portSpace) {
+        const auto mate=Across(port).cell;
+        for (int y=-1;y<=1;++y) for (int x=-1;x<=1;++x)
+            if (overhead.contains(mate+Point{x,y})) return true;
+    }
     for (const auto& [port,area] : proposal.portSpace) if (port.side) {
         // A contact with a flat apron must also turn beside the actual
         // bodies. A visible corner can touch the first frame even if
@@ -1614,6 +1622,22 @@ bool SupportsGuideEdge(const FixtureLayout& layout,const Contour& curve,
     return false;
 }
 
+// Winding is measured from the original contact, before the nearest
+// station projection can cross the mouth of a return. Transfer the tips
+// in the same order as PreservesFacePoints. This is a reference for the
+// directed trace, not a path to install or a second search.
+std::vector<RimEdge> ProjectArm(std::span<const RimEdge> source,std::span<const RimEdge> preferred,
+    Point a,Point b,std::span<const Point> marks)
+{
+    auto guide=ProjectGuideEnds(preferred,a,b);
+    if (PreservesFacePoints(source,guide,a,b,marks)) return guide;
+    guide=ProjectGuideEnds({},a,source.front().Start());
+    guide.insert(guide.end(),source.begin(),source.end());
+    const auto tail=ProjectGuideEnds({},source.back().End(),b);
+    guide.insert(guide.end(),tail.begin(),tail.end());
+    return guide;
+}
+
 // A movable piece ends at the next real contact. The same exchange
 // handles an ordinary neighbour without contacts, including a loop.
 struct GuideArm {
@@ -1650,7 +1674,10 @@ struct GuideArm {
                 break;
             }
         }
-        return ProjectGuideEnds(part,a,b);
+        std::vector<Point> landmarks;
+        if (graph && !source.empty() && (a!=source.front().Start() || b!=source.back().End()))
+            for (auto p:graph->Witnesses(line)) if (graph->Landmarks().contains(p)) landmarks.push_back(p);
+        return ProjectArm(source,part,a,b,landmarks);
     }
     // A slide has a separate directed transfer along the perimeter.
     // The free-guide search includes it in its prefix/suffix winding.
@@ -1810,8 +1837,14 @@ private:
         const auto& fixed=domain_.fixtures.All();
         if (!fixed.mounted.empty()) for (auto edge : arm.source)
             for (auto p : {edge.high,edge.Low()}) if (fixed.MountAt(p)) result.push_back(p);
-        if (!graph_ || !arm.slides[0].empty() || !arm.slides[1].empty() || guide.empty()) return result;
+        if (!graph_ || guide.empty()) return result;
         const auto witnesses=graph_->Witnesses(arm.line);
+        // A movable map end can slide along the border, not across an
+        // interior landmark. GuideCover accounts for the swept border.
+        if (!arm.slides[0].empty() || !arm.slides[1].empty()) {
+            for (auto p:witnesses) if (graph_->Landmarks().contains(p)) result.push_back(p);
+            return result;
+        }
         if (witnesses.empty()) return result;
         // Rank the terminals against every incident face. With only the
         // chord witnesses, an unmarked arm falls back to a shortest join

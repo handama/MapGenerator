@@ -190,6 +190,12 @@ public:
         Order(a,b,1);
         Order(b,a,1);
     }
+    // One corner is enough to bound the upper tile's base. The lower
+    // tile may change which corner is lowest during propagation.
+    void VisibleBelow(std::span<const int> corners,int peak) {
+        for (int low : corners) Order(low,peak,CliffOcclusionRise-1);
+    }
+    void ApplyCeilings(std::vector<int>& z) const { z=Envelope(std::move(z),true); }
     // Use physical edges only, before adding the one-way highway constraints.
     std::vector<int> FromStarts(std::vector<int> queue,int far) const {
         std::vector<int> distance(nodes_.size(),far);
@@ -425,8 +431,42 @@ struct Sheet {
         }
     }
 
+    // MinimumClearLevel already accounts for all original heights. A
+    // raised cell can still shade a simultaneously lowered one. Constrain
+    // their actual bases (minimum of four corners) after the wave exchanges.
+    void PreserveVisibility(Elevations& graph,std::vector<int>& z,const CliffRules& rules,
+        std::span<const MapCell> surface,std::span<const int> walkable) const {
+        if (!rules.CliffBacks().enabled) return;
+        const auto bottom=[&](const Cell& c) {
+            return std::ranges::min(c.nodes,{},[&](int i){return z[i];});
+        };
+        bool changed=false;
+        for (const auto& high : cells) {
+            const int peak=bottom(high);
+            if (z[peak]<=high.datum) continue;
+            for (auto d : BackProbes) {
+                const auto p=high.at-d;
+                if (!map.Contains(p)) continue;
+                const auto i=map.Index(p);
+                if (walkable[i]==MapDomain::Outside) continue;
+                const int j=index[i];
+                const auto& low=surface[i];
+                const int base=j<0 ? int(low.elevation) : z[bottom(cells[j])];
+                // All old datums satisfy the graph. A decreasing envelope
+                // therefore cannot cross min(proposal,datum). Include links
+                // that could become active when a third cell lowers this one.
+                if (!CastsCliffShadow(std::min(base,int(low.elevation)),z[peak]) ||
+                    !rules.CliffBacks().Converts(rules.Surface(low.tile,low.subTile).terrain,low.overlay)) continue;
+                changed|=CastsCliffShadow(base,z[peak]);
+                if (j<0) z[peak]=std::min(z[peak],base+CliffOcclusionRise-1);
+                else graph.VisibleBelow(cells[j].nodes,peak);
+            }
+        }
+        if (changed) graph.ApplyCeilings(z);
+    }
+
     std::vector<int> Solve(const ElevationField& field,int wave,std::span<const int> owner,
-        std::span<const MapCell> surface,std::ostream* bends) {
+        std::span<const MapCell> surface,const CliffRules& rules,std::span<const int> walkable,std::ostream* bends) {
         SharedCorners sets(cells.size());
         std::vector<bool> pinned(4*cells.size());
         constexpr int edge[][2]{{0,1},{1,2},{3,2},{0,3}};
@@ -498,6 +538,7 @@ struct Sheet {
         }
         auto heights=graph.Solve();
         graph.BendContours(heights,field,wave,distance,bends);
+        PreserveVisibility(graph,heights,rules,surface,walkable);
         return heights;
     }
 };
@@ -559,7 +600,7 @@ void OrdinarySurface::CommitRelief(const MapDomain& domain,const CliffRules& rul
     }
     std::ofstream bends;
     if (!directory.empty() && wave_) bends=Log(directory/"hill-bends.tsv");
-    const auto z=sheet.Solve(field,wave_,owner,cells,bends.is_open() ? &bends : nullptr);
+    const auto z=sheet.Solve(field,wave_,owner,cells,rules,walkable,bends.is_open() ? &bends : nullptr);
     slopes_.resize(cells.size());
     std::ofstream log,images;
     if (!directory.empty()) {

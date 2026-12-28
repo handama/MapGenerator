@@ -443,15 +443,21 @@ std::vector<RegionSpan> WaterPlan::GrowthRoom(const MapDomain& map,std::span<con
         // arm. Keep the whole interval between this opening and the
         // common axis low, including the cliff shoulder at a tight lip.
         const bool vertical=site.a.x==site.b.x;
+        // The deck removes transverse travel through the shore. Keep
+        // turning room beside the actual setback, even for a footbridge
+        // whose approach does not need to carry a highway.
         int width=BankApproach::HalfWidth;
         int lead=site.highway ? BankApproach::ArmRows+BankApproach::Setback : BankApproach::Apron;
-        if (site.highway) for (const int id:{site.from,site.to}) if (primary[id-1].roadHub) {
+        // A mainland or relay landing has no primary island hub.
+        if (site.highway) for (const int id:{site.from,site.to}) {
+            if (id<=0 || id>int(primary.size()) || !primary[id-1].roadHub) continue;
             const auto offset=site.a-primary[id-1].center;
             const auto shift=std::abs(vertical ? offset.x : offset.y);
             const auto lip=std::max(0,BankApproach::HalfWidth-site.slack);
             width+=shift+lip;
             lead+=lip;
         }
+        if (!site.elevated) width=std::max(width,BankApproach::HalfWidth+CliffPortApproach);
         const int dx=vertical ? width : lead;
         const int dy=vertical ? lead : width;
         for (int y=site.a.y-dy;y<=site.b.y+dy;++y)

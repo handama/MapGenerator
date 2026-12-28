@@ -116,6 +116,37 @@ std::optional<ArcAnchor> LandingSide(std::span<const Contour> rims,int datum)
     return {};
 }
 
+// Two descending grades can meet on a road cut through the foot of
+// another hill. Its centre lanes may be clear while the native wings
+// close both ways back to the plain. Keep the full landing section at
+// each end during the common clearance edit. This is neither a route
+// reservation nor additional pavement.
+static void ExposeLandingShoulders(const MapDomain& map,const PathCurve& path,
+    std::span<const Contour> rims,CurveFootprints& footprints)
+{
+    const auto guide=path.Guide();
+    const auto& ends=path.Ends();
+    if (guide.size()<2 || !std::ranges::all_of(ends,[](const PathEnd& end) {
+        return end.fixed && end.fixed->IsGrade() && !end.fixed->ports.at(end.port).elevation;
+    })) return;
+    const auto step=guide[1]-guide[0];
+    if (std::abs(step.x)+std::abs(step.y)!=1) return;
+    for (std::size_t i=1;i<guide.size();++i) if (guide[i]-guide[i-1]!=step) return;
+    const auto lateral=Point{-step.y,step.x};
+    const int radius=path.Profile().lanes/2;
+    for (int side:{-1,1}) {
+        CurveFootprint apron{{},LandingSide(rims,path.Level())};
+        for (std::size_t i=0;i<guide.size();++i) {
+            if (std::min(i,guide.size()-1-i)>=CliffPortApproach) continue;
+            for (int j=radius+1;j<=CliffPortApproach;++j) {
+                const auto p=guide[i]+Point{lateral.x*side*j,lateral.y*side*j};
+                if (map.Contains(p)) apron.body.push_back(p);
+            }
+        }
+        if (!apron.body.empty()) footprints.push_back(std::move(apron));
+    }
+}
+
 CurveFootprints PathFootprint(const MapDomain& domain,const PathGraph& paths,const PathBridges& spans,
     const CliffRules& rules,std::span<const Contour> rims,std::set<Point>& occupied)
 {
@@ -129,6 +160,7 @@ CurveFootprints PathFootprint(const MapDomain& domain,const PathGraph& paths,con
     for (const auto& path : paths.Sections()) {
         auto& area=objects.emplace_back(CurveFootprint{{},LandingSide(rims,path.Level())});
         path.VisitFootprint(rules,[&](Point p){ add(area,p); });
+        ExposeLandingShoulders(domain,path,rims,objects);
     }
     for (const auto& stamp : paths.FixedNodes()) {
         if (stamp.shape->IsGrade()) continue;

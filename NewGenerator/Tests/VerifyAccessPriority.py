@@ -16,6 +16,18 @@ if __name__ == '__main__':
     source = (src / 'Tests/AccessPriorityCases.cpp').read_text(encoding='utf-8')
     test = instrumented_cli(args.out/'descents', cli, 'Main.cpp', source)
     subprocess.run([test, args.ini, args.tiles], check=True)
+    families = (src / 'Tests/GradeFamilyCases.cpp').read_text(encoding='utf-8')
+    test = instrumented_cli(args.out/'families', cli, 'Main.cpp', families)
+    subprocess.run([test, args.ini, args.tiles], check=True)
+    widths = (src / 'Tests/GradeAccessBoundCases.cpp').read_text(encoding='utf-8')
+    test = instrumented_cli(args.out/'widths', cli, 'Main.cpp', widths, replacements={Path('RampPlan.cpp'): ''})
+    subprocess.run([test], check=True)
+    cropped = (src / 'Tests/CroppedAccessCases.cpp').read_text(encoding='utf-8')
+    test = instrumented_cli(args.out/'cropped', cli, 'Main.cpp', cropped, replacements={Path('RampPlan.cpp'): ''})
+    subprocess.run([test, args.ini, args.tiles], check=True)
+    projected = (src / 'Tests/ProjectedRampCases.cpp').read_text(encoding='utf-8')
+    test = instrumented_cli(args.out/'projected', cli, 'Main.cpp', projected, replacements={Path('RampPlan.cpp'): ''})
+    subprocess.run([test, args.ini, args.tiles], check=True)
     frame = (src / 'Tests/FrameContactCases.cpp').read_text(encoding='utf-8')
     test = instrumented_cli(args.out/'frame', cli, 'Main.cpp', frame)
     subprocess.run([test], check=True)
@@ -26,3 +38,8 @@ if __name__ == '__main__':
     test = instrumented_cli(args.out/'orbits', cli, 'Main.cpp', orbits,
                             replacements={Path('StartingAreas.cpp'): ''})
     subprocess.run([test], check=True)
+
+    visibility = (src / 'Tests/SurfaceVisibilityCases.cpp').read_text(encoding='utf-8')
+    test = instrumented_cli(args.out/'visibility', cli, 'Main.cpp', visibility,
+                            replacements={Path('TerrainRules/OrdinarySurface.cpp'): ''})
+    subprocess.run([test, args.ini, args.tiles], check=True)

@@ -11,6 +11,10 @@ namespace NewGenerator
 {
 class WalkConnectivity;
 
+// The physical perimeter is defined on curve vertices, independently
+// of LocalSize and of any eventual surface level.
+bool OnMapPerimeter(const MapDomain& domain,Point vertex);
+
 // A native corner can link two directed open arcs when the only
 // intervening edges run outside the physical map.
 bool ClippedCornerJoin(MapBounds bounds,const Contour& before,const Contour& after,CliffPort exit);
@@ -137,6 +141,7 @@ struct RetainedArc {
     std::optional<int> closingArea;
 
     bool Separates(const MapDomain& domain,std::span<const RimEdge> guide) const;
+    bool Touches(Point vertex) const;
 
     void Hold(const RimEdge& edge) {
         vertices.insert(edge.Start());
@@ -187,6 +192,7 @@ struct NativeRegionBoundary {
     int side;
     std::vector<Contour> rims;
     std::vector<Point> cells;
+    std::vector<std::pair<Point,int>> frameSides{};
 };
 
 std::vector<NativeRegionBoundary> TraceNativeRegionBoundaries(const MapDomain& domain,const CliffRules& rules,

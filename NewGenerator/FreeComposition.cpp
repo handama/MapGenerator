@@ -688,7 +688,20 @@ void FreeComposition::PlanRiverCrossings(const HeightField& map,const WaterPlan&
     // The complete wetted system owns a single valley, including joined
     // arms. A drop has already given the upstream reach its own shelf.
     if (valley.channel && water.drops.empty() && !water.regions.empty()) {
-        const auto floor=water.SurveyExtent(map,WaterPlan::Apron::Valley);
+        auto floor=water.SurveyExtent(map,WaterPlan::Apron::Valley);
+        // Two independently rounded channels may pinch off an intervening
+        // shoulder on just one bank. Survey the union of the clearances
+        // before identifying any raised faces. Use the channel exchange,
+        // since several player sectors can share the same reach.
+        const int order=water.BankOrder(map);
+        if (water.regions.size()>1 && order>1 && 4%order==0 && action.order%order==0) {
+            const auto original=OutlineRegionSpans(floor,true);
+            for (int k=1;k<order;++k) {
+                const auto peer=MapInterior(map,action.Images(original,k*action.order/order));
+                floor.insert(floor.end(),peer.begin(),peer.end());
+            }
+            floor=UnionRegionSpans(std::move(floor));
+        }
         const auto cuts=OutlineRegionSpans(floor,true);
         auto high=CombineRegionRims(MapRims(map),cuts,RimOperation::Subtract);
         // Thin strips can stay low. Every occupied shoulder has to be

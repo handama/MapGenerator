@@ -13,7 +13,7 @@ import math
 from pathlib import Path
 
 from VerifyBoundaryFill import edge_vertices
-from VerifyDryCliffs import require
+from VerifyDryCliffs import inside_local_size, local_bounds, require
 from VerifyFinishing import point, rows, verify_pipeline
 from VerifyLakeIslands import interior
 from VerifyWater import DIRECTIONS, contours
@@ -64,7 +64,10 @@ class Action:
         self.shore_ids = set()
         if (d/'composition.tsv').exists():
             plan = rows(d, 'composition')[0]
-            if plan.get('topology') in ('single', 'parallel') and plan['water'] in ('through', 'reaches'):
+            # A fork request can resolve to a single through river when
+            # the surveyed channel has room for a trunk alone. Its end
+            # exchange is the declared water turn, just as for a single.
+            if plan.get('topology') in ('single', 'fork', 'parallel') and plan['water'] in ('through', 'reaches'):
                 self.water_order = int(plan['water-order'])
                 require(self.water_order > 0 and self.n % self.water_order == 0, 'invalid water order')
             if (plan.get('topology') in ('fan', 'parallel') and plan.get('water') != 'islands'
@@ -82,6 +85,7 @@ class Action:
                     self.headwaters = tuple(tuple(map(int, s.split(','))) for s in
                                             (trunk[0], arms[0]['centreline'].split()[0], trunk[-1]))
         self.stream_stride = 1
+        self.upper_streams = set()
         self.stream_parts = set()
         if (d/'composition.tsv').exists() and (d/'junction-seams.tsv').exists():
             stride = int(rows(d, 'composition')[0].get('stream-stride', 1))
@@ -90,6 +94,7 @@ class Action:
             if falls and stride > 1:
                 require(len(falls)*stride == self.n, 'incomplete reduced waterfall group')
                 self.stream_stride = stride
+                self.upper_streams = set(map(int, falls))
         self.terminals, self.enclosing, self.place = {}, {}, {}
         self.faces, self.basins, self.previous = {}, {}, {}
         self.face_order, self.ramp_order, self.paved_rims = {}, {}, {}
@@ -143,6 +148,8 @@ class Action:
         ini = configparser.ConfigParser(interpolation=None)
         ini.read(d.parent/'map.yrm', encoding='utf-8-sig')
         _, _, self.width, self.height = map(int, ini['Map']['Size'].split(','))
+        self.frame_fragments = {}
+        self.playable = local_bounds(d.parent)
         if self.frame_order:
             require(self.kind == 'rotate' and self.frame_order >= 2 and
                     self.frame_order == math.gcd(self.n, 4 if self.width == self.height else 2),
@@ -176,7 +183,37 @@ class Action:
             require(i == first, f'{name}: wrong order at {first}')
 
 
-def regions(action, data, label, water=None):
+def exterior_fragments(action, data, mapping, parts, attached):
+    """Unmatched subdivisions of one joined face beyond both playable planes."""
+    # Keep the actual cycles, including any balanced exterior cuts. Only
+    # the tails entering those cycles can be extra frame subdivisions.
+    core = set(mapping)
+    while True:
+        image = {mapping[i] for i in core}
+        if image == core:
+            break
+        require(image <= core, 'missing physical or logical peer')
+        core = image
+    extra = set(mapping)-core
+    if not extra:
+        return extra
+    joined = {i for face, arcs in parts.items() if face in core and arcs & core for i in arcs}
+    for i in sorted(extra):
+        closed, z, edges = data[i]
+        require(i >= 0 and not closed and i in joined and i not in attached,
+                f'unpaired structural cliff {i}')
+        for u, v in (edge_vertices(edges[0])[0], edge_vertices(edges[-1])[1]):
+            require(any(not action.contains((x,y)) for x in (u-1,u) for y in (v-1,v)),
+                    f'unpaired interior endpoint on {i}')
+        for x,y,d in edges:
+            dx,dy = DIRECTIONS[d]
+            for p, level in (((x,y),z+4), ((x+dx,y+dy),z)):
+                require(not inside_local_size(p,level,0,action.playable),
+                        f'unpaired playable cliff {i} at {p}')
+    return extra
+
+
+def regions(action, data, label, water=None, *, parts=None, attached=()):
     """Match owners by occupied interior, without relying on contour numbering."""
     areas, ports, kinds = {}, {}, defaultdict(list)
     for i, (closed, level, edges) in data.items():
@@ -224,6 +261,20 @@ def regions(action, data, label, water=None):
                 matches = [i for i in matches if belongs(i)]
             # Resolve repeated signed levels from outside in. Test full
             # containment independently of the planner's point probes.
+            if len(matches) > 1 and not basin:
+                # A separate outcrop inside a hole also lies inside the
+                # exterior circuit of the surrounding shelf. Respect a
+                # sibling's sole possible owner, even when that sibling
+                # occurs later in the file. Explicit descendants share
+                # their parent's probe and have their own enclosing test.
+                for other, (_, q, z, hill, lake) in action.faces.items():
+                    if other == face or lake or (z, hill) != (level, side):
+                        continue
+                    if action.enclosing.get(other, action.terminals.get(other)) != outer:
+                        continue
+                    available = [i for i in candidates if q in areas[i]]
+                    if len(available) == 1 and available[0] in matches:
+                        matches.remove(available[0])
             if len(matches) > 1:
                 matches = [i for i in matches if all(i == j or areas[j] < areas[i] for j in matches)]
             if face in action.previous:
@@ -281,6 +332,11 @@ def regions(action, data, label, water=None):
                     j = min(indices,key=lambda k: math.dist(target,centre(areas[k])))
                 cover.append(fraction)
             mapping[i] = j
+    if parts is not None and label.endswith('_cliff'):
+        extra = exterior_fragments(action, data, mapping, parts, attached)
+        action.frame_fragments[label] = extra
+        for i in extra:
+            del mapping[i]
     action.permutation(mapping, label)
     # An incidental dry hollow ends in its own parent shelf. Check
     # that exact parent at all three stages. A child, island or a new
@@ -457,16 +513,140 @@ def close_at_border(action, links, outgoing, ends, water):
         ends.append(at)
 
 
+def join_source_tails(action, curves):
+    """Preserve the full directed line when the raw survey splits at a frame vertex."""
+    # This is before fixture binding. Confirmed and paved intervals stay
+    # separate so every declared port and attachment is still checked.
+    def border(vertex):
+        u, v = vertex
+        return any(not action.contains((x, y)) for x in (u-1, u) for y in (v-1, v))
+
+    def outside(level, edges):
+        for x, y, d in edges:
+            dx, dy = DIRECTIONS[d]
+            if (inside_local_size((x, y), level+4, 0, action.playable) or
+                    inside_local_size((x+dx, y+dy), level, 0, action.playable)):
+                return False
+        return True
+
+    curves = curves.copy()
+    while True:
+        incoming, outgoing = defaultdict(list), defaultdict(list)
+        for i, (closed, level, edges) in curves.items():
+            if closed or not edges:
+                continue
+            outgoing[edge_vertices(edges[0])[0]].append(i)
+            incoming[edge_vertices(edges[-1])[1]].append(i)
+        for v, first in incoming.items():
+            if len(first) != 1 or len(outgoing[v]) != 1 or not border(v):
+                continue
+            i, j = first[0], outgoing[v][0]
+            _, z, e = curves[i]
+            _, other, f = curves[j]
+            if i == j or z != other:
+                continue
+            start, end = edge_vertices(e[0])[0], edge_vertices(f[-1])[1]
+            if start == end or not (border(start) and outside(z, e) or border(end) and outside(z, f)):
+                continue
+            curves[i] = False, z, list(e) + list(f)
+            del curves[j]
+            break
+        else:
+            return curves
+
+
+def incident_faces(mapping, parts, outside, n, stride, name):
+    """A cliff can advance more often than the banks attached to it."""
+    for i, arcs in parts.items():
+        msg = f'{name}: changed incident curves of joined face {i}'
+        peer = mapping[i]
+        require(peer in parts, msg)
+        current = arcs-outside
+        dry = {k for k in current if k < n}
+        if stride == 1 or not dry or dry == current:
+            require({mapping[k] for k in current} == parts[peer]-outside, msg)
+            continue
+        # Check the physical cliffs and number of wet contacts every
+        # sector. Compare all owner IDs at the first common rotation.
+        wet = current-dry
+        peer = i
+        for _ in range(stride):
+            peer = mapping[peer]
+            require(peer in parts, msg)
+            target = parts[peer]-outside
+            dry = {mapping[k] for k in dry}
+            require(dry == {k for k in target if k < n} and len(target) == len(current), msg)
+        require(dry | {mapping[k] for k in wet} == target, msg)
+
+
+def incident_sockets(joins, shore, exchanged, stride):
+    groups = Counter(frozenset(v) for v in joins)
+    def turn(key, steps):
+        for _ in range(steps):
+            key = exchanged(*key)
+        return key
+    def transform(group):
+        mixed = any(i in shore for i,_ in group)
+        return frozenset(turn(k, stride if mixed and k[0] not in shore else 1) for k in group)
+    require(groups == Counter(map(transform, joins)), f'changed junction connectivity: {groups}')
+    if stride > 1:
+        # Also check the incident dry ends every sector. Wet arms are
+        # identified by their orientation until their owners turn together.
+        def socket(group, steps):
+            return (frozenset(turn(k, steps) for k in group if k[0] not in shore),
+                    tuple(sorted(end for i,end in group if i in shore)))
+        require(Counter(socket(g,0) for g in joins) == Counter(socket(g,1) for g in joins),
+                f'changed intermediate junction incidence: {groups}')
+
+
+def retired_loops(d, paved, planned, n):
+    """Validate reserved indices for omitted loops before comparing owners."""
+    empty = {i for i, (_, _, edges) in paved.items() if not edges}
+    if not empty and not (d/'omitted-contours.tsv').is_file():
+        return empty
+    from VerifyTrafficMap import check_paved_paths
+
+    def optional(name):
+        return rows(d, name)
+
+    # Check the signed area, fixed ports, original closed path, actual
+    # empties and both independent records of the retirement together.
+    check_paved_paths(d, paved, optional)
+    if not empty:
+        return empty
+    protected = {(int(r['x']),int(r['y'])) for r in optional('confirmed-face-witnesses')}
+    banks = {int(r['shore'])+n:int(r['water-region']) for r in optional('confirmed-shore-owners')}
+    omitted = {int(r['contour']):int(r['water-region']) for r in optional('omitted-contours')}
+    for i in empty:
+        closed, level, edges = planned[int(i >= n)][i-n if i >= n else i]
+        require(closed and edges and level == paved[i][1] and
+                omitted[i] == (banks.get(i) if i >= n else 0), f'unconfirmed retirement of {i}')
+        area = interior(edges)
+        require(0 < len(area) <= 16 and protected.isdisjoint(area),
+                f'lost a confirmed face at {i}')
+    return empty
+
+
+def check_retirements(confirmed, retired):
+    require({confirmed[i] for i in retired} == retired,
+            f'only part of a contour orbit was removed: {sorted(retired)}')
+    return {i:j for i,j in confirmed.items() if i not in retired}
+
+
 def boundary_stages(d, action, report):
     def read(name):
         path = d/(name+'.txt')
         return contours(path) if path.is_file() else {}
 
-    original = read('raw-guides'), read('original-shores')
+    original = join_source_tails(action, read('raw-guides')), read('original-shores')
     planned = read('confirmed-contours'), read('confirmed-shore-guides') or read('shore-guides')
     paved = read('contours')
     require(len(paved) == sum(map(len, planned)), 'final edge count disagrees with confirmed faces')
     n = len(planned[0])
+    retired = retired_loops(d,paved,planned,n)
+    if retired:
+        report['retired_loops'] = sorted(retired)
+        paved = {i:v for i,v in paved.items() if i not in retired}
     actual = ({i:v for i,v in paved.items() if i < n}, {i:v for i,v in paved.items() if i >= n})
     owners, confirmed = {}, {}
     action.joined = {}
@@ -487,10 +667,17 @@ def boundary_stages(d, action, report):
             if kind == 'shore' and len(action.basins) > 1:
                 stage = 'planned' if name == 'source' else name
                 wet = {(int(r['x']), int(r['y'])): int(r['region']) for r in rows(d, stage+'-water')}
-            mapping, cover, error = regions(action, {**curves, **logical}, key, wet)
+            attached = set()
+            if kind == 'cliff' and name != 'source':
+                attached = {int(r['curve']) for r in rows(d, name+'-curve-ends')
+                            if r['family']=='boundary' and r['status']!='edge'}
+            mapping, cover, error = regions(action, {**curves, **logical}, key, wet,
+                                            parts=parts, attached=attached)
             action.stream_parts = contact_rings
             report[key] = dict(curves=len(curves), min_overlap=round(cover, 5) if cover is not None else None,
                                max_port_gap=round(error, 3))
+            if action.frame_fragments.get(key):
+                report[key]['outside_subdivisions'] = sorted(action.frame_fragments[key])
             if name == 'confirmed':
                 offset = n if kind == 'shore' else 0
                 confirmed.update({i+offset if i >= 0 else i:j+offset if j >= 0 else j for i,j in mapping.items()})
@@ -503,15 +690,79 @@ def boundary_stages(d, action, report):
             action.parts = parts
         if name in ('confirmed', 'paved'):
             mapping = confirmed if name == 'confirmed' else owners
+            outside = action.frame_fragments[name+'_cliff']
+            stride = action.n // action.water_order if not action.headwaters else 1
+            incident_faces(mapping, parts, outside, n, stride, name)
             for i, arcs in parts.items():
-                require({mapping[j] for j in arcs} == parts.get(mapping[i]),
-                        f'{name}: changed incident curves of joined face {i}')
                 if name == 'paved' and i in action.ramp_order:
                     for j in arcs:
                         if j < n:
                             action.ramp_order[j] = action.ramp_order[i]
+    require(action.frame_fragments['confirmed_cliff'] == action.frame_fragments['paved_cliff'],
+            'paving changed an exterior subdivision into a structural arc')
+    confirmed = check_retirements(confirmed, retired)
     require(owners == confirmed, f'paving changed face correspondence: {confirmed} -> {owners}')
     return owners
+
+
+def frame_order_matches(points, expected, action, paved):
+    """Allow a turn around one unplayable corner, never a change in incidence."""
+    def side(p):
+        x,y = p
+        u,v = x-y,x+y-action.size
+        if abs(u)/action.width > abs(v)/action.height:
+            return (0, u>0), v
+        return (1, v>0), u
+
+    def sides(data, keys):
+        result = defaultdict(list)
+        for key in keys:
+            s, pos = side(data[key])
+            result[s].append((pos, key))
+        return {s:[k for _,k in sorted(values)] for s,values in result.items()}
+
+    if points.keys() != expected.keys():
+        return False
+    unchanged = {k for k in points if side(points[k])[0] == side(expected[k])[0]}
+    if sides(points, unchanged) != sides(expected, unchanged):
+        return False
+    if len(unchanged) == len(points):
+        return True
+
+    # A physical corner of the diamond is an extremum of map x or y.
+    # Scan one row just inside the nearer end, including a one-cell rim.
+    # The LocalSize projection at each fixed level is convex. No cell
+    # farther out on the same tip can be playable if this row is not.
+    center = action.size / 2
+    for k in points.keys() - unchanged:
+        a,b = points[k],expected[k]
+        first, second = side(a)[0],side(b)[0]
+        if first[0] == second[0]:
+            return False
+        axis = int(first[1] != second[1])
+        lo,hi = sorted((a[axis], b[axis]))
+        if hi < center:
+            row = math.ceil(hi)+1
+        elif lo > center:
+            row = math.floor(lo)-1
+        else:
+            return False
+        i = k[0]
+        floor = paved[i][1]
+        for value in range(action.size+1):
+            p = (value,row) if axis else (row,value)
+            if inside_local_size(p,floor,0,action.playable) or (
+                    i not in action.shore_ids and inside_local_size(p,floor+4,0,action.playable)):
+                return False
+
+    # A side comparison alone cannot see two ends trading places
+    # across the corner. Anchor both cyclic sequences on the same key.
+    def cycle(data):
+        anchor = min(data)
+        order = sorted(data, key=lambda k: math.atan2(data[k][1]-center, data[k][0]-center))
+        i = order.index(anchor)
+        return order[i:]+order[:i]
+    return cycle(points) == cycle(expected)
 
 
 def interfaces(d, action, owners, paved):
@@ -540,29 +791,25 @@ def interfaces(d, action, owners, paved):
         i,end = int(r['curve']),int(r['end'])
         if r['kind'] == 'junction':
             joins[r['source'],r['part']].add((i,end))
-        elif r['status'] == 'edge':
+        elif r['status'] == 'edge' and i not in action.frame_fragments['paved_cliff']:
             edges = paved[i][2]
             x,y = edge_vertices(edges[-1] if end else edges[0])[end]
             border[i,end] = x-.5,y-.5
     def exchanged(i,end):
         return owners[i],end ^ int(action.mirror or (bool(action.headwaters) and i in action.shore_ids))
-    sets = Counter(frozenset(v) for v in joins.values())
-    require(sets == Counter(frozenset(exchanged(*p) for p in v) for v in joins.values()),
-            f'changed junction connectivity: {sets}')
+    stride = action.n // action.water_order if not action.headwaters else 1
+    incident_sockets(joins.values(), action.shore_ids, exchanged, stride)
 
-    # Each outer side is an interval. Crossing positions on it can
-    # slide independently, but cannot exchange order, or move to the
-    # other end of the board and separate two different territories.
-    def sides(points):
-        result = defaultdict(list)
-        for key, (x,y) in points.items():
-            u,v = x-y,x+y-action.size
-            if abs(u)/action.width > abs(v)/action.height:
-                side, value = (0, u>0), v
-            else:
-                side, value = (1, v>0), u
-            result[side].append((value,key))
-        return {s:[k for _,k in sorted(values)] for s,values in result.items()}
+    def raised(k):
+        i = k[0]
+        return (action.frame_order and i not in action.shore_ids and paved[i][1] >= 4 and
+                action.ramp_order.get(i) == action.frame_order)
+
+    def period(k):
+        if k[0] in action.shore_ids:
+            return action.water_order
+        return action.frame_order if raised(k) else action.n
+
     exterior_count = len(border)
     if action.headwaters:
         # Identify each physical mouth by the surveyed tributary rather
@@ -576,16 +823,21 @@ def interfaces(d, action, owners, paved):
                 'exchanged downstream and upstream mouths')
         border = {k:p for k,p in border.items() if k not in mouths}
     elif action.water_order < action.n:
-        # Check both endpoint families and their interleaving under the
-        # first common turn. Full-order cliffs still advance one sector below.
-        step = action.n // action.water_order
-        combined = {}
-        for k, p in border.items():
-            target = k
-            for _ in range(1 if k[0] in action.shore_ids else step):
-                target = exchanged(*target)
-            combined[target] = action(p, step)
-        require(sides(border) == sides(combined), 'changed mixed-order exterior mouths')
+        # Check the banks against the full-order cliffs at the water
+        # turn, and include the raised perimeter at their first common
+        # turn. Each owner step already advances its own sector.
+        turns = {action.water_order}
+        if any(map(raised, border)):
+            turns.add(math.gcd(action.water_order, action.frame_order))
+        for order in sorted(turns, reverse=True):
+            group = {k:p for k,p in border.items() if period(k)%order == 0}
+            combined = {}
+            for k, p in group.items():
+                target = k
+                for _ in range(period(k)//order):
+                    target = exchanged(*target)
+                combined[target] = action(p, action.n//order)
+            require(frame_order_matches(group, combined, action, paved), 'changed mixed-order exterior mouths')
         border = {k:p for k,p in border.items() if k[0] not in action.shore_ids}
     transformed = {exchanged(*k):action(p) for k,p in border.items()}
     if action.kind == 'rotate' and (action.n != 4 or action.width != action.height):
@@ -602,14 +854,11 @@ def interfaces(d, action, owners, paved):
             # Upper perimeter and full-order mouths must each advance
             # their own sector. Compare their interleaving at the first
             # turn common to both groups as well.
-            def upper(key):
-                i = key[0]
-                return paved[i][1] >= 4 and action.ramp_order.get(i) == action.frame_order
-            orbit([k for k in order if upper(k)], action.frame_order)
-            orbit([k for k in order if not upper(k)], action.n)
+            orbit([k for k in order if raised(k)], action.frame_order)
+            orbit([k for k in order if not raised(k)], action.n)
             combined = []
             for k in order:
-                for _ in range(1 if upper(k) else action.n//action.frame_order):
+                for _ in range(1 if raised(k) else action.n//action.frame_order):
                     k = exchanged(*k)
                 combined.append(k)
             step, extra = divmod(len(order), action.frame_order)
@@ -617,7 +866,8 @@ def interfaces(d, action, owners, paved):
         else:
             orbit(order, action.n)
     else:
-        require(sides(border) == sides(transformed), f'changed exterior opening order: {sides(border)}')
+        require(frame_order_matches(border, transformed, action, paved),
+                f'changed exterior opening order: {border}')
     return dict(junctions=len(joins), exterior_ends=exterior_count)
 
 
@@ -652,6 +902,12 @@ def water_faces(d, action):
     if layouts and layouts[0]['layout'] in ('coastal', 'inlet'):
         n = 1 if layouts[0]['layout'] == 'inlet' else action.n
         require(sum(k == 'coast' for k, _ in meta.values()) == n, 'missing inlet family')
+    # A group of waterfall-fed upper reaches may take several player
+    # sectors per step. The receiving basin keeps its own water action.
+    require(action.upper_streams <= meta.keys(), 'missing upper water owner')
+    def stride(i):
+        return action.stream_stride if i in action.upper_streams else action.n // action.water_order
+
     reference, result = None, {}
     for stage in ('planned-water', 'confirmed-water', 'paved-water'):
         owner, sizes, votes = {}, Counter(), defaultdict(Counter)
@@ -669,7 +925,7 @@ def water_faces(d, action):
         # image on the board. Water-to-land mismatches on the board count.
         comparable = Counter()
         for p,i in owner.items():
-            q = rounded(action.shore(p, action.n // action.water_order))
+            q = rounded(action.shore(p, stride(i)))
             if not action.contains(q):
                 continue
             comparable[i] += 1
@@ -688,7 +944,7 @@ def water_faces(d, action):
             else:
                 def centre(j):
                     return tuple(sum(axis)/sizes[j] for axis in zip(*samples[j]))
-                target = action(centre(i))
+                target = action.shore(centre(i), stride(i))
                 peer = min((j for j in sizes if meta[i] == meta[j]),
                            key=lambda j: math.dist(centre(j),target))
                 matched = 0
@@ -696,6 +952,13 @@ def water_faces(d, action):
             if total:
                 coverage.append(matched/total)
         action.permutation(mapping, stage)
+        if action.upper_streams:
+            start = current = min(action.upper_streams)
+            cycle = set()
+            while current not in cycle:
+                cycle.add(current)
+                current = mapping[current]
+            require(current == start and cycle == action.upper_streams, f'{stage}: broken waterfall orbit')
         require(reference is None or mapping == reference, f'{stage}: changed water correspondence')
         reference = mapping
         result[stage] = dict(min_overlap=round(min(coverage),5) if coverage else None,
@@ -885,7 +1148,7 @@ def verify(case, *, compatible=None):
     result = dict(map=case.name, action=action.kind, order=action.n)
     owners = boundary_stages(d, action, result)
     result['water'] = water_faces(d, action)
-    paved = contours(d/'contours.txt')
+    paved = {i:v for i,v in contours(d/'contours.txt').items() if i not in result.get('retired_loops', ())}
     result['interfaces'] = interfaces(d,action,owners,paved)
     result['home_regions'] = territories(d,action,owners,{**paved, **action.joined})
     ports = []

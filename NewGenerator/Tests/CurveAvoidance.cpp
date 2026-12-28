@@ -173,6 +173,67 @@ void CheckGuideWindows()
     std::cout<<"PASS "<<checked<<" local guide scans against fresh fits\n";
 }
 
+// A dry floor joins two rooms at a narrow neck. The existing frames
+// can already divide it, or two new wings can close complementary gaps.
+// Test the union against a full, independent flood of both layouts.
+void FloorLinks()
+{
+    HeightField map(68,68);
+    const auto size=std::size_t(map.Extent())*map.Extent();
+    int rejected=0,kept=0;
+    for (int facing=0;facing<4;++facing) for (int width=1;width<=6;++width)
+        for (int reach:{2,4,9}) for (int style=0;style<5;++style)
+        for (int first=0;first<=width;++first) for (int last=0;last<=width;++last) {
+            std::vector<int> labels(size,-1);
+            std::vector<bool> prior(size);
+            std::set<Point> floor,frames;
+            const auto at=[&](int x,int y) {
+                const auto a=Direction[facing],b=Direction[(facing+1)%4];
+                return Point{68+x*a.x+y*b.x,68+x*a.y+y*b.y};
+            };
+            for (int x=-14;x<=reach+3;++x) for (int y=-4;y<=8;++y) {
+                if (std::abs(x)<=3 && (y<0 || y>=width) &&
+                    !(style==1 && y==-3) && !(style==2 && y==width)) continue;
+                const auto p=at(x,y);
+                floor.insert(p);
+                labels[map.Index(p)]=y==width && style==2 && std::abs(x)<=3 ? 2 : 1;
+                if (style==3 && x==-2) prior[map.Index(p)]=true;
+                if (style==4 && x==0 && y==0) prior[map.Index(p)]=true;
+                if (x==0 && (y<first || y>=width-last) && y>=0 && y<width) frames.insert(p);
+            }
+            auto flood=[&](bool after) {
+                std::map<Point,int> group;
+                int next=0;
+                const auto free=[&](Point p) {
+                    return floor.contains(p) && !prior[map.Index(p)] && !(after && frames.contains(p));
+                };
+                for (auto start:floor) if (free(start) && !group.contains(start)) {
+                    Cells queue{start};
+                    group[start]=++next;
+                    for (std::size_t i=0;i<queue.size();++i) for (auto d:Direction) {
+                        const auto p=queue[i]+d;
+                        if (free(p) && labels[map.Index(p)]==labels[map.Index(start)] &&
+                            group.emplace(p,next).second) queue.push_back(p);
+                    }
+                    if (after && queue.size()<MinimumConnectedRegionArea) for (auto p:queue) group[p]=0;
+                }
+                return group;
+            };
+            const auto before=flood(false),after=flood(true);
+            std::map<int,int> peers;
+            bool expected=true;
+            for (auto [p,id]:after) if (id) {
+                const auto [it,added]=peers.emplace(before.at(p),id);
+                if (!added && it->second!=id) expected=false;
+            }
+            const bool actual=RetainsFloorLinks(map,labels,prior,frames,MinimumConnectedRegionArea);
+            Check(actual==expected,"grade footprints disagree with full floor flood");
+            ++(actual ? kept : rejected);
+        }
+    Check(kept && rejected,"missing floor controls");
+    std::cout<<"floor links "<<kept<<" retained, "<<rejected<<" cut"<<std::endl;
+}
+
 void InteriorPartitions()
 {
     // Independent oracle: label the complete interior on both sides
@@ -919,6 +980,64 @@ void CoveredLoops()
                 Check((island ? wet[field.Index(cell)]!=0 : field.Level(cell)==0)==allowed,"partial exchange");
         }
     std::cout<<"fully covered loops, dry/island, signed ownership, locks and size passed\n";
+}
+
+// Removing one exposed station can detach an unchanged arm along a
+// stepped map edge. None of its surviving edges belongs to the cut.
+void DetachedTips()
+{
+    int kept=0,receded=0,blocked=0;
+    for (int sx:{-1,1}) for (int sy:{-1,1}) for (bool shore:{false,true})
+        for (int sign:{-1,1}) for (int length:{1,2,4,6}) for (bool pin:{false,true}) {
+            constexpr int n=92;
+            HeightField map(n,n);
+            const int limit=sx!=sy ? n-1 : sx>0 ? 3*n : -n-1;
+            const int x=n+sx*(n/2);
+            const Point anchor{x,sy*(limit-sx*x)};
+            const auto at=[&](int t,int j) {
+                return anchor+Point{sign*sy*t-sx*j,-sign*sx*t};
+            };
+            Check(map.Contains(anchor) && !map.Contains(at(0,-1)),"test missed outer row");
+            Cells body;
+            for (int t=0;t<=length+16;++t)
+                for (int j=-8;j<=(t<=length ? 0 : 10);++j) body.push_back(at(t,j));
+            const auto ring=OutlineCellRegion(body,true);
+            CurveRegionValues wet;
+            auto rims=ClipContourToMap(map,ring.front(),shore ? 1 : 0);
+            if (shore) {
+                std::vector<RegionSpan> lake;
+                for (int y=1;y<2*n;++y) lake.push_back({y,1,2*n});
+                auto water=OutlineRegionSpans(lake,false);
+                water.push_back(ring.front());
+                wet=CurveRegionValues(map.Extent(),std::array{CurveRegionSource{1,water}});
+            } else rims=DescribeRegionLevels({{},RegionGuide{0,4,ring}},map);
+            Check(rims.size()==1 && !rims.front().closed,"invalid clipped strip");
+            std::vector<bool> locks(std::size_t(map.Extent())*map.Extent());
+            locks[map.Index(anchor)]=pin;
+            const CurveFootprints cut{{{at(length,0)},ArcAnchor{0,0,ArcAnchor::Region}}};
+            const auto edit=AvoidObstacles(map,rims,cut,locks,&wet,{},MapEnds(rims));
+            const auto inside=[&](Point p){return shore ? !wet[map.Index(p)] : map.Level(p)==4;};
+            // A body also claims its adjacent clearance. The closest
+            // locked point is inside that claim, so no cut may publish.
+            if (pin && length==1) {
+                Check(!edit.blocked.empty() && edit.moved.empty() && rims.size()==1 &&
+                    inside(anchor) && inside(at(length,0)),"consumed a pinned end");
+                ++blocked;
+                continue;
+            }
+            Check(edit.blocked.empty() && inside(at(length+8,4)) && !inside(at(length,0)),
+                "failed to cut exterior arm");
+            Check(inside(anchor)==pin && rims.size()==(pin ? 2u : 1u),"wrong detached tip");
+            Check(!map.HasFilledLevels() && !edit.perimeter.empty(),"missing perimeter transaction");
+            std::set<Point> lost;
+            for (auto p:body) if (map.Contains(p) && !inside(p)) lost.insert(p);
+            for (const auto& move:edit.moved)
+                Check(lost.erase(move.at)==1,"unrelated or duplicate sweep at frame");
+            Check(lost.empty(),"lost a swept point at frame");
+            ++(pin ? kept : receded);
+        }
+    std::cout<<"detached tips "<<receded<<" receded, "<<kept<<" protected, "
+        <<blocked<<" blocked"<<std::endl;
 }
 
 // A corner of a larger ring can be the only part inside the diamond.
@@ -1928,6 +2047,7 @@ int main()
         CheckJointRotation();
         CheckGuideWindows();
         InteriorPartitions();
+        FloorLinks();
         DirectedComposition();
         TwoWayPorts();
         PortReservations();
@@ -1945,6 +2065,7 @@ int main()
         OccupiedReturn();
         EnclosedReturns();
         CoveredTips();
+        DetachedTips();
         Multiple();
         SecondaryLock();
         DirectedSweep();

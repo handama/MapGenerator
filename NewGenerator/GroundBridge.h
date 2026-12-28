@@ -109,6 +109,7 @@ struct BridgeSpan {
     }
     std::optional<Point> Overlap(const BridgeSpan& other) const;
     bool CrowdsApproachView(const MapDomain& domain,const SocketRoom& room) const;
+    bool CrowdsBankTurn(const MapDomain& domain,const PathSurface& surface) const;
     void Attach(LocalWalkGraph& graph) const;
     std::pair<LocalWalkGraph::Trip,LocalWalkGraph::Trip> Measure(LocalWalkGraph& graph) const;
     auto operator<=>(const BridgeSpan&) const = default;

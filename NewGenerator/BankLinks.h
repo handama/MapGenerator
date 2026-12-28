@@ -21,6 +21,15 @@ struct BankSocketRoom {
             for (int y=d.y-Room;y<=d.y+Room;++y) spans.push_back({y,d.x-Room,d.x+Room+1});
         }
     }
+    // Only a lateral move away from a surveyed return releases its
+    // shoulder. Sliding up the bank axis can stretch a crossing past
+    // its reach even when the new vertex misses both endpoint boxes.
+    bool CrowdsReturn(Point before,Point after) const {
+        if (Contains(after)) return true;
+        if (!Contains(before)) return false;
+        const auto side=[&](Point p) { return first.x==last.x ? p.x-first.x : p.y-first.y; };
+        return std::abs(side(after))<=Room || side(before)*side(after)<0;
+    }
     bool Contains(Point vertex) const {
         return BankApproach::Separation(first,first,vertex,vertex)<=Room ||
             BankApproach::Separation(last,last,vertex,vertex)<=Room;
@@ -28,7 +37,10 @@ struct BankSocketRoom {
 };
 
 std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
-    std::span<ContactPlanner::Face> faces,std::vector<RegionSpan>& clearings,std::span<const Point> homes);
+    std::span<ContactPlanner::Face> faces,std::vector<RegionSpan>& clearings,std::span<const Point> homes,
+    bool connect=true);
+std::vector<BankApproach> PlanMainlandLandings(const HeightField& map,
+    std::span<WaterBody> bodies,std::vector<RegionSpan>& clearings);
 
 // Geographic land and travel connectivity are independent partitions.
 // Each required coast is represented by its largest walkable component.

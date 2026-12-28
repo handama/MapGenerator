@@ -122,6 +122,20 @@ struct BankApproach {
     static constexpr int DryDepth(int highways) { return highways>=50 ? Setback+ArmRows : Apron; }
     bool Overlaps(Point first,Point last,int margin) const;
     static constexpr int SameReachSpacing=30;
+    // For parallel crossings of one bank pair, only the two extremes
+    // are needed to tell whether a proposed axis can keep a second
+    // independent crossing outside its spacing interval.
+    struct Frontage {
+        std::optional<int> first,last;
+        void Include(int lane) {
+            first=std::min(first.value_or(lane),lane);
+            last=std::max(last.value_or(lane),lane);
+        }
+        bool Divides(int lane) const {
+            return first && *last-*first>SameReachSpacing &&
+                lane-*first<=SameReachSpacing && *last-lane<=SameReachSpacing;
+        }
+    };
     static int Separation(Point a,Point b,Point p,Point q) {
         return std::max({0,p.x-b.x,a.x-q.x,p.y-b.y,a.y-q.y});
     }
@@ -148,6 +162,7 @@ struct WaterPlan {
     std::vector<bool> FixtureLocks(const MapDomain& map) const;
     // Sparse attachment points on the current directed faces.
     std::set<Point> RetainedEndpoints(const MapDomain& domain) const;
+    std::set<Point> BoundaryLandmarks(const MapDomain& domain) const;
     std::map<Point,std::size_t> junctionOwner;
     std::vector<bool> GuideLocks(const MapDomain& ground) const;
     WaterLayout layout=WaterLayout::Inland;
@@ -163,8 +178,8 @@ struct WaterPlan {
     std::vector<Contour> dropIslands;
     std::vector<PrimaryIsland> primary;
     StartPlan settlement;
-    // An orbit of four or more homes cut by one lower-order river
-    // cannot preserve its walk relations on disconnected banks.
+    // A single river may cut across the order of the home sectors.
+    // The bank survey checks whether the actual cut preserves them.
     bool NeedsBankLink(const MapDomain& map) const {
         return map.symmetry.order>2 && primary.empty() && regions.size()==1 &&
             regions.front().kind==WaterKind::River && regions.front().openMouths.size()>=2;
@@ -265,10 +280,12 @@ int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region,
 std::vector<WaterBody> MergeRiverPaths(const MapDomain& map,std::vector<WaterBody> paths);
 void CloseNarrowGaps(const MapDomain& map,std::vector<Contour>& rims);
 enum class TributarySource { MapEdge, Spring };
+// Temporary scan intervals added outside the two surveyed ribbons.
+struct RiverMargins { std::vector<RegionSpan> trunk,arm; };
 std::vector<RegionSpan> ConnectMouthEdges(const MapDomain& map,std::vector<Contour>& joined);
 std::optional<WaterBody> JoinTributary(const HeightField& map,const WaterBody& river,
     WaterBody branch,int branchWidth,int areaLimit,TributarySource source=TributarySource::MapEdge,
-    std::string* issue=nullptr);
+    std::string* issue=nullptr,const RiverMargins* margins=nullptr);
 struct RegionalPlan;
 std::vector<PrimaryIsland> AllocateIslandSpace(const HeightField& map,const StartPlan& schedule,
     int target,int allowance,int growthRadius,std::uint32_t seed,int water,int cliffs,RegionalPlan& drawing,

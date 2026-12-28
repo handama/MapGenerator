@@ -145,9 +145,7 @@ namespace
 {
 // An interval ends at the next material or level change on this
 // guide. A change between two land levels requests a grade.
-PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersection> hits,
-    BoundarySurfaceCell start,const TerrainPlan& terrain,std::uint32_t seed,const auto& hasJunction,
-    const std::set<Point>* scheduled,std::optional<Point> shortcut)
+PathIntervals RoadSurface(const PathCurve& path,std::span<const PathIntersection> hits,BoundarySurfaceCell start)
 {
     const int size=int(path.Guide().size());
     const auto road=[](BoundarySurfaceCell p) -> PathRun {
@@ -158,6 +156,14 @@ PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersect
         if (hit.station<path.Guide().size())
             result.Set({int(hit.station),size-1},road({hit.toLevel,hit.toOwner}));
 
+    return result;
+}
+
+PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersection> hits,
+    PathIntervals result,const TerrainPlan& terrain,std::uint32_t seed,const auto& hasJunction,
+    const std::set<Point>* scheduled,std::optional<Point> shortcut,const std::set<Point>& levelJunctions)
+{
+    const int size=result.Size();
     // A water reach can have just one existing high bank. It is
     // still an upper crossing, with its other end free to move.
     const auto initial=result;
@@ -210,10 +216,17 @@ PathIntervals TraceIntervals(const PathCurve& path,std::span<const PathIntersect
         // Without permission to create relay land a preferred bridge has
         // only the existing banks. Leave an oversize dry valley at grade.
         const auto prefer=scheduled ? scheduled->contains(a.from) : shortcut==a.from || PreferBridge(interval,seed);
-        if (!NeedsElevatedSpan(path,interval) &&
-            (!straight || (!single && !path.AllowsSupport()) || !prefer)) continue;
+        const bool required=NeedsElevatedSpan(path,interval);
+        if (!required && (!straight || (!single && !path.AllowsSupport()) || !prefer)) continue;
         const CurveCut cut{int(a.station)-1,int(b.station)};
-        if (BridgeSpan::OverWater(terrain,path.Guide(),cut) && (!single || hasJunction(cut))) continue;
+        const bool wet=BridgeSpan::OverWater(terrain,path.Guide(),cut);
+        if (wet && (!single || hasJunction(cut))) continue;
+        // A preferred dry deck may raise the other road as far as its
+        // next landing. Keep the original grades on both banks when a
+        // crossing needs its low plane to stay clear of a home disk.
+        if (!required && !wet && !levelJunctions.empty() &&
+            std::ranges::any_of(path.Guide().subspan(cut.first,length+1),
+                [&](Point p){return levelJunctions.contains(p);})) continue;
         result.Set(cut,{PathRun::HighBridge,a.fromLevel});
         pending=pending.subspan(interval.size()-1);
     }
@@ -491,6 +504,14 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
         route.guide_=std::move(guide);
     }
     if (adjusted) hits=Intersections(sections_,domain,surface,terrain.Boundaries());
+    // Survey both arms on their unmodified planes. Optional decks on a
+    // different arm must not hide the low approach from this inquiry.
+    struct Approach {
+        std::span<const PathIntersection> hits;
+        PathIntervals surface;
+    };
+    std::vector<Approach> approaches;
+    std::set<Point> levelJunctions;
     std::span<const PathIntersection> remaining=hits;
     for (auto& line : sections_) {
         const auto end=std::ranges::find_if(remaining,[&](const auto& hit){return hit.section!=line.Id();});
@@ -499,6 +520,20 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
         const auto guide=line.Guide();
         const auto start=std::ranges::find_if(guide,[&](Point p){return domain.Contains(p);});
         if (start==guide.end()) throw std::logic_error("route misses the map");
+        auto& road=approaches.emplace_back(part,RoadSurface(line,part,surface(*start)));
+        if (!terrain.water.settlement.slots.empty()) for (const auto& [ids,site]:sites_) {
+            if (ids.first!=line.source_ && ids.second!=line.source_) continue;
+            const auto at=std::ranges::find(guide,site.at);
+            if (at==guide.end()) continue;
+            const int i=int(at-guide.begin());
+            const auto run=road.surface.At(i);
+            if (run.form==PathRun::Land && PlotNeedsLevelRoad(line,road.surface,i,run.level,terrain.water,rules))
+                levelJunctions.insert(site.at);
+        }
+    }
+    auto approach=approaches.begin();
+    for (auto& line : sections_) {
+        const auto guide=line.Guide();
         const auto hasJunction=[&](CurveCut cut) {
             const auto reach=guide.subspan(cut.first,cut.last-cut.first+1);
             return std::ranges::any_of(sites_,[&](const auto& contact) {
@@ -507,8 +542,9 @@ void PathGraph::PlanIntervals(const TerrainPlan& terrain,const CliffRules& rules
             });
         };
         const auto decks=highwayDecks_.find(line.source_);
-        line.intervals_=TraceIntervals(line,part,surface(*start),terrain,seed,hasJunction,
-            decks==highwayDecks_.end() ? nullptr : &decks->second,line.shortcut_);
+        line.intervals_=TraceIntervals(line,approach->hits,std::move(approach->surface),terrain,seed,hasJunction,
+            decks==highwayDecks_.end() ? nullptr : &decks->second,line.shortcut_,levelJunctions);
+        ++approach;
         if (line.AllowsSupport()) for (int side : {0,1}) if (line.Ends()[side].fixed) {
             const int station=side ? int(guide.size())-1 : 0;
             line.intervals_.Anchor({station,station},{PathRun::Land,line.EndLevel(side)});

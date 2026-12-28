@@ -2,6 +2,7 @@
 #include "ContourEdit.h"
 #include "../MapGenerator/MapGenLandformOutline.h"
 
+#include <map>
 #include <numbers>
 #include <optional>
 #include <random>
@@ -361,7 +362,7 @@ std::vector<GuideSection> SurveyBanks(const HeightField& map,const std::vector<P
 
 }
 std::vector<Contour> SectionRims(const HeightField& map,std::span<const GuideSection> sections,
-    std::uint32_t seed,bool insideOnRight)
+    std::uint32_t seed,bool insideOnRight,std::vector<RegionSpan>* margins)
 {
     // Intersect the continuous banks with grid-spaced scanlines and keep
     // only the directed perimeter. These spans carry no cells or material.
@@ -416,13 +417,23 @@ std::vector<Contour> SectionRims(const HeightField& map,std::span<const GuideSec
             else row.past=before[i].past;
         }
     }
+    if (margins) {
+        margins->clear();
+        for (std::size_t i=0;i<rows.size();++i) {
+            const auto& a=before[i];
+            const auto& b=rows[i];
+            if (b.first<a.first) margins->push_back({a.y,b.first,a.first});
+            if (b.past>a.past) margins->push_back({a.y,a.past,b.past});
+        }
+    }
     return OutlineRegionSpans(rows,insideOnRight);
 }
 namespace
 {
-std::vector<Contour> QuantizeBanks(const HeightField& map,std::span<const GuideSection> sections,std::span<const Position> walk,std::uint32_t seed)
+std::vector<Contour> QuantizeBanks(const HeightField& map,std::span<const GuideSection> sections,std::span<const Position> walk,
+    std::uint32_t seed,std::vector<RegionSpan>* margins)
 {
-    auto rims=SectionRims(map,sections,seed,false);
+    auto rims=SectionRims(map,sections,seed,false,margins);
     // Intersecting bank sections can surround a sub-tile gap. A river
     // survey owns no islands yet, so omit tiny inner loops at the source.
     // Quantising a folded bank can also leave a detached speck
@@ -437,8 +448,36 @@ std::vector<Contour> QuantizeBanks(const HeightField& map,std::span<const GuideS
     });
     return rims;
 }
+// A clamped channel still spends its full minimum width. Remove that
+// fixed part of the integral before sharing the rest across wider
+// sections. The end tangents outside the surveyed reach carry no area.
+double ReachScale(std::span<const GuideSection> sections,std::span<const Position> walk,int area,bool capped)
+{
+    std::map<int,double> lengths;
+    double measured=0.;
+    for (std::size_t i=2;i+1<walk.size();++i) {
+        const double half=Distance(walk[i],walk[i-1])*.5;
+        measured+=half*(sections[i-1].width+sections[i].width);
+        if (capped) {
+            lengths[sections[i-1].width]+=half;
+            lengths[sections[i].width]+=half;
+        }
+    }
+    if (measured<=0.) return 1.;
+    if (!capped) return area/measured;
+    double remaining=area;
+    for (auto [width,length]:lengths) {
+        if (remaining*width>=4.*measured) return remaining/measured;
+        remaining-=4.*length;
+        measured-=width*length;
+        if (remaining<=0.) return 0.;
+    }
+    return 0.;
+}
+
 WaterBody GuideFromWalk(const HeightField& map,std::vector<Position>& walk,int width,std::uint32_t seed,
-    int area=0,ValleyProfile profile=ValleyProfile::Local,std::size_t junction=0,bool toBasin=false)
+    int area=0,ValleyProfile profile=ValleyProfile::Local,std::size_t junction=0,bool toBasin=false,
+    std::vector<RegionSpan>* margins=nullptr)
 {
     WaterBody river{WaterKind::River,{},{},{},{},{}};
     if (walk.empty()) return river;
@@ -447,12 +486,13 @@ WaterBody GuideFromWalk(const HeightField& map,std::vector<Position>& walk,int w
         // The widths belong to one water budget. An S bend or a
         // tributary has more stations than its chord. Account for
         // their realised lengths before discretising either bank.
-        double measured=0.;
-        for (std::size_t i=2;i+1<walk.size();++i)
-            measured+=Distance(walk[i],walk[i-1])*.5*(sections[i-1].width+sections[i].width);
-        if (measured>0.) for (std::size_t i=0;i<walk.size();++i) {
+        // A reach in a shared, capped survey must fund its minimum
+        // width from the allocation. A density target alone lets a
+        // narrow passage widen without displacing other bank sections.
+        const double ratio=ReachScale(sections,walk,area,margins!=nullptr);
+        for (std::size_t i=0;i<walk.size();++i) {
             auto& section=sections[i];
-            const double scale=std::max(4./section.width,area/measured);
+            const double scale=std::max(4./section.width,ratio);
             section.left=walk[i]+(section.left-walk[i])*scale;
             section.right=walk[i]+(section.right-walk[i])*scale;
             section.width=int(std::lround(section.width*scale));
@@ -483,7 +523,7 @@ WaterBody GuideFromWalk(const HeightField& map,std::vector<Position>& walk,int w
             }
         }
     }
-    river.rims=QuantizeBanks(map,sections,walk,seed);
+    river.rims=QuantizeBanks(map,sections,walk,seed,margins);
     for (const auto& section : sections) {
         river.bankWidths.push_back({section.left.Cell(),section.width});
         river.bankWidths.push_back({section.right.Cell(),section.width});
@@ -578,7 +618,8 @@ WaterBody PlanSpringRiver(const HeightField& map,int width,std::uint32_t seed,Po
 }
 
 WaterBody PlanRiverReach(const HeightField& map,int width,std::uint32_t seed,Point source,Point mouth,
-    std::span<const Point> via,int area,ValleyProfile profile,RiverDestination destination)
+    std::span<const Point> via,int area,ValleyProfile profile,RiverDestination destination,
+    std::vector<RegionSpan>* margins)
 {
     const bool split=destination==RiverDestination::ThroughJunction;
     if (split && via.empty()) throw std::logic_error("missing surveyed river junction");
@@ -612,7 +653,7 @@ WaterBody PlanRiverReach(const HeightField& map,int width,std::uint32_t seed,Poi
         junction=walk.size()-1;
         walk.insert(walk.end(),lower.begin()+2,lower.end());
     }
-    auto river=GuideFromWalk(map,walk,width,seed,area,profile,junction,destination==RiverDestination::Basin);
+    auto river=GuideFromWalk(map,walk,width,seed,area,profile,junction,destination==RiverDestination::Basin,margins);
     if (destination==RiverDestination::Basin && !river.course.empty() && river.course.back()!=mouth)
         river.course.push_back(mouth);
     return river;

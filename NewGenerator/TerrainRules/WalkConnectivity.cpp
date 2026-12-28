@@ -707,8 +707,10 @@ bool WalkConnectivity::CanSurface(Point at,const Contact& cell) const
 {
     if (!allowBackAccess_ || !cell.ordinary) return false;
     const auto i=graph_->Index(at);
-    return !fixed_.keyFrames[i] && (fixed_.clearLandings.empty() || !fixed_.clearLandings[i]) &&
-        (fixed_.overhead.empty() || !fixed_.overhead[i]);
+    // A flat landing reserves its height and approach. Ordinary ground
+    // there can still carry the dry walking surface, after paths have
+    // claimed their frames. Never change a fixed tread or a bridge deck.
+    return !fixed_.keyFrames[i] && (fixed_.overhead.empty() || !fixed_.overhead[i]);
 }
 
 std::optional<Point> WalkConnectivity::Shadow(Point at,const Contact& cell) const

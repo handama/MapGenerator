@@ -29,6 +29,22 @@ LocalWalkGraph Walking(const TerrainPlan& terrain,const RampPlan& plan,std::span
     return walk;
 }
 
+// A raised deck can still be crossed on the lower floor. The parts
+// shaded by the actual heads cannot be cleared by changing a tile
+// under the overlay, just as in the final walking graph.
+void BridgeObstructions(const MapDomain& map,const CliffRules& rules,const FixedSpace& space,
+    const LocalWalkGraph& walk,std::vector<Point>& cells)
+{
+    for (auto p:space.body) if (!space.overlays.contains(p) && map.Contains(p)) cells.push_back(p);
+    if (!rules.CliffBacks().enabled) return;
+    for (auto [p,deck]:space.overhead.Cells()) if (map.Contains(p)) {
+        const auto floor=walk.Level(walk.Index(p));
+        if (floor<deck && CliffShadow(p,floor,true,[&](Point q) {
+            return map.Contains(q) ? space.tops.Plane(q).value_or(MapDomain::Outside) : MapDomain::Outside;
+        })) cells.push_back(p);
+    }
+}
+
 int Radius(Point a,Point b) { return std::max(std::abs(a.x-b.x),std::abs(a.y-b.y)); }
 Point Times(Point u,int n) { return {u.x*n,u.y*n}; }
 
@@ -989,7 +1005,12 @@ PathGraph::WoodSurvey PathGraph::SurveyWood(const TerrainPlan& terrain,const std
         const auto owner=surface(p).waterOwner;
         if (!owner) return false;
         if (Covers(lakes[owner-1],p)) return joinInland;
-        return sea(p) ? joinIslands : !terrain.water.regions[owner-1].bankWidths.empty();
+        // A river can separate two mainland components even when its
+        // directed banks carry no width samples for shoreline styling.
+        // Use its actual reach for the same wooden crossing survey.
+        const auto& reach=terrain.water.regions[owner-1];
+        if (sea(p)) return joinIslands;
+        return (joinInland && reach.kind==WaterKind::River) || !reach.bankWidths.empty();
     };
     result.joinIslands=joinIslands;
     if (joinIslands && !directory.empty()) {
@@ -1157,8 +1178,8 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
         map.symmetry.transform==MapSymmetry::Transform::Center && !water.sharedEdges.empty() &&
         std::ranges::any_of(water.regions,[](const auto& body){ return body.openMouths.size()==2; });
     const bool branches=water.primary.empty() && Connectivity::Main(water.settlement.connectivity) &&
-        map.symmetry.Enabled() &&
-        std::ranges::any_of(water.regions,[](const auto& body){ return body.openMouths.size()>2; });
+        (water.approaches.size()>1 ||
+         std::ranges::any_of(water.regions,[](const auto& body){ return body.openMouths.size()>2; }));
     if (!inland && !branches && !water.settlement.JoinsIslands()) return;
     const auto surface=[&](Point p){ return ReadBoundaryCell(map,terrain.wet,p); };
     // Preserve the pre-ramp survey even if one required group cannot
@@ -1177,9 +1198,9 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
         for (int i=-2;i<=span.Length()+2;++i) for (int lane=-1;lane<=1;++lane)
             reserve[map.Index(span.At(i,lane))]=true;
     };
-    // A fork can leave two open mouths on different, reflected banks.
-    // A ramp clearing just one of them destroys the whole crossing group.
-    // Protect only the deck rows joining still separate mainland regions.
+    // Multiple approaches can depend on the same shelf, whether the
+    // mouths belong to a fork or separate channels. Preserve a spanning
+    // set of the actual deck rows and their access to the main floor.
     if (branches && projected.banks.land.size()>1) {
         const auto& land=projected.banks.land;
         std::vector<int> component(land.size()+1);
@@ -1195,7 +1216,8 @@ void PathGraph::ReserveBankSeats(const TerrainPlan& terrain,const PathBridges& b
             return true;
         };
         for (const auto& prior : bridges.spans) if (prior.span.exitSide<0) join(component,prior.span);
-        const PassageOrder order(map.symmetry,projected.rims,{});
+        PassageOrder order(map.symmetry,projected.rims,{});
+        order.BindGroundCrossings(bridges);
         const auto groups=projected.Groups(terrain,bridges,rules,order);
         reserve.resize(std::size_t(map.Extent())*map.Extent());
         std::vector<const BridgeSpan*> kept;
@@ -1346,8 +1368,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
     // A deck is a new connection, but its native supports also consume
     // ground. Include existing supports before pricing any alternatives.
     const auto foundations=[&](const FixedSpace& space,std::vector<Point>& cells) {
-        for (auto p : space.body)
-            if (!space.overlays.contains(p) && map.Contains(p)) cells.push_back(p);
+        BridgeObstructions(map,rules,space,terrainWalk,cells);
     };
     std::vector<Point> existing;
     for (const auto& [id,space] : map.fixtures.Items())
@@ -1359,7 +1380,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
         const auto& span=site.bridge.span;
         for (const auto& port : span.Passage().ports)
             site.blocked+=!room.Straight(At(port.seam,span.first));
-        site.crowded=span.CrowdsApproachView(map,map.fixtures.All().room);
+        site.crowded=span.CrowdsApproachView(map,map.fixtures.All().room) || span.CrowdsBankTurn(map,surface);
     }
     std::ranges::sort(candidates,{},[&](const Site& site){
         const auto& span=site.bridge.span;
@@ -1415,6 +1436,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
     };
     std::vector<bool> placed(candidates.size());
     PassageOrder order(map.symmetry,rims,ramps.ramps);
+    order.BindGroundCrossings(bridges);
     // The shallow decks were attached before the wood survey. They
     // divide the very same bank intervals, including the unbounded end
     // intervals of a mirrored pair of open rivers. Use the actual bound
@@ -1444,6 +1466,13 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
     for (const auto& shallow : waterBridges)
         served.insert(surface(shallow.origin+shallow.shape->Offset(0,1)).waterOwner);
     const auto groups=projected.Groups(terrain,bridges,rules,order,&regions,&baseline);
+    // The square frame can cut a symmetric outer district below the
+    // mainland area threshold in just some sectors. A whole group is
+    // needed if it serves a mandatory pair. A smaller counterpart
+    // still has to connect two distinct live banks.
+    const auto neededGroup=[&](const auto& group) {
+        return std::ranges::any_of(group,[&](auto i){return needed(candidates[i].bridge.span);});
+    };
     std::vector<std::size_t> pending(groups.size());
     std::iota(pending.begin(),pending.end(),0);
     const auto opensReach=[&](const PathBridge& bridge) {
@@ -1489,6 +1518,32 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
             }
         return shortfall;
     };
+    // On a reach with a constrained shoulder, the cheapest first
+    // crossing can leave only a second site which seals a socket.
+    // Measure usable parallel frontage before committing either span.
+    using Reach=std::tuple<std::size_t,std::size_t,bool>;
+    const auto reachOf=[](const PathBridge& b) {
+        return Reach{b.banks.front().contour,b.banks.back().contour,b.span.AlongX()};
+    };
+    const auto laneOf=[](const BridgeSpan& s) {return s.AlongX() ? s.first.y : s.first.x;};
+    std::map<Reach,BankApproach::Frontage> usable;
+    if (remaining[0]>1) {
+        std::map<Reach,std::set<int>> clear;
+        for (const auto& site:candidates) if (site.crowded && !site.crossesSea && !site.bridge.span.elevated)
+            clear.try_emplace(reachOf(site.bridge));
+        for (const auto& site:candidates) if (!site.crowded && !site.crossesSea && !site.bridge.span.elevated) {
+            const auto& b=site.bridge;
+            auto found=clear.find(reachOf(b));
+            if (found!=clear.end() && !map.fixtures.All().PlacementConflict(map,b.Declaration(rules,map,surface)))
+                found->second.insert(laneOf(b.span));
+        }
+        // A lone axis squeezed between two shoulders cannot slide
+        // when a neighbouring reach claims a landing. Measure only
+        // axes with both lateral moves for this ranking preference.
+        for (const auto& [key,lanes]:clear) for (int lane:lanes)
+            if (lanes.contains(lane-1) && lanes.contains(lane+1))
+                usable[key].Include(lane);
+    }
     // Price each optional passage once, before adding any neighbouring
     // fixtures. The selected seats still have to fit at confirmation.
     std::vector<bool> highwayBanks(candidates.size());
@@ -1509,7 +1564,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
         // high bridges retain their slots and their separate quotas.
         struct Choice {
             int category;
-            bool flush,unserved;
+            bool crowded,divides,flush,unserved;
             int shortfall;
             PassageCost::Saving cost;
             std::size_t index;
@@ -1534,8 +1589,17 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
                 return crowdedTurn(candidates[i].bridge.span);
             }));
             const bool complete=std::ranges::all_of(group,[&](auto i){return highwayBanks[i];});
-            channel.push_back({needed(candidates[group.front()].bridge.span) ? 0 : fresh ? 1 : 2,
-                shortfall==CliffPortApproach,!complete,shortfall,cost.rank,*it});
+            // Repricing after an accepted crossing must preserve the
+            // earlier socket survey. A short deck can shadow an entire
+            // turning lane of an already committed upper approach.
+            const bool crowded=std::ranges::any_of(group,[&](auto i){return candidates[i].crowded;});
+            const bool divides=fresh && remaining[0]>int(group.size()) && std::ranges::any_of(group,[&](auto i) {
+                const auto& b=candidates[i].bridge;
+                const auto found=usable.find(reachOf(b));
+                return found!=usable.end() && found->second.Divides(laneOf(b.span));
+            });
+            channel.push_back({neededGroup(group) ? 0 : fresh ? 1 : 2,
+                crowded,divides,shortfall==CliffPortApproach,!complete,shortfall,cost.rank,*it});
         }
         std::ranges::sort(channel);
         auto next=channel.begin();
@@ -1548,7 +1612,7 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
         const auto& group=groups[*it];
         if (std::ranges::any_of(group,[&](auto i){return placed[i];})) continue;
         const auto& first=candidates[group.front()].bridge.span;
-        const bool required=needed(first);
+        const bool required=neededGroup(group);
         // A fractional last orbit is one planning decision. Rounding
         // every orbit down used to rule out all optional crossings on
         // small maps, even at full connectivity. Round to the nearest
@@ -1561,7 +1625,11 @@ void PathGraph::PlanWoodBridges(TerrainPlan& terrain,const RampPlan& ramps,std::
             auto& site=candidates[i];
             const auto& b=site.bridge;
             const auto& s=b.span;
-            if (required!=needed(s) || (!required && ((site.crossesSea && !alternatives) || !allowsShortcut(b)))) break;
+            if (required) {
+                const auto a=regions.label[map.Index(s.At(-1))];
+                const auto z=regions.label[map.Index(s.At(s.Length()+1))];
+                if (!a || !z || a==z) break;
+            } else if ((site.crossesSea && !alternatives) || !allowsShortcut(b)) break;
             if (required) projected.Record(s.first,s.last,s.level,"connects");
             // A four-neighbour detour can look long on staggered banks.
             // Compare both complete axes, including a bend in the river.
@@ -1835,9 +1903,10 @@ void PathGraph::PlanTrails(TerrainPlan& terrain,RampPlan& ramps,std::span<const 
         const auto& ramp=ramps.ramps[index];
         if (ramp.pathNode) { record(index,{},"bound"); continue; }
         TrailGradeSpace room;
-        // Match structural access across the family, leaving the native
-        // road free to cross another pair of rows on this same tread.
-        room.preserveRampAccess=map.symmetry.Enabled();
+        // A turning ramp can touch separate low floors on adjacent
+        // sides, including on an asymmetric map. The trail may use a
+        // different row, but the structural descent must still work.
+        room.preserveRampAccess=true;
         room.bankHeight=[&](Point p) {
             const auto z=map.Level(p+ramp.origin);
             return z==MapDomain::Outside ? z : z-ramp.datum;

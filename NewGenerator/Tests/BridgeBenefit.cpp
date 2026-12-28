@@ -44,6 +44,59 @@ static void CheckBankSocketRoom()
     }
 }
 
+// On the same axis compare a transverse release to a longitudinal
+// slide past each dry end. Exercise both sides of both return sockets.
+static void CheckReturnShifts()
+{
+    int moves=0,shoulders=0,decks=0;
+    HeightField map(100,100);
+    for (bool along:{true,false}) for (int length:{10,18,26}) {
+        const Point start{88,88};
+        const auto to=[&](int row,int side){return start+(along ? Point{row,side} : Point{side,row});};
+        const auto end=to(length,0);
+        const auto bank=BankSocketRoom::Project({start,end,1,2,length});
+        for (int face:{-1,1}) for (int sign:{-1,1}) {
+            const int row=face<0 ? 0 : length;
+            constexpr int w=BankSocketRoom::Room;
+            for (int separation=1;separation<=w;++separation) for (int distance:{1,w,w+3,2*w+2}) {
+                const auto before=to(row,sign*separation);
+                const auto slides=to(row+face*distance,sign*separation);
+                const auto releases=to(row+face*distance,sign*(w+1));
+                const auto cuts=to(row+face*distance,-sign*(w+1));
+                if (!bank.CrowdsReturn(before,slides) || bank.CrowdsReturn(before,releases) ||
+                    !bank.CrowdsReturn(before,cuts) || bank.CrowdsReturn(releases,cuts))
+                    throw std::logic_error("lost the incidence of a bank return");
+                moves+=4;
+            }
+            for (int gap:{2,3,4}) for (int height:{0,4}) for (bool wet:{true,false}) {
+                const auto target=to(row+face,gap*sign);
+                BridgeSpan span{start,end,height,false,false};
+                const auto ground=[&](Point p) {
+                    if (p!=target) return BoundarySurfaceCell{height,0};
+                    return BoundarySurfaceCell{wet ? height : height+4,wet ? 1 : 0};
+                };
+                if (span.CrowdsBankTurn(map,ground)!=(gap<=CliffPortApproach))
+                    throw std::logic_error("wrong shoulder on a ground approach");
+                span.elevated=true;
+                if (span.CrowdsBankTurn(map,ground)) throw std::logic_error("ground shoulder on a high deck");
+                shoulders+=2;
+            }
+            for (int facing=0;facing<4;++facing) for (int gap:{0,1,2,3}) {
+                FixedSpace joint,structure;
+                const CliffPort port{to(row,sign),facing,1};
+                const auto mate=Across(port).cell;
+                joint.portSpace[port].insert(mate);
+                const auto cell=mate+to(face,gap*sign)-start;
+                structure.overhead.Add(4,{cell});
+                if (structure.BesideLanding(joint)!=(gap<=1))
+                    throw std::logic_error("deck shoulder measured from wrong socket");
+                ++decks;
+            }
+        }
+    }
+    std::cout<<"PASS return shifts "<<moves<<", bank shoulders "<<shoulders<<", deck mouths "<<decks<<'\n';
+}
+
 static void CheckSingleConnectorBound()
 {
     // Enumerate all ordinary graphs, shared candidate sets and requests
@@ -846,6 +899,7 @@ int main()
 try
 {
     CheckBankSocketRoom();
+    CheckReturnShifts();
     CheckBridgeRows();
     CheckTeamRelayLinks();
     CheckJointPassageOrder();

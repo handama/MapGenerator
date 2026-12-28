@@ -168,6 +168,55 @@ std::vector<std::size_t> Partition(const MapDomain& domain,std::vector<Point> qu
     }
     return labels;
 }
+
+template<class Before,class After>
+bool KeepsContacts(const MapDomain& domain,const std::set<Point>& contacts,Before before,After after,
+    std::span<const Point> footprint,std::size_t minimumArea,std::span<const Point> landings)
+{
+    if (contacts.size()<2) return true;
+    const std::vector<Point> points(contacts.begin(),contacts.end());
+    const auto now=Partition(domain,points,after,footprint,minimumArea,landings);
+    const auto none=points.size();
+    const auto first=std::ranges::find_if(now,[&](auto id) { return id!=none; });
+    if (first==now.end() || std::ranges::all_of(now,[&](auto id) { return id==none || id==*first; })) return true;
+
+    // Separate old components need not be joined. Compare the
+    // entire edit at once, including simultaneous gains and losses.
+    const auto old=Partition(domain,points,before,footprint,1);
+    std::vector<std::size_t> remaining(points.size(),none);
+    for (std::size_t i=0; i<points.size(); ++i) if (now[i]!=none) {
+        auto& to=remaining[old[i]];
+        if (to!=none && to!=now[i]) return false;
+        to=now[i];
+    }
+    return true;
+}
+}
+
+// Only the neighbours of the lost cells can be separated by this
+// footprint. Compare their components with and without the new frames
+// so an earlier division of a floor does not veto an unrelated seat.
+bool RetainsFloorLinks(const MapDomain& domain,std::span<const int> labels,
+    const std::vector<bool>& occupied,const std::set<Point>& frames,std::size_t minimumArea)
+{
+    const auto floor=[&](Point p) {
+        if (!domain.Contains(p)) return -1;
+        const auto i=domain.Index(p);
+        return occupied[i] ? -1 : labels[i];
+    };
+    std::map<int,std::set<Point>> frontier;
+    for (auto p:frames) {
+        const int id=floor(p);
+        if (id<0) continue;
+        for (auto d:Direction) if (floor(p+d)==id && !frames.contains(p+d))
+            frontier[id].insert(p+d);
+    }
+    for (const auto& [id,contacts]:frontier) {
+        const auto before=[&](Point p){return floor(p)==id;};
+        const auto after=[&](Point p){return before(p) && !frames.contains(p);};
+        if (!KeepsContacts(domain,contacts,before,after,{},minimumArea,{})) return false;
+    }
+    return true;
 }
 
 std::vector<bool> MainFloorCuts(const MapDomain& domain,std::span<const int> labels,
@@ -257,22 +306,7 @@ bool RetainsMainInteriors(const MapDomain& domain,const std::set<Point>& sweep,
             std::set<Point> contacts;
             for (Point p : lost[side]) for (Point d : Direction)
                 if (!lost[side].contains(p+d) && before(p+d)) contacts.insert(p+d);
-            if (contacts.size()<2) continue;
-            const std::vector<Point> points(contacts.begin(),contacts.end());
-            const auto now=Partition(domain,points,after,footprint,minimumArea,landings);
-            const auto none=points.size();
-            const auto first=std::ranges::find_if(now,[&](auto id) { return id!=none; });
-            if (first==now.end() || std::ranges::all_of(now,[&](auto id) { return id==none || id==*first; })) continue;
-
-            // Separate old components need not be joined. Compare the
-            // entire edit at once, including simultaneous gains and losses.
-            const auto old=Partition(domain,points,before,footprint,1);
-            std::vector<std::size_t> remaining(points.size(),none);
-            for (std::size_t i=0; i<points.size(); ++i) if (now[i]!=none) {
-                auto& to=remaining[old[i]];
-                if (to!=none && to!=now[i]) return false;
-                to=now[i];
-            }
+            if (!KeepsContacts(domain,contacts,before,after,footprint,minimumArea,landings)) return false;
         }
         return true;
     };

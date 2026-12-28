@@ -5,6 +5,7 @@
 #include "TerrainRules/BoundaryRules.h"
 #include "TerrainRules/WalkConnectivity.h"
 
+#include <set>
 #include <span>
 
 namespace NewGenerator
@@ -55,6 +56,7 @@ struct TerrainDraft {
     // Sparse landmarks of the confirmed arrangement. They carry no
     // material, elevation or occupied footprint.
     std::vector<Point> faceWitnesses{};
+    std::set<Point> frameDivisions{};
     std::vector<WalkWindow> walkWindows{};
     // Low bridge lanes replace the floor. The bank cannot use a
     // sideways step across the deck, even at a dry landing.
@@ -175,6 +177,7 @@ struct PassageWitness {
     std::size_t windowSerial=0;
     std::uint64_t candidateHash=0;
     long long passageId=-1, firstOriginId=-1, lastOriginId=-1;
+    bool BordersCut(Point cell) const;
     bool operator==(const PassageWitness& other) const;
 };
 

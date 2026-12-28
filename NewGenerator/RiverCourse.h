@@ -17,7 +17,7 @@ struct GuidePosition {
 };
 struct GuideSection { GuidePosition left,right; int width; };
 std::vector<Contour> SectionRims(const HeightField& map,std::span<const GuideSection> sections,
-    std::uint32_t seed,bool insideOnRight);
+    std::uint32_t seed,bool insideOnRight,std::vector<RegionSpan>* margins=nullptr);
 enum class ValleyProfile { Local, Outlet, Reversible, Headwater, Estuary, CentralPool, UpperPool };
 // The endpoints are outside the frame. Resample by arc length before
 // measuring the banks so a bend does not absorb an extra water quota.
@@ -28,7 +28,7 @@ enum class RiverDestination { Boundary, Basin, ThroughJunction };
 // The same longitudinal walk and bank survey serve either origin.
 WaterBody PlanRiverReach(const HeightField& map,int width,std::uint32_t seed,Point source,Point mouth,
     std::span<const Point> via={},int area=0,ValleyProfile profile=ValleyProfile::Local,
-    RiverDestination destination=RiverDestination::Boundary);
+    RiverDestination destination=RiverDestination::Boundary,std::vector<RegionSpan>* margins=nullptr);
 double SpringBend(double length,int width);
 WaterBody PlanSpringRiver(const HeightField& map,int width,std::uint32_t seed,Point source,Point mouth);
 WaterBody PlanWindingRiver(const HeightField& boundary,int width,int water,bool surveyLongBend,

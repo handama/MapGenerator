@@ -903,11 +903,20 @@ std::vector<RimEdge> JoinGuideEnds(const std::set<Point>& entries,const std::set
         [](auto&,RimEdge){},nullptr,nullptr,exits.size()==1 ? &*exits.begin() : nullptr,0,movable,{},nullptr,maximumLength);
 }
 
-static bool OnMapPerimeter(const MapDomain& domain,Point vertex)
+bool OnMapPerimeter(const MapDomain& domain,Point vertex)
 {
     for (const auto d : {Point{0,0},Point{-1,0},Point{0,-1},Point{-1,-1}})
         if (!domain.Contains(vertex+d)) return true;
     return false;
+}
+
+// The far end may belong to a later window of the same curve.
+// It is absent from the frame owners until its pieces are placed.
+// A whole-span slide has no retained end: its order is checked by
+// the signed perimeter closures in SweptArcSides.
+bool RetainedArc::Touches(Point vertex) const
+{
+    return std::ranges::any_of(edges,[&](RimEdge e){return e.Start()==vertex || e.End()==vertex;});
 }
 
 bool RetainedArc::Separates(const MapDomain& domain,std::span<const RimEdge> guide) const
@@ -967,6 +976,16 @@ static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const Rim
     if (guide.empty()) return {};
     const auto start=guide.front().Start(), finish=guide.back().End();
     const auto perimeter=[&](Point vertex) { return OnMapPerimeter(domain,vertex); };
+    // A guide passing around a corner owns one opening on each
+    // incident side. Sliding both ends onto just one of those sides
+    // would give the entire corner to the opposite face.
+    const auto sideOfFrame=[&](Point v) {
+        const int u=v.x-v.y,w=v.x+v.y-1-domain.Extent();
+        return std::abs(u)*domain.Height()>std::abs(w)*domain.Width() ?
+            (u>0 ? 1 : 3) : (w>0 ? 2 : 0);
+    };
+    const bool cornerArc=art && perimeter(start) && perimeter(finish) &&
+        sideOfFrame(start)!=sideOfFrame(finish);
     // A movable end follows the visible terminal image, in any
     // orientation. Retained and interior joints stay exact.
     const auto terminals=[&](Point source,bool first) {
@@ -988,7 +1007,8 @@ static std::vector<RimEdge> TraceArc(const MapDomain& domain,std::span<const Rim
         for (const auto at : art->edgeFrames[side])
             for (const auto d : {Point{},Point{1,0},Point{0,1},Point{1,1}}) {
                 const auto v=at+d;
-                if (perimeter(v) && !retained.contains(v)) contacts.insert(v);
+                if (perimeter(v) && !retained.contains(v) &&
+                    (!cornerArc || sideOfFrame(v)==sideOfFrame(source))) contacts.insert(v);
             }
         // A clipped two-sided tile can touch the rim at an internal
         // bend. Trace its entire visible seam before taking an exit.
@@ -1189,6 +1209,46 @@ bool ProjectedArc::PreservesRetainedTurns(std::span<const RimEdge> source,
     });
 }
 
+// Flood only the incident face cut off by physical pockets. Reaching
+// the edge of this footprint is a possible escape. A local rejection
+// needs a fully enclosed component and another contact outside it.
+static bool PocketCutsFace(std::span<const RimEdge> edges,int side,const std::set<Point>& pockets,
+    const auto& inside)
+{
+    const auto outsideTurn=[&](RimEdge e) {return side==BoundaryProfile::LeftLayer ? e.Low() : e.high;};
+    std::vector<Point> cells;
+    if (pockets.empty()) return false;
+    std::set<Point> incident;
+    std::set<RimEdge> walls;
+    for (auto e:edges) {
+        if (!pockets.contains(outsideTurn(e))) incident.insert(outsideTurn(e));
+        walls.insert(e);
+        walls.insert({e.Low(),e.outward^2});
+    }
+    std::set<Point> exterior;
+    for (auto p:incident) {
+        if (!inside(p) || !std::ranges::any_of(Direction,[&](Point d){return pockets.contains(p+d);}) ||
+            exterior.contains(p)) continue;
+        std::set<Point> seen{p};
+        cells.assign(1,p);
+        bool open=false;
+        std::size_t contacts=0;
+        for (std::size_t i=0;i<cells.size() && !open;++i) {
+            const auto at=cells[i];
+            if (incident.contains(at)) ++contacts;
+            for (int d=0;d<4;++d) {
+                const auto q=at+Direction[d];
+                if (walls.contains({at,d}) || pockets.contains(q)) continue;
+                if (!inside(q) || exterior.contains(q)) {open=true;break;}
+                if (seen.insert(q).second) cells.push_back(q);
+            }
+        }
+        if (!open && contacts<incident.size()) return true;
+        if (open) exterior.insert(cells.begin(),cells.end());
+    }
+    return false;
+}
+
 // A ring of native contacts can bound a face that the centre line
 // never enters. At fill time that ring owns its interior. If it faces
 // the connected layer but all its frames are across the physical arc,
@@ -1224,13 +1284,13 @@ static bool SealsSeparateFace(const MapDomain& domain,const TerrainDraft& fixed,
     const auto inside=[&](Point p) {
         return p.x>lo.x && p.x<hi.x && p.y>lo.y && p.y<hi.y && domain.Contains(p);
     };
-    const auto faces=[&](const BoundaryFrameClaim& f,Point p,int d) {
+    const auto faces=[&](const BoundaryFrameClaim& f,Point p,int d,int layer) {
         return f.frame && f.shape && f.contour==id &&
-            profile.ContactSide(*f.shape,*f.frame,p-f.frame->offset,p+Direction[d],d)==side;
+            profile.ContactSide(*f.shape,*f.frame,p-f.frame->offset,p+Direction[d],d)==layer;
     };
     std::map<Point,Point> components;
     std::vector<Point> cells;
-    const auto sealed=[&](Point start) {
+    const auto sealed=[&](Point start,int layer) {
         cells.assign(1,start);
         components.emplace(start,start);
         for (std::size_t i=0;i<cells.size();++i) {
@@ -1243,7 +1303,7 @@ static bool SealsSeparateFace(const MapDomain& domain,const TerrainDraft& fixed,
                 if (!domain.Contains(q)) return false;
                 const auto peer=frameAt(q);
                 if (peer.frame) {
-                    if (!faces(peer,q,d^2)) return false;
+                    if (!faces(peer,q,d^2,layer)) return false;
                 } else {
                     if (!inside(q)) return false;
                     const auto [it,fresh]=components.emplace(q,start);
@@ -1252,6 +1312,7 @@ static bool SealsSeparateFace(const MapDomain& domain,const TerrainDraft& fixed,
                 }
             }
         }
+        if (layer!=side) return true;
         // No trace may intervene between the starting frame and any
         // other frame of this pocket. Otherwise their sides can differ.
         const auto contains=[&](Point p) {
@@ -1266,11 +1327,27 @@ static bool SealsSeparateFace(const MapDomain& domain,const TerrainDraft& fixed,
         const auto frame=frameAt(outside);
         for (int d=0;d<4;++d) {
             const auto p=outside+Direction[d];
-            if (inside(p) && !components.contains(p) && !frameAt(p).frame && faces(frame,outside,d) && sealed(p))
+            if (inside(p) && !components.contains(p) && !frameAt(p).frame && faces(frame,outside,d,side) && sealed(p,side))
                 return true;
         }
     }
-    return false;
+    // An enclosed native face overrides the side of the projected
+    // trace on its own cells. An opposite pocket can close the last
+    // narrow outlet *between* the trace and the pocket, even when
+    // neither one separates the connected layer by itself.
+    components.clear();
+    std::set<Point> pockets;
+    for (auto e:edges) {
+        const auto p=outsideTurn(e);
+        const auto frame=frameAt(p);
+        for (int d=0;d<4;++d) {
+            const auto q=p+Direction[d];
+            if (inside(q) && !components.contains(q) && !frameAt(q).frame &&
+                faces(frame,p,d,side^1) && sealed(q,side^1))
+                pockets.insert(cells.begin(),cells.end());
+        }
+    }
+    return PocketCutsFace(edges,side,pockets,inside);
 }
 
 std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const TerrainDraft& fixed,
@@ -1349,6 +1426,18 @@ std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const Terra
         &searchCapped);
     if (edges.empty()) return reject(searchCapped ? "native edge trace search capped before a passage was found"
         : "no continuous native edge trace");
+    // A clipped mouth may be reduced to the two faces of a
+    // single cell. A frame on the opposite plane cannot be the sole
+    // remaining support of that side.
+    if (!incoming.edgeFrames[0].empty() && !incoming.edgeFrames[1].empty()) {
+        for (int side : {BoundaryProfile::LeftLayer,BoundaryProfile::RightLayer}) {
+            const auto cell=[&](RimEdge e) { return side==BoundaryProfile::LeftLayer ? e.Low() : e.high; };
+            const auto p=cell(edges.front());
+            const auto here=frameAt(p);
+            if (here.frame && here.side!=side && std::ranges::all_of(edges,[&](RimEdge e){return cell(e)==p;}))
+                return reject("clipped arc left no support on one side");
+        }
+    }
     if (SealsSeparateFace(domain,fixed,profile,id,edges,retained,contacts,frameAt))
         return reject("native contacts isolated a connected face");
     // Compare the reduced crossing word of the two directed arcs.
@@ -1393,7 +1482,14 @@ std::optional<ProjectedArc> ProjectNativeArc(const MapDomain& domain,const Terra
                 peer.settled->closed && arc.back()==prev)) return reject("new diagonal contact with a settled bend");
         }
     }
+    if (!fixed.frameDivisions.empty()) for (auto e:original) {
+        const auto v=e.Start();
+        if (fixed.frameDivisions.contains(v) && v!=original.front().Start() &&
+            std::ranges::none_of(edges,[&](RimEdge next){return next.Start()==v;}))
+            return reject("arc would merge enclosing faces at the frame");
+    }
     const auto occupiedEnd=[&](Point vertex) {
+        if (!contour.closed && retained.Touches(vertex)) return true;
         for (const auto d : {Point{},Point{-1,0},Point{0,-1},Point{-1,-1}}) {
             const auto p=vertex+d;
             if (!domain.Contains(p)) continue;
@@ -1485,6 +1581,7 @@ std::vector<int> FillBoundaryValues(const MapDomain& domain,std::span<const Cont
         }
     }
     std::vector<bool> visited(size);
+    std::vector<int> contact;
     std::vector<Point> component;
     for (int y=0; y<domain.Extent(); ++y) for (int x=0; x<domain.Extent(); ++x) {
         const Point start{x,y};
@@ -1510,6 +1607,23 @@ std::vector<int> FillBoundaryValues(const MapDomain& domain,std::span<const Cont
                 visited[nextIndex]=true;
                 component.push_back(next);
             }
+        }
+        // The perimeter of a closed native face can isolate a strip of
+        // its own frames against the physical map edge. There is no
+        // unpaved cell to carry a side constraint there. Use the actual
+        // frame side only for a wholly occupied, unlabelled component,
+        // never to seed adjacent ground or override a directed edge.
+        if (label<0 && !nativeRegions.empty()) {
+            if (contact.empty()) {
+                contact.assign(size,-1);
+                for (const auto& region:nativeRegions)
+                    for (const auto& [at,side]:region.frameSides)
+                        contact[domain.Index(at)]=fills[region.contour][side].*value;
+            }
+            const int sideValue=contact[index];
+            if (sideValue>=0 && std::ranges::all_of(component,[&](Point p) {
+                return contact[domain.Index(p)]==sideValue;
+            })) label=sideValue;
         }
         for (const auto at : component) values[domain.Index(at)]=label<0 ? defaultValue : label;
     }
@@ -1563,6 +1677,7 @@ std::vector<NativeRegionBoundary> TraceNativeRegionBoundaries(const MapDomain& d
                 }
                 region.contour=id;
                 region.side=*side;
+                region.frameSides.emplace_back(near,profile.FrameSide(*face.frame));
                 boundary.push_back(*side==BoundaryProfile::RightLayer ? RimEdge{at,direction} : RimEdge{near,direction^2});
             }
         }

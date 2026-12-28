@@ -980,3 +980,12 @@ python -X utf8 -B NewGenerator/Tests/VerifyLocalPavingWindows.py --records $reco
 ```
 
 每个原始窗口产生三个可绕行变体和两个封口反例。`variants.tsv` 中的 `pass` 表示验收是否符合预期。封口必须在第一条完整链被拒时留下 `port_barrier=retained`，不能用尽预算。只做小图连通性检查时可运行 `VerifyLocalStructures.py --out Release/LocalStructures`，查看 `topology.tsv` 中的 `retained` 行。整图对照脚本 `MeasurePavingMaps.py` 的用法和适用范围见[配对计时](../docs/局部结构求解回归.md#标准生成的配对计时)。
+
+### 可玩边缘与落脚面回归
+
+在 MapGenerator 目录使用最新 Win32 Release 对象运行以下局部模型。覆盖完整水面核心、河间高台、边缘高地、坡口投影和桥头落脚面的所有车道。模型与负对照见[局部结构求解回归](../docs/局部结构求解回归.md#河谷闭合面落脚平面和边缘投影)。
+
+```powershell
+python -B NewGenerator/Tests/VerifyAccessPriority.py --out Release/AccessPriority
+python -B NewGenerator/Tests/VerifyLandingSurveys.py --out Release/LandingSurveys
+```

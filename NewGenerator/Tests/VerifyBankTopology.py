@@ -15,6 +15,9 @@ if __name__ == '__main__':
     source = (src / 'Tests/BankTopologyCases.cpp').read_text(encoding='utf-8')
     test = instrumented_cli(args.out, cli, 'Main.cpp', source)
     subprocess.run([test], check=True)
-    inlets = (src / 'Tests/LandingInletCases.cpp').read_text(encoding='utf-8')
-    test = instrumented_cli(args.out/'inlets', cli, 'Main.cpp', inlets, replacements={Path('BankLinks.cpp'): ''})
-    subprocess.run([test], check=True)
+    for unit, folder in [('LandingInlet', 'inlets'), ('CrossingForest', 'forests'),
+                         ('BankTrip', 'trips'), ('RiverBudget', 'river-budget')]:
+        case = (src / 'Tests' / f'{unit}Cases.cpp').read_text(encoding='utf-8-sig')
+        implementation = 'RiverCourse.cpp' if unit == 'RiverBudget' else 'BankLinks.cpp'
+        test = instrumented_cli(args.out / folder, cli, 'Main.cpp', case, replacements={Path(implementation): ''})
+        subprocess.run([test], check=True)

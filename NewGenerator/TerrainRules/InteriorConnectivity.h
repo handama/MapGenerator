@@ -45,6 +45,12 @@ private:
 std::vector<bool> MainFloorCuts(const MapDomain& domain,std::span<const int> labels,
     std::span<const int> sizes,int minimumArea);
 
+// A projected grade may fit its two landings while its wings cut
+// through a different passage. Test the complete set of new frames
+// against the existing dry components, without selecting a route.
+bool RetainsFloorLinks(const MapDomain& domain,std::span<const int> labels,
+    const std::vector<bool>& occupied,const std::set<Point>& frames,std::size_t minimumArea);
+
 // Compare surviving interior components at both cell and vertex
 // centres. A cross fits a broad floor, a 2x2 square also sees an
 // even-width opening. Neither test prescribes a point or a path.

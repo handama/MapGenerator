@@ -1513,7 +1513,43 @@ void CheckInteriorTouch(bool shore)
         "moved two independent rims");
 }
 
-void CheckOpenDrop(const CliffRules& rules,int direction,int width,bool nested)
+void CheckDividerClearance(const CliffRules& rules,int direction,int width)
+{
+    HeightField map(200,200);
+    const auto original=CrossMapRiver(map,direction,width);
+    auto clear=original;
+    PlanWaterfalls(map,clear,rules,100,2);
+    Require(clear.junctions.size()==2,"expected a divided river");
+    const auto delta=Direction[direction];
+    const auto along=[&](Point p) { return p.x*delta.x+p.y*delta.y; };
+    const auto& a=clear.junctions.front();
+    const auto& b=clear.junctions.back();
+    Require(along(b.origin-a.origin)==CliffPortApproach,"free island failed to bend");
+    auto aligned=b;
+    aligned.origin=aligned.origin-Point{delta.x*CliffPortApproach,delta.y*CliffPortApproach};
+    const auto straight=aligned.Space();
+    // One occupied row just beyond the straight approach stands for a
+    // crossing. The old and new mouths themselves are not prescribed.
+    const auto turned=b.Space();
+    const auto reserved=turned.Claims();
+    const auto wall=along(std::ranges::max(reserved,{},along));
+    FixedSpace reserve;
+    for (auto p:reserved) if (along(p)==wall) reserve.Occupy(p);
+    Require(!reserve.Fits(turned) && reserve.Fits(a.Space()) && reserve.Fits(straight),
+        "reserved crossing did not distinguish the two seats");
+    auto proposed=original;
+    auto terrain=PlanWaterfalls(map,proposed,rules,100,2,reserve);
+    Require(proposed.junctions.size()==2,"reserved crossing removed an opening");
+    const auto& left=proposed.junctions.front();
+    const auto& right=proposed.junctions.back();
+    Require(reserve.Fits(left.Space()) && reserve.Fits(right.Space()),"turn collided with crossing");
+    Require(along(right.origin-left.origin)==0,"reserved crossing did not keep the straight divider");
+    for (const auto& body:proposed.regions)
+        Require(WaterBodyConnected(map,body),"island disconnected the upper or lower river");
+    CheckBindings(map,proposed,terrain);
+}
+
+int CheckOpenDrop(const CliffRules& rules,int direction,int width,bool nested)
 {
     HeightField map(200,200);
     auto water=CrossMapRiver(map,direction,width);
@@ -1548,6 +1584,32 @@ void CheckOpenDrop(const CliffRules& rules,int direction,int width,bool nested)
     for (const auto& j : water.junctions) Require(j.shape->direction==direction && j.shape->width>=4 && j.shape->width<=width+2
         && j.bindings.size()==6 && j.sources.size()==6,"unbound late waterfall socket");
     CheckBindings(map,water,terrain);
+    // A translated pair must share one real cliff on the dry island.
+    // Looking only at the two waterfall sprites would miss a broken
+    // crest, or a bend that was lost when later contacts were bound.
+    int turns=0;
+    for (const auto& a:water.junctions) for (const auto& b:water.junctions) {
+        const auto [x,y]=b.origin-a.origin;
+        const int across=direction%2 ? y : x;
+        if (a.datum!=b.datum || across<=0) continue;
+        const auto id=a.bindings.at(3).contour;
+        Require(id==b.bindings.at(0).contour && id<final.size(),"divider lost its inner crest");
+        const auto& ridge=final[id];
+        const auto flow=Direction[direction];
+        const int downstream=x*flow.x+y*flow.y;
+        const auto cross=std::ranges::count_if(ridge.Edges(),[&](RimEdge e) {
+            return e.outward%2!=direction%2;
+        });
+        Require(!ridge.closed && cross==std::abs(downstream),"open divider crest has the wrong turn");
+        const int span=across+b.shape->width;
+        const int gap=across-a.shape->width;
+        Require((span>=18 && gap>=6)==(downstream!=0),"free divider missed its turn or bent a short lip");
+        if (downstream) {
+            Require(std::abs(downstream)==CliffPortApproach,"unexpected shift across the island");
+            ++turns;
+        }
+    }
+    return turns;
 }
 
 void CheckDrop(const CliffRules& rules,int direction,int width,bool nested)
@@ -3844,14 +3906,28 @@ try {
     CheckReturnWitness();
     for (bool shore : {false,true}) CheckInteriorTouch(shore);
     std::cout<<"PASS waterfall terrace shared bank and independent touching bends"<<std::endl;
+    int turned=0,divides=0;
     for (int i=0; i<4; ++i) {
         CheckOpenDrop(rules,i,6+2*i,i==2);
-        CheckOpenDrop(rules,i,14,false);
+        int single=0,paired=0;
+        for (int width : {12,14,16,18,20}) {
+            single+=CheckOpenDrop(rules,i,width,false);
+            paired+=CheckOpenDrop(rules,i,width,true);
+            divides+=3;
+        }
+        Require(single>0 && paired>0,"one orientation or tier never bent around a wide divider");
+        turned+=single+paired;
     }
-    std::cout<<"PASS river divides before fixtures, late fall sockets in four directions and two tiers"<<std::endl;
+    Require(turned<divides,"short divider lost its straight projection");
+    std::cout<<"PASS "<<turned<<" turned and "<<divides-turned
+        <<" straight dividers, six sockets per opening, four directions and two tiers"<<std::endl;
     for (int d=0; d<4; ++d) for (bool above : {false,true}) CheckHeldBank(rules,d,above);
     std::cout<<"PASS late drop on a held bank, both reaches and four directions"<<std::endl;
-    for (int direction=0; direction<4; ++direction) CheckReservedDrop(rules,direction);
+    for (int direction=0; direction<4; ++direction) {
+        CheckReservedDrop(rules,direction);
+        for (int width=16;width<=20;++width) CheckDividerClearance(rules,direction,width);
+    }
+    std::cout<<"PASS 20 divided rivers with a free bend and a straight seat behind a fixed crossing"<<std::endl;
     std::cout<<"PASS fixed crossing, wet clearance, six sockets and both river ends on four orientations"<<std::endl;
     for (int direction=0; direction<4; ++direction) CheckWaterJoins(direction);
     for (int side=0; side<4; ++side) CheckOpeningFaces(side);
@@ -4065,7 +4141,14 @@ WaterPlan FrozenWater(const HeightField& map,int,int,std::uint32_t,std::span<con
 #endif
     WaterPlan checked;
     checked.target=original.area;
+#ifdef FROZEN_RIVER_BANKS
+    // The divider fixture specifies a ten-cell wet cross-section.
+    // Retain the authored banks. The companion survey fixture also
+    // runs the ordinary macro-shaping step on the very same input.
+    checked=std::move(original);
+#else
     Require(PlanBody(map,checked,std::move(original.regions.front()))>0,"invalid frozen bank");
+#endif
 #ifdef FROZEN_TIERS_LAKE
     WaterBody lake{};
     lake.kind=WaterKind::Lake;

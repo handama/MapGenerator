@@ -46,9 +46,10 @@ def island(directory):
 
 
 def main():
-    fixtures = {'tiers': [], 'valley': ['/DFROZEN_VALLEY'], 'lake': ['/DFROZEN_LAKE'],
+    fixtures = {'tiers': ['/DFROZEN_RIVER_BANKS'], 'valley': ['/DFROZEN_VALLEY'], 'lake': ['/DFROZEN_LAKE'],
                 'island': ['/DFROZEN_ISLAND'], 'upper-lake': ['/DFROZEN_UPPER_LAKE'],
-                'tiers-lake': ['/DFROZEN_TIERS_LAKE']}
+                'tiers-lake': ['/DFROZEN_TIERS_LAKE', '/DFROZEN_RIVER_BANKS'],
+                'surveyed-tiers-lake': ['/DFROZEN_TIERS_LAKE']}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ini', type=Path, required=True)
     parser.add_argument('--tiles', type=Path, required=True)
@@ -127,7 +128,17 @@ def main():
         require(json.loads(report.read_text(encoding='utf-8'))['hard_errors'] == 0, 'YRM audit failed')
         if name in ('tiers','tiers-lake'):
             verify_dividers(directory, 2)
-        if name == 'tiers-lake':
+        if name == 'surveyed-tiers-lake':
+            banks = table(directory / 'mainland-access.tsv')
+            require(len(banks) == 2 and len({b['component'] for b in banks}) == 1 and
+                    all(int(b['component']) for b in banks), 'missing walk link across the surveyed river')
+            spans = table(directory / 'wood-sites.tsv')
+            require(any(s['result'] == 'accepted' and s['required-bank'] == '1' and
+                        int(s['water']) > 0 and int(s['without']) < 0 for s in spans),
+                    'lost required wooden crossing over unsampled river')
+            verify_dividers(directory)
+            verify_islands(directory, ini, tiles, ['rim'])
+        elif name == 'tiers-lake':
             ports = table(directory / 'junction-ports.tsv')
             require(len([r for r in ports if int(r['width']) >= 4]) == 24 and
                     len([r for r in ports if int(r['width']) < 4]) >= 6,

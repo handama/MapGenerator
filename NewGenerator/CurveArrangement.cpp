@@ -148,6 +148,35 @@ void CurveArrangement::VisitRings(const Face& face,const std::function<void(std:
     }
 }
 
+// A through bend grazing the frame is normally free. A second bend
+// can cut off a distinct face containing its own inner cycle. Moving
+// either contact off the frame would merge the two sets of siblings.
+std::set<Point> CurveArrangement::FrameDivisions() const
+{
+    std::set<Point> result;
+    std::map<Id,bool> holes;
+    const auto hasHole=[&](Id face) {
+        auto [it,fresh]=holes.emplace(face,false);
+        if (fresh) VisitRings(Region(face),[&](std::span<const Id>,int area) {
+            if (area>0) it->second=true;
+        });
+        return it->second;
+    };
+    for (Id i=0;i<paths_.size();++i) {
+        const auto& path=Path(i);
+        for (Id j=kinds_[i]==Kind::Open ? 1 : 0;j<path.size();++j) {
+            const auto a=j ? path[j-1] : path.back(),b=path[j];
+            const auto separates=[&](Id u,Id v) {
+                const auto from=Half(u).face,to=Half(v).face;
+                return from!=to && from && to && OnPerimeter(Edge(b).Start()) &&
+                    hasHole(from) && hasHole(to);
+            };
+            if (separates(a,b) || separates(Twin(a),Twin(b))) result.insert(Edge(b).Start());
+        }
+    }
+    return result;
+}
+
 SpaceConflict CurveArrangement::CheckEnclosures(const CurveArrangement& before,std::span<const Id> retired) const
 {
     // The surrounding cycle and all its holes belong to the same face.
@@ -434,6 +463,25 @@ std::span<const CurveArrangement::Arm> CurveArrangement::Ends(Point vertex) cons
     return it->second.ends;
 }
 
+// Two uncut arcs can return to the same unbound vertex. Their
+// chords coincide even when they run around different sides of a
+// large face. A fixed contact between the ends breaks this coupling.
+std::optional<Point> CurveArrangement::UnboundReturn(Point vertex,const FixtureLayout& layout,
+    const std::set<RimEdge>& pins) const
+{
+    std::map<Point,Id> peers;
+    for (const auto& arm:Ends(vertex)) {
+        const auto& path=Path(arm.curve);
+        if (path.empty() || !layout.Lines().at({CurveId::Boundary,arm.curve}).links.empty()) continue;
+        const auto peer=arm.first ? Edge(path.back()).End() : Edge(path.front()).Start();
+        if (peer==vertex || Ends(peer).size()<2) continue;
+        if (!pins.empty() && std::ranges::any_of(path,[&](Id i){return pins.contains(Edge(i));})) continue;
+        const auto [it,added]=peers.emplace(peer,arm.curve);
+        if (!added && it->second!=arm.curve) return peer;
+    }
+    return {};
+}
+
 // Measure to the first actual contact on each arm. A translated
 // passage owns its two new sockets, not its old survey station.
 int CurveArrangement::ContactDistance(Point vertex,const FixtureLayout& layout,const std::set<RimEdge>& pins) const
@@ -486,6 +534,7 @@ void CurveArrangement::IndexWitnesses(const MapDomain& domain)
     std::vector<Id> perimeter(faces_.size());
     for (const auto& side:sides_) ++perimeter.at(side.face);
     std::set<Id> lenses;
+    std::map<std::pair<Id,Id>,unsigned> contacts;
     for (Id i=0;i<paths_.size();++i) if (kinds_[i]==Kind::Open && !Path(i).empty()) {
         const auto a=Edge(Path(i).front()).Start(),b=Edge(Path(i).back()).End();
         // Two degree-two cuts only subdivide one ring. Treating the
@@ -505,6 +554,15 @@ void CurveArrangement::IndexWitnesses(const MapDomain& domain)
         }
         for (const auto& [face,length]:lengths)
             if (face && 2*length>perimeter[face]) lenses.insert(face);
+        // Another junction can split either side of a return. The two
+        // arms no longer have the same endpoints, but can still bound
+        // the very same pair of faces. A shortcut around the opposite
+        // side inverts the entire island without crossing another arm.
+        if (Ends(a).size()>2 && Ends(b).size()>2) {
+            const auto h=Path(i).front();
+            const auto left=Half(h).face,right=Half(Twin(h)).face;
+            if (left && right && left!=right) ++contacts[std::minmax(left,right)];
+        }
     }
     for (const auto& [ends,arms] : bundles) if (arms.size()>1) {
         std::map<Id,std::size_t> common;
@@ -514,6 +572,10 @@ void CurveArrangement::IndexWitnesses(const MapDomain& domain)
             if (left!=right) { ++common[left]; ++common[right]; }
         }
         for (const auto& [face,count] : common) if (face && count>=2) lenses.insert(face);
+    }
+    for (const auto& [pair,count] : contacts) if (count>1) {
+        lenses.insert(pair.first);
+        lenses.insert(pair.second);
     }
     if (!lenses.empty()) {
         std::map<Id,std::vector<RegionSpan>> rows;

@@ -80,6 +80,24 @@ void HomeRoom(Rows& rows,Vec origin,double r)
     if (r>0) DiskRows(rows,origin,r*r);
 }
 
+// Translate an entire return bend away from its sector boundaries.
+// The bank widths and the two dry aprons are perpendicular distances,
+// while each survey step is along the sector bisector. Measure the
+// limiting station before any ribbon is drawn, retaining the meander.
+double ReturnBendOffset(double sector,double width,double span,double inside,Vec normal,const auto& sample)
+{
+    const double room=(std::max(4.,width)+std::numbers::sqrt2*(2*ShoreClearance+1))*.5+1.;
+    const auto along=normal.Side();
+    const double slope=1./std::tan(sector),origin=room/std::sin(sector);
+    double offset=0.;
+    for (int i=-int(2*span);i<=int(2*span);++i) {
+        const auto p=sample(.5*i);
+        const auto minimum=std::max(inside+room,origin+std::abs(Dot(p,along))*slope);
+        offset=std::max(offset,minimum-Dot(p,normal));
+    }
+    return offset;
+}
+
 struct Drawing {
     const HeightField& map;
     const MapSymmetry& action;
@@ -319,6 +337,10 @@ struct Drawing {
     // Shape changes can move a landmark, so compare the whole face.
     bool RelateInnerBanks() {
         if (!action.Enabled()) return true;
+        // The parent basin already advances by one water orbit, which
+        // can encompass several player sectors. Move its islands with it.
+        const int order=plan.composition.waterOrder ? plan.composition.waterOrder : n;
+        const int step=n/order;
         for (const auto& [id,rows]:innerBanks) {
             auto& island=plan.places[id];
             const int basin=plan.places[island.parent].next;
@@ -327,7 +349,7 @@ struct Drawing {
                 if (plan.places[other].parent!=basin) continue;
                 int overlap=0;
                 for (auto row:rows) for (int x=row.first;x<row.past;++x)
-                    overlap+=Covers(inside,action.Map({x,row.y}));
+                    overlap+=Covers(inside,action.Map({x,row.y},step));
                 if (overlap>best) { best=overlap; peer=other; }
                 else if (overlap==best) peer=-1;
             }
@@ -336,7 +358,7 @@ struct Drawing {
         }
         for (const auto& [id,rows]:innerBanks) {
             int here=id;
-            for (int k=0;k<action.order;++k) here=plan.places[here].next;
+            for (int k=0;k<order;++k) here=plan.places[here].next;
             if (here!=id) return Reject("incomplete island family",plan.places[id].inside);
         }
         return true;
@@ -830,6 +852,15 @@ struct Drawing {
         }
     }
 
+    // A complete turn of the banks may comprise several player sectors.
+    std::optional<HeightField> WaterSurveyFrame(int order) const {
+        if (!action.Enabled() || order>=n) return {};
+        HeightField frame(map.Width(),map.Height(),0);
+        frame.symmetry={order==2 ? MapSymmetry::Transform::Center :
+            MapSymmetry::Transform::Rotate,order,action.sum,action.center};
+        return frame;
+    }
+
     // Grow two halves from each interior station until they cross the
     // frame. The frame clips the curve, it does not choose its heading
     // or require the two contacts to be on opposite edges.
@@ -968,12 +999,30 @@ struct Drawing {
                     flare*bow+bias*t+bend*wave*.46+ripple;
                 return normal*(waist+reach*sway)+along*(reach*t);
             };
+            // Independent U-shaped reaches share a dry sector edge.
+            // The circuit and diameter families intentionally join.
+            double offset=0.;
+            if (families>1 && !circuit && !diameter) {
+                // The inner pair of a parallel fan has the same shared
+                // dry sector edge as a return bend. A tight meander can
+                // consume the opposing channel's entire centreline.
+                offset=ReturnBendOffset(sector,width,map.Extent()*.5,0.,normal,
+                    [&](double run){return sample(run/reach,0);});
+            } else if (!circuit && !diameter && order>2) {
+                // The inner district must fit the same player disks and
+                // chord spacing as FitBankSeats, including grid rounding.
+                const double plot=std::ceil(std::sqrt(area/Pi));
+                const double orbit=(2*plot+ShoreClearance+std::numbers::sqrt2)/(2*std::sin(Pi/n));
+                const double room=std::min(orbit+plot,half-home);
+                offset=ReturnBendOffset(sector,water.target/(2*copies*reach),map.Extent()*.5,room,normal,
+                    [&](double run){return sample(run/reach,0);});
+            }
             for (int k=0;k<copies;++k) {
                 auto& curve=curves.emplace_back();
                 for (int sign:{-1,1}) {
                     if (sign==1) std::ranges::reverse(curve.path);
                     for (int i=sign<0 ? 0 : 1;;++i) {
-                        const auto v=centre+frame(Aim(sample(sign*i*.5/reach,k),k*(n/order)));
+                        const auto v=centre+frame(Aim(sample(sign*i*.5/reach,k)+normal*offset,k*(n/order)));
                         const GuidePosition p{v.x+.5,v.y+.5};
                         if (!map.Contains(p.Cell())) {
                             if (curve.path.empty()) return Reject("river origin outside frame",p.Cell());
@@ -1002,10 +1051,24 @@ struct Drawing {
             return line.layer==FreeComposition::Stream || line.layer==FreeComposition::Bar;
         });
         auto systems=MergeRiverPaths(map,std::move(paths));
+        // Wide through systems can divide the playable land just like
+        // an open basin. Survey their complete banks together before
+        // shaping any one river. Districts are fitted to the resulting
+        // curves, so there are no fixed home sites at this point.
+        Rows landings;
+        if (Connectivity::Main(water.settlement.connectivity)) {
+            const auto waterFrame=WaterSurveyFrame(art.waterOrder);
+            water.approaches=PlanMainlandLandings(waterFrame ? *waterFrame : map,systems,landings);
+        }
         // Keep macro edits out of the other rivers' actual shoulders.
         // Recompute the clearance of each accepted body from its new rims.
         const auto shoulder=[&](const WaterBody& body) {
-            return MapInterior(map,ExpandRegionRims(map,body.rims,2*ShoreClearance+1));
+            // The established bank owns a diamond and the incoming
+            // survey checks a square. Each guide lies one axial step
+            // outside its wet cells. A square around both over-locks
+            // long diagonal banks, even on the river's own wet side.
+            const auto apron=ExpandRegionRims(map,body.rims,ShoreClearance+2,false);
+            return MapInterior(map,ExpandRegionRims(map,apron,ShoreClearance));
         };
         std::vector<Rows> margins;
         if (systems.size()>1)
@@ -1013,10 +1076,11 @@ struct Drawing {
         for (auto& river:systems) {
             const auto start=river.course.front();
             const auto current=water.regions.size();
-            Rows reserved;
+            Rows reserved=landings;
             for (std::size_t j=0;j<margins.size();++j) if (j!=current)
                 reserved.insert(reserved.end(),margins[j].begin(),margins[j].end());
             std::string issue;
+            if (!landings.empty() && margins.size()>1) reserved=UnionRegionSpans(std::move(reserved));
             if (!PlanBody(map,water,std::move(river),reserved,&issue))
                 return Reject("river network "+issue,start);
             const auto& body=water.regions.back();
@@ -1177,8 +1241,10 @@ struct Drawing {
         const auto profile=interleaved ? ValleyProfile::CentralPool :
             form==Course::Meander && action.Enabled() ? ValleyProfile::Reversible :
             plan.composition.estuary ? ValleyProfile::Estuary : ValleyProfile::Outlet;
+        RiverMargins margins;
         auto course=PlanRiverReach(map,width,salt,source,mouth,bends,streamBudget-share,profile,
-            form==Course::Fork ? RiverDestination::ThroughJunction : RiverDestination::Boundary);
+            form==Course::Fork ? RiverDestination::ThroughJunction : RiverDestination::Boundary,
+            form==Course::Fork ? &margins.trunk : nullptr);
         if (course.course.empty()) return Reject("empty river from perimeter",source);
         if (form==Course::Fork) {
             const auto point=join.Cell();
@@ -1200,11 +1266,12 @@ struct Drawing {
                 std::ranges::find(course.course,point)-course.course.begin())/2]);
             const std::array via{action.Enabled() ? opposite : (Position(opposite)+(inlet-across)*.5).Cell()};
             auto branch=PlanRiverReach(map,width,CoordinateHash(from.x,from.y,salt),from,point,
-                via,share,interleaved ? ValleyProfile::UpperPool : ValleyProfile::Headwater,RiverDestination::Basin);
+                via,share,interleaved ? ValleyProfile::UpperPool : ValleyProfile::Headwater,RiverDestination::Basin,
+                &margins.arm);
             if (branch.course.empty()) return Reject("empty tributary from perimeter",from);
             std::string issue;
             auto joined=JoinTributary(map,course,std::move(branch),width,
-                water.target+width*int(reach*.5),TributarySource::MapEdge,&issue);
+                water.target+width*int(reach*.5),TributarySource::MapEdge,&issue,&margins);
             if (!joined) return Reject("invalid tributary junction, "+issue,point);
             course=std::move(*joined);
             const int id=Place("tributary",All(),Position(from),Position(point),river);
@@ -1263,7 +1330,12 @@ struct Drawing {
             plan.foreland=MapInterior(map,ExpandRegionRims(map,course.rims,ShoreClearance+CliffPortApproach));
         }
         std::string issue;
-        if (!PlanBody(map,water,std::move(course),{},&issue)) return Reject("unsupported channel "+issue,mouth);
+        Rows landings;
+        if (course.openMouths.size()>2 && Connectivity::Main(water.settlement.connectivity)) {
+            const auto waterFrame=WaterSurveyFrame(plan.composition.waterOrder);
+            water.approaches=PlanMainlandLandings(waterFrame ? *waterFrame : map,std::span(&course,1),landings);
+        }
+        if (!PlanBody(map,water,std::move(course),landings,&issue)) return Reject("unsupported channel "+issue,mouth);
         plan.arrangement=form==Course::Fork ? (plan.composition.estuary ? "tidal-confluence" : "confluence") :
             form==Course::Meander ? "meander" : plan.composition.estuary ? "estuary" : "river";
         const auto& body=water.regions.front();
@@ -3907,12 +3979,7 @@ struct Drawing {
             water.target>=reachArea+n*bankSpan*bankSpan ? reachArea : 0;
         // Only the water contour survey uses the subgroup. All dry
         // clearance disks and later structural surveys keep the full orbit.
-        std::optional<HeightField> waterFrame;
-        if (art.waterOrder<n) {
-            auto& frame=waterFrame.emplace(map.Width(),map.Height(),0);
-            frame.symmetry={art.waterOrder==2 ? MapSymmetry::Transform::Center :
-                MapSymmetry::Transform::Rotate,art.waterOrder,action.sum,action.center};
-        }
+        const auto waterFrame=WaterSurveyFrame(art.waterOrder);
         auto lakes=art.Boundaries(waterFrame ? *waterFrame : map,seed^0x77617472u,water.target-allowance,true,0,eligible);
         if (lakes.empty()) {
             const auto& s=art.surveys.back();
@@ -3922,10 +3989,13 @@ struct Drawing {
             return Reject("no supported "+std::string(requested)+" contour, faces"+detail+", target="+std::to_string(s.target)+", room="+std::to_string(s.room)+
                 " selected="+std::to_string(s.selected)+" spaced="+std::to_string(s.spaced),centre.Cell());
         }
-        if (Connectivity::Main(settlement.connectivity)) {
+        if (action.Enabled() || Connectivity::Main(settlement.connectivity)) {
             std::vector<Point> positions;
             for (const auto& seat:plan.seats) positions.push_back(seat.slot.target);
-            water.approaches=PlanMainlandLandings(map,lakes,space,positions);
+            // Mouths, relay centres and both approach tips turn together
+            // with the water. The homes above still use the full orbit.
+            water.approaches=PlanMainlandLandings(waterFrame ? *waterFrame : map,lakes,space,positions,
+                Connectivity::Main(settlement.connectivity));
         }
         // Shore styling is part of the same survey as the drawing.
         // It may round a bay into its shoulder but it must not swing
@@ -4198,9 +4268,18 @@ static std::vector<Contour> PairedFlank(const MapDomain& map,const std::vector<C
         const auto& edges=rim.Edges();
         const int size=int(edges.size());
         int start=0,length=0,run=0;
-        for (auto e:edges) HomeRoom(excluded,Position(e.Low()),gap);
+        // Only the facing arc can share the narrow parallel ledge.
+        // Its return may fold back beside the tapered end or cross a
+        // junction. Leave the full approach on those other arms even
+        // when they are far apart in station order.
+        std::vector<bool> facing;
+        facing.reserve(size);
+        for (auto e:edges) {
+            facing.push_back(eligible(e));
+            HomeRoom(excluded,Position(e.Low()),facing.back() ? gap : gap+CliffPortApproach);
+        }
         for (int i=0;i<2*size && run<size;++i) {
-            run=eligible(edges[i%size]) ? run+1 : 0;
+            run=facing[i%size] ? run+1 : 0;
             if (run>length) { length=run; start=i-run+1; }
         }
         if (length>int(bank.size())) {

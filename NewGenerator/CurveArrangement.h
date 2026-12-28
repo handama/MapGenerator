@@ -61,12 +61,14 @@ public:
     const std::set<Point>& Landmarks() const { return landmarks_; }
     std::span<const Point> Witnesses(Id curve) const { return witnesses_.at(curve); }
     int ContactDistance(Point vertex,const FixtureLayout& layout,const std::set<RimEdge>& pins) const;
+    std::optional<Point> UnboundReturn(Point vertex,const FixtureLayout& layout,const std::set<RimEdge>& pins) const;
     // For each alternative end on the same opening record the last
     // directed perimeter step from the original end. Stop at any
     // incidence outside [first,past) unless that end moves with this one.
     std::map<Point,RimEdge> BorderMoves(Point origin,Id curve,Id first,Id past,
         const std::set<Point>& movingEnds,const std::set<Id>& freeLoops) const;
     void Save(const std::filesystem::path& file) const;
+    std::set<Point> FrameDivisions() const;
     SpaceConflict CheckSides() const;
     // After confirmation the directed incidence graph is fixed.
     SpaceConflict CheckPaving(const CurveArrangement& before) const;

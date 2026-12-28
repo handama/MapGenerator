@@ -48,7 +48,24 @@ struct Survey {
     const CliffRules& rules;
     const HeightField& map=terrain.levels;
     int half=CliffRules::Highway().lanes/2;
-    const std::set<Point> retainedWater=terrain.water.RetainedEndpoints(map);
+    const std::set<Point> retainedWater=[&] {
+        auto ends=terrain.water.RetainedEndpoints(map);
+        // A river's retained station can lie well inside its mouth.
+        // On the physical frame the two exposed banks need independent
+        // outlets, even though neither is itself a river station.
+        for (const auto& bank:terrain.water.shores) if (!bank.closed && !bank.Edges().empty()) {
+            const auto include=[&](RimEdge edge,Point vertex) {
+                for (int y:{-1,0}) for (int x:{-1,0})
+                    if (!map.Contains(vertex+Point{x,y}) && map.Contains(edge.Low())) {
+                        ends.insert(edge.Low());
+                        return;
+                    }
+            };
+            include(bank.Edges().front(),bank.Edges().front().Start());
+            include(bank.Edges().back(),bank.Edges().back().End());
+        }
+        return ends;
+    }();
     const std::vector<Point> lips=[&] {
         std::vector<Point> cells;
         for (auto [upper,lower] : terrain.water.drops)
@@ -210,6 +227,9 @@ struct Survey {
             const auto prior=i==lo ? face : At(c.At(i-1));
             const bool crossing=face!=prior;
             Support state=std::ranges::find(overHome,i)!=overHome.end() ? Occupied : Direct;
+            // A dry through segment fixes every landing along its length.
+            // A bridge deck, in contrast, can cross a retained water cell.
+            if (!face.waterOwner && NearRetainedEndpoint(p,half)) state=Occupied;
             if (crossing && !face.waterOwner && !prior.waterOwner && face.level!=prior.level && !held.body.empty()) {
                 const bool down=prior.level>face.level;
                 const int forward=c.axis ? 1 : 2;
@@ -238,15 +258,18 @@ struct Survey {
         }
         return events.Query(a,b);
     }
-    bool LevelGround(Point p,int margin,bool clip=false) const {
-        if (!map.Contains(p) || At(p).waterOwner) return false;
+    bool NearRetainedEndpoint(Point p,int margin) const {
         // A movable bank can yield. At a retained wet endpoint the
         // outer lane, the flat apron and the dry shore face must all
         // fit before the first cell that must remain water.
         const int setback=std::max(margin+FlatApronReach,half+FlatApronReach+1);
-        if (std::ranges::any_of(retainedWater,[&](Point q) {
-            return std::max(std::abs(p.x-q.x),std::abs(p.y-q.y))<=setback;
-        })) return false;
+        for (auto it=retainedWater.lower_bound({p.x-setback,p.y-setback});
+            it!=retainedWater.end() && it->x<=p.x+setback;++it)
+            if (std::abs(p.y-it->y)<=setback) return true;
+        return false;
+    }
+    bool LevelGround(Point p,int margin,bool clip=false) const {
+        if (!map.Contains(p) || At(p).waterOwner || NearRetainedEndpoint(p,margin)) return false;
         const auto center=At(p);
         for (int y=-margin;y<=margin;++y) for (int x=-margin;x<=margin;++x) {
             const auto q=p+Point{x,y};
@@ -258,7 +281,28 @@ struct Survey {
         }
         return true;
     }
-    int Conflict(const Corridor& c,int a,int b) const {
+    // Dry streets can move across a shelf. They cannot take the
+    // approach to a surveyed link before its landing is declared.
+    bool LeavesBankRoom(Point p) const {
+        return std::ranges::none_of(terrain.water.approaches,[&](const BankApproach& link) {
+            return link.Overlaps(p,p,half);
+        });
+    }
+    // A raw crossing ends on the first dry row. Measure from behind
+    // both bank shoulders where the road can actually leave the deck.
+    // In particular, on a flared inlet the inner dry rows may force a
+    // detour that disappears when the seated approach is one row back.
+    BridgeSpan TravelSpan(const BridgeSpan& span) const {
+        if (span.elevated || !span.Repairable() || !span.paved ||
+            span.Length()+3>BridgeSpan::MaximumGroundRows) return span;
+        const auto a=span.At(-1),b=span.At(span.Length()+1);
+        if (!LevelGround(a,half) || !LevelGround(b,half) ||
+            At(a).level!=span.level || At(b).level!=span.level ||
+            !map.InsideLocalSize(span.At(-2),span.level) ||
+            !map.InsideLocalSize(span.At(span.Length()+2),span.level)) return span;
+        return {a,b,span.level};
+    }
+    int Conflict(const Corridor& c,int a,int b,std::span<const BridgeSpan> spans={}) const {
         int start=a,value=0;
         const auto side=Direction[c.axis^1];
         for (int i=a;i<=b;++i) {
@@ -285,12 +329,22 @@ struct Survey {
                 // A short interior route should not spend most of its
                 // length climbing onto a plateau and descending again.
                 if (local && current.level!=sample.level) value+=6;
+                // A high deck can span the entire valley, including a
+                // short water interval on its floor. Price travel on
+                // that deck at its actual heads in the group survey.
+                const auto above=[&](const BridgeSpan& span) {
+                    const auto p=c.At(start),q=c.At(i-1);
+                    return span.elevated && span.AlongX()==bool(c.axis) &&
+                        span.first.x<=p.x && span.first.y<=p.y && span.last.x>=q.x && span.last.y>=q.y;
+                };
                 if (current.waterOwner && !sample.waterOwner && start>a+1 && i<b &&
-                    At(c.At(start-1))==sample && current.level==sample.level) {
+                    At(c.At(start-1))==sample && current.level==sample.level && std::ranges::none_of(spans,above)) {
                     // A short known bypass already rules out a useful
                     // ground crossing. A limited query proves nothing.
-                    const int via=i-start+3;
-                    const auto pair=std::pair{c.At(start-2),c.At(i+1)};
+                    const BridgeSpan raw{c.At(start-1),c.At(i),current.level};
+                    const auto seat=start>a+2 && i+1<b ? TravelSpan(raw) : raw;
+                    const int via=seat.Length()+2;
+                    const auto pair=std::pair{seat.At(-1),seat.At(seat.Length()+1)};
                     auto [pos,fresh]=detours.try_emplace(pair);
                     if (fresh) {
                         const auto trip=walking.Measure(pair.first,pair.second,via+14);
@@ -834,7 +888,7 @@ RoadCourse SurveyAxisGroup(const Survey& survey,int capacity,std::uint32_t seed,
         for (const auto& span : spans) {
             auto walking=graded ? *graded : survey.walking;
             for (const auto& other : spans) if (&span!=&other) other.Attach(walking);
-            const auto [before,after]=span.Measure(walking);
+            const auto [before,after]=survey.TravelSpan(span).Measure(walking);
             if (!BridgeBenefit(before,after)) return false;
         }
         return true;
@@ -865,12 +919,12 @@ RoadCourse SurveyAxisGroup(const Survey& survey,int capacity,std::uint32_t seed,
                 } else if (!survey.LevelGround(a.At(b.lane),margin)) fits=false;
             }
             if (!fits || !traceLeg(road,a,0,spans,ramps,commonAxis,shortest,river)) return;
-            int risk=survey.Conflict(a,a.begin,a.end);
+            int risk=survey.Conflict(a,a.begin,a.end,spans);
             if (road.turn>=0) {
                 const auto& c=road.last;
                 const int offset=a.end-a.begin+std::abs(c.lane-a.lane);
                 if (!traceLeg(road,c,offset,spans,ramps,commonAxis,shortest,river)) return;
-                risk+=survey.Conflict(c,c.begin,c.end);
+                risk+=survey.Conflict(c,c.begin,c.end,spans);
             }
             if (risk>=10000) return;
             cost+=risk+int(road.cuts.size())*profile.lanes;
@@ -1315,7 +1369,7 @@ RoadCourse ComposeHighways(const Survey& survey,RoadCourse course,int capacity,
     std::vector<int> mileage(direct.size());
     const auto& reserved=map.fixtures.Established();
     each([&](Point p) {
-        if (!survey.LevelGround(p,survey.half,true)) return;
+        if (!survey.LevelGround(p,survey.half,true) || !survey.LeavesBankRoom(p)) return;
         const auto index=map.Index(p);
         const auto [lo,hi]=map.AxisRange(p.y);
         const int depth=std::min(p.x-lo,hi-p.x);
@@ -2631,8 +2685,14 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
             std::vector<Corridor> corridors;
             for (int t=1;t<extent-1;++t) {
                 const auto [lo,hi]=map.AxisRange(t);
-                if (hi-lo<16 || (!localIslands && !survey.Central(t) &&
-                    !islands.ServesLand(axis,t))) continue;
+                if (hi-lo<16) continue;
+                // An edge-to-edge trunk divides the map. A feeder ending
+                // on the island only needs a usable junction with the
+                // existing network. Its axis can be outside the central
+                // band, just as when the plan has only local streets.
+                const bool transverse=localIslands || survey.Central(t) || islands.ServesLand(axis,t);
+                const bool feeder=!transverse && islandAxes && !chosen.empty();
+                if (!transverse && !feeder) continue;
                 if (std::ranges::any_of(chosen,[&](auto c){
                     return c.axis==axis && std::abs(c.lane-t)<=ParallelClearance+profile.lanes;
                 })) continue;
@@ -2699,7 +2759,7 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                         // Consider a useful interior highway in the same
                         // survey when a through route consumes a player's
                         // last shelf or the reserved bridge approaches.
-                        if (through) corridors.push_back(c);
+                        if (through && transverse) corridors.push_back(c);
                         continue;
                     }
                     int penalty=INT_MAX;
@@ -2795,8 +2855,9 @@ void PathGraph::PlanHighways(const TerrainPlan& terrain,const CliffRules& rules,
                 // island network. Independent coasts can have their own
                 // streets and edge-to-edge roads need no artificial tie.
                 const int contacts=islandAxes && a.interior && turn<0 ? islands.Contacts(a,chosen,linked) : 0;
-                if (islandAxes && !terrain.water.independentCoasts &&
-                    a.interior && !chosen.empty() && !linked) return;
+                if (islandAxes && a.interior && !chosen.empty() && !linked &&
+                    (!terrain.water.independentCoasts || (through && !survey.Central(a.lane) &&
+                        !islands.ServesLand(axis,a.lane)))) return;
                 if (a.grade && (support!=Survey::Direct || risk>=10000)) return;
                 if (n && risk>=10000) return;
                 for (const auto& [p,degree] : incidents) {

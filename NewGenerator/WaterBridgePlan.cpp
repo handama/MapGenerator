@@ -352,6 +352,7 @@ std::vector<WaterBridgePlacement> PlanWaterBridges(HeightField& ground,WaterPlan
     // renumber a shore, so look up its current cut by the source edges.
     const auto original=action.Enabled() ? water.shores : std::vector<Contour>{};
     PassageOrder passages(action,original,{},PassageOrder::Domain::ShoresOnly);
+    if (prior) passages.BindGroundCrossings(*prior);
     std::set<std::pair<Point,Point>> examined;
     accepted=0;
     for (auto seat : seats) {

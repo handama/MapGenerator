@@ -515,7 +515,7 @@ public:
     FreeComposition::Bands Bands(const MapDomain& map,std::uint32_t seed,FreeComposition::BandSurvey& stats,
         const std::function<bool(Point)>& eligible,const LandformPreference& preference,
         const Landform* parent,bool open=false,int minimumFace=MinimumMainPlateauArea,
-        double minimumScore=-std::numeric_limits<double>::infinity()) const
+        double minimumScore=-std::numeric_limits<double>::infinity(),bool supportsUpper=false) const
     {
         // Only turns preserving the rectangular frame act on the upper
         // perimeter. Keep the full action on the inhabited inner cut.
@@ -649,23 +649,62 @@ public:
         }
         stats.room=int(ranked.size());
         if (ranked.empty()) return {};
+        // A nested tier is priced against its entire parent, including
+        // the strips already lost to inset, water and homes. Preserve a
+        // walkable shoulder in the remaining room instead of tracing the
+        // parent at constant minimum offset when the quota exceeds it.
+        const int shelfLimit=parent && !water && minimumFace>MinimumMainPlateauArea ?
+            std::max(minimumFace*action.order,stats.room*MinimumPlateauSection/
+                (MinimumPlateauSection+CliffPortApproach)) : stats.room;
+        const auto cutoff=[&]() {
+            auto cut=ranked.end()-std::min({int(ranked.size()),quota,shelfLimit});
+            std::nth_element(ranked.begin(),cut,ranked.end());
+            return std::max(*cut,minimumScore*1.e7);
+        };
+        double threshold=compact ? 0. : cutoff();
+        // Even a large grant can be spread over several parallel
+        // ridges, each narrower than one supported section. Measure
+        // the width of the score peaks before distributing the area.
+        const auto thin=[&] {
+            if (!water) return false;
+            Mask peaks(count_);
+            for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
+                const auto i=Index({x,y});
+                peaks[i]=support[i] && scores[i]>=threshold && map.Contains(Point{x,y}+origin);
+            }
+            if (!action.Exact()) return std::ranges::count(RoundRoom(peaks,SupportWidth()/2),1)==0;
+            bool found=false;
+            EachSquare(peaks,SupportWidth(),[&](Point){found=true;});
+            return !found;
+        };
         // A small allowance spread over all stroke peaks can leave no
         // complete cross section. Concentrate it on the strongest orbit
         // with room for the equivalent disks and both shore aprons.
-        if (compact) {
-            const int radius=int(std::ceil(std::sqrt(quota/(std::numbers::pi*action.order))));
+        if (compact || thin()) {
+            // Below one minimum face per sector only an invariant
+            // centre or a point on a mirror axis can support the grant.
+            // Keep the full symmetry when grouping the resulting rim.
+            const int images=quota<action.order*MinimumConnectedRegionArea ? 1 : action.order;
+            const int radius=int(std::ceil(std::sqrt(quota/(std::numbers::pi*images))));
             Point focus{};
             // A channel can carry the quota longitudinally. Rank by
             // common inscribed radius first, then by the stroke score.
             // The requested equivalent disk need not fit across it.
-            const int minimum=SupportWidth()/2;
+            // At the minimum area a disk can have many cells but no
+            // complete square section. Rank a whole supported core as a
+            // single level set before distributing the remaining cells.
+            const int narrow=std::max(SupportWidth(),int(std::sqrt(MinimumConnectedRegionArea)));
+            const int wide=(MinimumConnectedRegionArea+narrow-1)/narrow;
+            const bool core=quota<=images*(wide+1)*(wide+1);
+            const int minimum=core ? wide/2 : SupportWidth()/2;
             std::pair<int,double> best{minimum-1,0.};
             for (int y=0;y<rows_;++y) for (int x=0;x<columns_;++x) {
                 const Point p{x,y};
+                if (images<action.order && projected(p,1)!=p) continue;
                 int clearRadius=std::min(radius,margin[Index(p)]-1);
                 const double score=scores[Index(p)];
                 if (std::pair{clearRadius,score}<=best) continue;
-                for (int k=0;k<action.order && clearRadius>=minimum;++k) {
+                for (int k=0;k<images && clearRadius>=minimum;++k) {
                     const auto q=projected(p,k);
                     if (!Has(support,q)) { clearRadius=0; break; }
                     clearRadius=std::min(clearRadius,margin[Index(q)]-1);
@@ -680,27 +719,30 @@ public:
                     const Point p{x,y};
                     if (!Has(support,p)) continue;
                     int d=columns_*columns_+rows_*rows_;
-                    for (int k=0;k<action.order;++k) {
+                    bool nucleus=false;
+                    for (int k=0;k<images;++k) {
                         const auto q=projected(focus,k)-p;
                         d=std::min(d,q.x*q.x+q.y*q.y);
+                        if (!core || std::max(std::abs(q.x),std::abs(q.y))>wide/2) continue;
+                        if (action.Exact()) {
+                            // Rotate the half-cell bias with the pool.
+                            const auto v=projected(p,(action.order-k)%action.order)-focus;
+                            nucleus|=std::abs(v.x)<=narrow/2 && v.y>=-wide/2 && v.y<(wide+1)/2;
+                        } else {
+                            // Match the rounded support used by oblique turns.
+                            const int r=SupportWidth()/2;
+                            const int dx=std::max(0,std::abs(q.x)-1),dy=std::max(0,std::abs(q.y)-1);
+                            nucleus|=dx*dx+dy*dy<=r*r;
+                        }
                     }
-                    scores[Index(p)]=-d+.25*std::tanh(scores[Index(p)]/1.e7);
+                    scores[Index(p)]=nucleus ? 1. : -d+.25*std::tanh(scores[Index(p)]/1.e7);
                     if (map.Contains(p+origin)) ranked.push_back(scores[Index(p)]);
                 }
             }
+            threshold=cutoff();
         }
-        // A nested tier is priced against its entire parent, including
-        // the strips already lost to inset, water and homes. Preserve a
-        // walkable shoulder in the remaining room instead of tracing the
-        // parent at constant minimum offset when the quota exceeds it.
-        const int shelfLimit=parent && !water && minimumFace>MinimumMainPlateauArea ?
-            std::max(minimumFace*action.order,stats.room*MinimumPlateauSection/
-                (MinimumPlateauSection+CliffPortApproach)) : stats.room;
-        auto cut=ranked.end()-std::min({int(ranked.size()),quota,shelfLimit});
-        std::nth_element(ranked.begin(),cut,ranked.end());
         // The area grant is a ceiling. A valley between separate
         // shoulders stays low even when unused area remains.
-        const double threshold=std::max(*cut,minimumScore*1.e7);
         Mask shape(count_);
         for (std::size_t i=0;i<count_;++i) shape[i]=support[i] && scores[i]>=threshold;
 
@@ -885,23 +927,79 @@ public:
             // existing lip clearance through the last approach as well.
             // Nested shelves already have an inset from their parent.
             // Transferring the lower lip there would split short upper arcs.
-            if (open && !parent && action.Exact() && action.order>1 && !station.empty()) {
-                for (std::size_t i=0;i<count_;++i)
+            if (open && action.Exact() && !station.empty()) {
+                // Only symmetry needs a common station. An isolated
+                // point contact splits a face even on a single sector.
+                if (action.Enabled() && !parent) for (std::size_t i=0;i<count_;++i)
                     if (!shape[station[i]]) shape[i]=0;
                 if (pitch_==1) {
                     const auto high=[&](Point p){return Has(shape,p-origin);};
-                    for (auto p:TangentFrameTips(map,high)) shape[Index(p-origin)]=0;
+                    // A single tangent corner still splits an upper
+                    // rim. Retract just the tip on a nested shelf,
+                    // leaving its own open lips independent of the base.
+                    for (auto p:TangentFrameTips(map,high,parent!=nullptr)) shape[Index(p-origin)]=0;
                 }
             }
             if (open && !parent && pitch_==1) {
                 const auto high=[&](Point p){return Has(shape,p-origin);};
                 const auto free=[&](Point p){return Has(support,p-origin);};
-                for (auto p:PlayableFrameSkirts(map,high,free)) shape[Index(p-origin)]=1;
+                for (auto p:PlayableFrameSkirts(map,action,4,high,free)) shape[Index(p-origin)]=1;
             }
             parts=partition();
-            if (open && !parent && pitch_==1 && action.Exact() && action.Enabled() &&
-                CompleteFrameLandings(map,origin,shape,support,parts,labels,minimumFace))
+            if (open && pitch_==1 && action.Exact() &&
+                SmoothFrameRecesses(map,action,origin,shape,support,labels,minimumFace,4*stats.tier))
                 parts=partition();
+            // Check a nested shelf at its own projected elevation. An
+            // outer edge can be visible on one turn and completely hidden
+            // on its peer even though the base of both shelves is live.
+            if (open && pitch_==1 && action.Exact() && action.Enabled() &&
+                CompleteFrameLandings(map,action,origin,shape,support,parts,labels,minimumFace,4*stats.tier,supportsUpper))
+                parts=partition();
+        }
+        if (pitch_==1 && action.Exact() && action.Enabled() && !station.empty() &&
+            AlignFrameContacts(map,action,origin,shape,support,station)) parts=partition();
+        if (open && !water && pitch_==1 && action.Exact() && action.Enabled()) {
+            const auto tips=DetachedFrameTips(map,action,[&](Point p){return Has(shape,p-origin);},4*stats.tier);
+            for (auto p:tips) shape[Index(p-origin)]=0;
+            if (!tips.empty()) parts=partition();
+        }
+        if (open && !water && pitch_==1 && action.Exact() && (parent || supportsUpper)) {
+            const int level=4*(stats.tier+1);
+            const auto high=[&](Point p){return Has(shape,p-origin);};
+            const auto free=[&](Point p){return Has(support,p-origin);};
+            const auto extend=[&](const std::vector<Point>& added) {
+                if (added.empty()) return;
+                for (auto p:added) shape[Index(p-origin)]=1;
+                auto extended=partition();
+                // A strip must never absorb a separate face, even where
+                // only the supporting square touches that face.
+                if (extended.size()<parts.size()) {
+                    for (auto p:added) shape[Index(p-origin)]=0;
+                    parts=partition();
+                } else parts=std::move(extended);
+            };
+            if (supportsUpper) {
+                const auto section=Interior(shape,MinimumPlateauSection,seed,false);
+                const auto inset=[&](Point p){return Has(section,p-origin);};
+                extend(FrameSkirtFootings(map,action,level+4,inset,high,free));
+            }
+            if (parent) {
+                // A decorative setback may yield to the playable strip.
+                // The parent's physical clearance and reservations cannot.
+                Mask mandatory;
+                const auto fits=[&](Point p) {
+                    if (free(p)) return true;
+                    if (mandatory.empty()) mandatory=Interior(SamplesInside(*parent),MinimumPlateauSection,seed,false);
+                    return Has(mandatory,p-origin) && eligible(p);
+                };
+                extend(PlayableFrameSkirts(map,action,level,high,fits));
+                extend(CompleteFrameFronts(map,action,level-4,high,fits));
+            }
+        }
+        if (open && !water && pitch_==1 && action.Enabled() && action.Exact()) {
+            const auto tips=UnevenFrameContacts(map,action,[&](Point p){return Has(shape,p-origin);});
+            for (auto p:tips) shape[Index(p-origin)]=0;
+            if (!tips.empty()) parts=partition();
         }
         stats.spaced=visibleArea();
         // Identify a face by the overlap of its entire projected interior.
@@ -1115,6 +1213,65 @@ public:
         return rims;
     }
 
+    // The diamond has a spare diagonal on one side. A closed island or
+    // summit can meet the frame after rotation even when the two outlines
+    // overlap almost everywhere. Mark the exterior components on both
+    // sides of the proposal. Only at a disputed contact, extend the common
+    // interior section through the same end strip used to sample the noise.
+    bool AlignFrameContacts(const MapDomain& map,const MapSymmetry& action,Point origin,
+        Mask& shape,const Mask& support,std::span<const std::size_t> station) const
+    {
+        Mask exterior(count_);
+        std::vector<Point> queue;
+        const auto offer=[&](Point p) {
+            if (p.x<0 || p.x>=columns_ || p.y<0 || p.y>=rows_ || exterior[Index(p)]) return;
+            exterior[Index(p)]=1;
+            queue.push_back(p);
+        };
+        for (int y=1;y<map.Extent();++y) {
+            const auto [a,b]=map.AxisRange(y);
+            if (a>b) continue;
+            for (int x:{a,b}) offer(Point{x,y}-origin);
+        }
+        for (std::size_t i=0;i<queue.size();++i) {
+            const auto p=queue[i];
+            for (auto d:Direction) {
+                const auto q=p+d;
+                if (map.Contains(q+origin) && Has(shape,q)==Has(shape,p)) offer(q);
+            }
+        }
+        const auto at=[&](std::size_t i){return Point{int(i%columns_),int(i/columns_)};};
+        Mask disputed;
+        for (std::size_t i=0;i<count_;++i) if (station[i]!=i && support[i]) {
+            const auto p=at(station[i]);
+            if (!map.Contains(p+origin)) continue;
+            for (int k=1;k<action.order;++k) {
+                const auto q=action.Map(p+origin,k)-origin;
+                if (!map.Contains(q+origin) || !Has(support,q) || Has(shape,p)!=Has(shape,q) ||
+                    exterior[Index(p)]==exterior[Index(q)]) continue;
+                if (disputed.empty()) disputed.resize(count_);
+                for (int j=0;j<action.order;++j) {
+                    const auto image=action.Map(p+origin,j)-origin;
+                    constexpr int w=MinimumPlateauSection;
+                    for (int y=std::max(0,image.y-w);y<=std::min(rows_-1,image.y+w);++y)
+                        for (int x=std::max(0,image.x-w);x<=std::min(columns_-1,image.x+w);++x)
+                            disputed[Index({x,y})]=1;
+                }
+                break;
+            }
+        }
+        if (disputed.empty()) return false;
+        bool changed=false;
+        for (std::size_t i=0;i<count_;++i) if (station[i]!=i && support[i] && disputed[i]) {
+            const auto p=at(station[i]);
+            if (!map.Contains(at(i)+origin)) continue;
+            bool inside=shape[station[i]]!=0;
+            for (int k=1;k<action.order && inside;++k) inside=Has(shape,action.Map(p+origin,k)-origin);
+            if (bool(shape[i])!=inside) { shape[i]=inside; changed=true; }
+        }
+        return changed;
+    }
+
 private:
     // An edited parent can cut through a sample box. Only an intact
     // box is eligible for another tier. Include the off-map closure.
@@ -1162,15 +1319,81 @@ private:
         return supported;
     }
 
+    // The low side of a shelf cut by the diamond can itself become a
+    // separate room. Treat it like a face during the noise survey, before
+    // there are any named curves or ports. A shallow bite in one shoulder
+    // must not create an access obligation on just a subset of its turns.
+    bool SmoothFrameRecesses(const MapDomain& map,const MapSymmetry& action,Point origin,
+        Mask& shape,const Mask& support,const std::vector<int>& labels,int minimum,int datum) const
+    {
+        std::vector<int> pocket(count_,-1);
+        std::vector<std::vector<Point>> parts;
+        for (int y=1;y<map.Extent();++y) {
+            const auto [a,b]=map.AxisRange(y);
+            if (a>b) continue;
+            for (int x:{a,b}) {
+                const auto start=Point{x,y}-origin;
+                if (!Has(support,start) || Has(shape,start) || pocket[Index(start)]>=0) continue;
+                const int id=int(parts.size());
+                auto& cells=parts.emplace_back(1,start);
+                pocket[Index(start)]=id;
+                int owner=-1;
+                bool free=true;
+                for (std::size_t i=0;i<cells.size();++i) for (auto d:Direction) {
+                    const auto q=cells[i]+d;
+                    if (Has(shape,q)) {
+                        if (owner>=0 && owner!=labels[Index(q)]) free=false;
+                        owner=labels[Index(q)];
+                    } else if (map.Contains(q+origin)) {
+                        if (!Has(support,q)) free=false;
+                        else if (pocket[Index(q)]<0) {
+                            pocket[Index(q)]=id;
+                            cells.push_back(q);
+                        }
+                    }
+                }
+                if (!free || owner<0 || int(cells.size())>=minimum) cells.clear();
+            }
+        }
+        // Require a complete permutation. One protected station, a second
+        // shelf, or a passage to a real lowland vetoes the entire group.
+        const int n=int(parts.size());
+        std::vector<int> peer(n,-1),visible(n);
+        for (int i=0;i<n;++i) for (auto p:parts[i]) {
+            visible[i]+=map.InsideLocalSize(p+origin,datum);
+            const auto q=action.Map(p+origin)-origin;
+            if (!map.Contains(q+origin) || Has(shape,q)) continue;
+            if (!Has(support,q) || pocket[Index(q)]<0 ||
+                (peer[i]>=0 && peer[i]!=pocket[Index(q)])) {peer[i]=-1;break;}
+            peer[i]=pocket[Index(q)];
+        }
+        bool changed=false;
+        for (int i=0;i<n;++i) {
+            int j=i,most=0,least=minimum,size=0;
+            for (int k=0;k<action.order && j>=0;++k,j=peer[j]) {
+                most=std::max(most,visible[j]);
+                least=std::min(least,visible[j]);
+                size=std::max(size,int(parts[j].size()));
+            }
+            if (j!=i) continue;
+            const bool outside=!most && size<=MaximumDiscardedLoopArea;
+            const bool partial=most>=MinimumConnectedRegionArea && least<MinimumConnectedRegionArea;
+            if (!outside && !partial) continue;
+            for (auto p:parts[i]) shape[Index(p)]=1;
+            changed=true;
+        }
+        return changed;
+    }
+
     // A visible edge can lie entirely outside LocalSize on the raised
     // side of one turn. A wide physical outline is not evidence that
     // the two landing levels have a common section. Extend only affected
     // first-tier lips into their own available room before pairing rims.
-    bool CompleteFrameLandings(const MapDomain& map,Point origin,Mask& shape,const Mask& support,
-        const std::vector<std::vector<Point>>& parts,const std::vector<int>& labels,int minimum) const
+    bool CompleteFrameLandings(const MapDomain& map,const MapSymmetry& action,Point origin,
+        Mask& shape,const Mask& support,const std::vector<std::vector<Point>>& parts,
+        const std::vector<int>& labels,int minimum,int datum,bool supportsUpper) const
     {
-        const auto& action=map.symmetry;
-        Mask deficient(parts.size());
+        Mask deficient(parts.size()),child;
         for (std::size_t id=0;id<parts.size();++id) {
             const auto& part=parts[id];
             if (int(part.size())<minimum) continue;
@@ -1184,13 +1407,33 @@ private:
                 bool live=true;
                 for (int k=0;k<action.order && live;++k) {
                     const auto q=action.Map(p,k);
-                    live=map.InsideLocalSize(q,0) && map.InsideLocalSize(q,4);
+                    live=map.InsideLocalSize(q,datum) && map.InsideLocalSize(q,datum+4);
                 }
                 if (live) shared.push_back({p.y,p.x,p.x+1});
                 else outer=true;
             }
-            deficient[id]=outer && area>=minimum && !RoomCentre(UnionRegionSpans(std::move(shared)),
-                action.center,MinimumPlateauSection);
+            if (!outer || area<minimum) continue;
+            deficient[id]=!RoomCentre(UnionRegionSpans(std::move(shared)),action.center,MinimumPlateauSection);
+            // A second shelf inherits a full square inset from this base.
+            // Only find room for it where that physical inset already exists.
+            if (!deficient[id] && supportsUpper) {
+                constexpr int pad=MinimumPlateauSection;
+                if (child.empty()) child=Interior(shape,pad,0,false);
+                std::vector<RegionSpan> inner,live;
+                for (auto local:part) {
+                    const auto p=local+origin;
+                    if (!map.Contains(p) || !child[Index(local)]) continue;
+                    bool fits=true;
+                    inner.push_back({p.y,p.x,p.x+1});
+                    for (int k=0;k<action.order && fits;++k) {
+                        const auto q=action.Map(p,k);
+                        fits=map.InsideLocalSize(q,datum+4) && map.InsideLocalSize(q,datum+8);
+                    }
+                    if (fits) live.push_back(inner.back());
+                }
+                deficient[id]=int(inner.size())>=minimum && RoomCentre(UnionRegionSpans(std::move(inner)),action.center,pad)
+                    && !RoomCentre(UnionRegionSpans(std::move(live)),action.center,pad);
+            }
         }
         if (std::ranges::none_of(deficient,[](auto v){return v;})) return false;
 
@@ -1634,8 +1877,39 @@ private:
             // The untrimmed count is a cheap necessary condition.
             const bool clipped=bounded && !join && !anchors.empty() &&
                 std::ranges::find(support,0)!=support.end();
+            // Required spans are added at full resolution. In the growth
+            // domain their supported sections can be disconnected, even
+            // when those spans already join them. Once the quota is met,
+            // only join components reachable by a full section. Otherwise
+            // an unreachable partner drains the entire optional frontier.
+            const auto reachableGroups=[&] {
+                Mask open(count_);
+                EachSquare(support,width,[&](Point p) {
+                    open[Index(p+Point{width/2,width/2})]=1;
+                });
+                std::vector<Point> queue;
+                int groups=0;
+                for (auto p:anchors) {
+                    if (roots[Index(p)]<0 || !Has(open,p)) continue;
+                    ++groups;
+                    queue.assign(1,p);
+                    open[Index(p)]=0;
+                    for (std::size_t k=0;k<queue.size();++k) for (auto d:Direction) {
+                        const auto q=queue[k]+d;
+                        if (!Has(open,q)) continue;
+                        open[Index(q)]=0;
+                        queue.push_back(q);
+                    }
+                }
+                return groups;
+            };
+            int groups=0;
             const auto enough=[&] {
-                if (areaTaken<target || parts>1) return false;
+                if (areaTaken<target) return false;
+                if (parts>1) {
+                    if (!groups) groups=reachableGroups();
+                    if (parts>groups) return false;
+                }
                 if (!clipped) return true;
                 const auto surviving=SupportedCells(result,SupportWidth());
                 int visible=0;
@@ -2296,7 +2570,7 @@ FreeComposition::Bands FreeComposition::Boundaries(const HeightField& map,std::u
     const int minimumFace=MinimumMainPlateauArea+int(ridges.strength*extra);
     const double ridgeFloor=water || !ridges.strength ? -std::numeric_limits<double>::infinity() :
         -8.*(1.-ridges.strength);
-    auto result=NoiseRegion(box).Bands(map,seed,stats,available,value,parent,open,minimumFace,ridgeFloor);
+    auto result=NoiseRegion(box).Bands(map,seed,stats,available,value,parent,open,minimumFace,ridgeFloor,tier+1<tiers);
     for (auto& band:result) {
         // Remove only enclosed noise specks wholly within the permitted
         // room. A reserved island, landing or home is never filled.
@@ -2569,7 +2843,8 @@ int PlanUpland(FreeComposition& art,HeightField& map,std::uint32_t seed,int dens
         // A wholly wet bottom has only the lake witness. Demanding
         // a second dry rim here would also demand ramps into water.
         const auto id=int(action.fronts.size());
-        action.fronts.push_back({center,center,id,4*tier,action.order,false,0,action.order,-1,enclosing});
+        const int period=action.riverOrder && Covers(shore,center) ? action.riverOrder : action.order;
+        action.fronts.push_back({center,center,id,4*tier,action.order,false,0,period,-1,enclosing});
         enclosing=id;
     }
     art.descentLevels=depth;
@@ -2579,6 +2854,35 @@ int PlanUpland(FreeComposition& art,HeightField& map,std::uint32_t seed,int dens
 
 int PlanUpperBanks(FreeComposition& art,HeightField& map,
     const ContactPlanner::Spans& valley,const ContactPlanner& contacts,std::vector<RegionGuide>& regions);
+
+void RegisterValleyFronts(HeightField& map,const std::vector<Contour>& cuts,bool divided)
+{
+    auto& group=map.symmetry;
+    const auto first=int(group.fronts.size());
+    // Open walls have no face slot. Resolve both ends of the
+    // permutation in the compact sequence of actual closed cuts.
+    std::vector<const Contour*> closed;
+    for (const auto& rim:cuts)
+        if (std::ranges::all_of(rim.Edges(),[&](auto e){return e.InMap(map);})) closed.push_back(&rim);
+    for (int i=0;i<int(closed.size());++i) {
+        const auto p=RoomCentre(MapInterior(map,{*closed[i]}),group.center,MinimumPlateauSection);
+        if (!p) throw std::runtime_error("missing valley interior");
+        // An island left inside the low cut is an upper face.
+        const bool hill=TwiceDirectedArea(closed[i]->Edges())<0;
+        int next=first+i;
+        // A connected floor can leave several distinct islands. The
+        // floor's divider flag describes the low side alone.
+        if (hill || (divided && !group.Reflection())) {
+            const auto target=group.Map(*p);
+            const auto peer=std::ranges::find_if(closed,[&](const auto* rim) {
+                return (TwiceDirectedArea(rim->Edges())<0)==hill && Covers(std::span(rim,1),target);
+            });
+            if (peer==closed.end()) throw std::runtime_error("unpaired valley tip");
+            next=first+int(peer-closed.begin());
+        }
+        group.fronts.push_back({*p,*p,next,0,next!=first+i ? 1 : group.order,hill,0,group.order});
+    }
+}
 
 // The valley, its water bodies and the inner rock are different faces.
 // A gap in the water does not raise the floor. Only disjoint low cuts
@@ -2612,24 +2916,7 @@ int PlanValleyRelief(FreeComposition& art,HeightField& map,const ContactPlanner:
         // same ownership, frontage and approach survey as a wet gorge.
         PlanUpperBanks(art,map,MapInterior(map,cuts),contacts,regions);
     } else {
-        const auto first=int(group.fronts.size());
-        for (int i=0;i<int(cuts.size());++i) {
-            // Open walls are paired by their actual exposed arcs.
-            if (std::ranges::any_of(cuts[i].Edges(),[&](auto e){return !e.InMap(map);})) continue;
-            const auto p=RoomCentre(MapInterior(map,{cuts[i]}),group.center,MinimumPlateauSection);
-            if (!p) throw std::runtime_error("missing valley interior");
-            const bool paired=valley.divided && !group.Reflection();
-            int next=first+i;
-            if (paired) {
-                const auto target=group.Map(*p);
-                const auto peer=std::ranges::find_if(cuts,[&](const auto& rim) {
-                    return Covers(std::span(&rim,1),target);
-                });
-                if (peer==cuts.end()) throw std::runtime_error("unpaired valley tip");
-                next=first+int(peer-cuts.begin());
-            }
-            group.fronts.push_back({*p,*p,next,0,paired ? 1 : group.order,false,0,group.order});
-        }
+        RegisterValleyFronts(map,cuts,valley.divided);
         auto upper=CombineRegionRims(MapRims(map),cuts,RimOperation::Subtract);
         if ((art.drainage==InlandWater::Parallel || art.wet==FreeComposition::Through ||
             art.wet==FreeComposition::Fork) && art.shoreContact && contacts.coast) {
@@ -3109,7 +3396,12 @@ int FreeComposition::GrowRanges(HeightField& map,int density,std::uint32_t seed,
                 const auto at=RoomCentre(MapInterior(map,{rim}),action.center,1);
                 if (!at) throw std::runtime_error("empty common cut");
                 const int id=int(action.fronts.size());
-                action.fronts.push_back({*at,*at,id,0,action.order,false,0,action.order});
+                // A common cut around a central basin follows the actual
+                // exchange of its banks. Several adjacent home sectors
+                // can descend to the same arm of the lower floor.
+                const int period=action.riverOrder && banks.Contains(action.center) &&
+                    Covers(std::span(&rim,1),action.center) ? action.riverOrder : action.order;
+                action.fronts.push_back({*at,*at,id,0,action.order,false,0,period});
             }
             const auto frameId=regions.size();
             regions.push_back({0,4,std::move(rims)});

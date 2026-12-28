@@ -350,7 +350,29 @@ try
     Check(!access.Accept(wall,verifyUndo),"P10: walk graph not restored after rollback");
     access.Undo(verifyUndo);
 
-    std::cout<<"PASS PassageObstructions (Cliff + Shore attribution, walk evidence)\n";
+    // A collision beside a corner belongs to the cut only with two
+    // independent lost faces. A fixed face cannot authorize an exchange.
+    int corners=0;
+    for (Point p:{Point{17,25},Point{81,122}}) for (int k=0;k<4;++k)
+        for (int a=0;a<3;++a) for (int b=0;b<3;++b) {
+            const Point u=Direction[k],v=Direction[(k+1)%4];
+            PassageWitness w;
+            w.cut.push_back(p);
+            const auto add=[&](Point cell,int state) {
+                if (!state) return;
+                PassageObstruction face;
+                face.cell=cell;
+                face.fixedContact=state==2;
+                w.obstructions.push_back(face);
+            };
+            add(p+u,a);add(p+v,b);add(p-u,1);
+            if (!w.BordersCut(p+v) || !w.BordersCut(p+u) || w.BordersCut(p+u+u)
+                || w.BordersCut(p+u+v)!=(a==1 && b==1))
+                throw std::runtime_error("incorrect corner ownership");
+            ++corners;
+        }
+    std::cout<<"PASS PassageObstructions (Cliff + Shore attribution, walk evidence, "
+        <<corners<<" corner variants)\n";
     return 0;
 }
 catch (const std::exception& e)

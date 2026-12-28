@@ -58,9 +58,56 @@ void Inlet(int turn,int side,int depth,int width,int offset,bool detached=false)
     if (bank.rims.size()!=1 || bank.area!=RegionArea(map,RegionInterior(bank.rims,map.Extent())) ||
         map.HasFilledLevels()) throw std::runtime_error("lost bank or premature surface");
 }
+
+// Projected new land commits the entire orbit. Test intervals where
+// the first pair clashes at a narrow central bank, incomplete orbits,
+// and a choice with the same geometry across a forbidden team link.
+void CheckProjectedOrbit(int order,int length,int station,int condition)
+{
+    using T=MapSymmetry::Transform;
+    constexpr Point center{140,140};
+    const MapSymmetry action{order==4 ? T::Rotate : T::Center,order,280,center};
+    const int r=order==4 ? 13 : 5;
+    std::vector<BankApproach> seats;
+    const auto add=[&](int row,bool complete) {
+        for (int k=0;k<order;++k) {
+            if (!complete && k==order-1) continue;
+            auto a=action.Map(center+Point{-length-r,row},k),b=action.Map(center+Point{-r,row},k);
+            int from=k+2,to=1;
+            if (b<a) {std::swap(a,b);std::swap(from,to);}
+            seats.push_back({a,b,from,to,length});
+        }
+    };
+    if (order==2) add(0,true);
+    add(station,condition!=1);
+    std::vector<int> teams(order+2,1);
+    if (condition==2) teams.back()=2;
+    const CrossingForest forest(teams,seats,{},&action);
+    if (forest.sites.size()!=(condition==0 ? std::size_t(order) : 0u))
+        throw std::logic_error("incomplete or conflicting projected landing orbit");
+    std::set<int> joined;
+    for (const auto& site:forest.sites) {
+        joined.insert(site.from);joined.insert(site.to);
+        for (int k=1;k<order;++k) {
+            auto a=action.Map(site.a,k),b=action.Map(site.b,k);
+            if (b<a) std::swap(a,b);
+            if (std::ranges::none_of(forest.sites,[&](const auto& s){return s.a==a && s.b==b;}))
+                throw std::logic_error("missing symmetric landing");
+        }
+    }
+    if (condition==0 && int(joined.size())!=order+1)
+        throw std::logic_error("wrong banks in landing orbit");
+}
 }
 int main()
 {
+    int orbits=0;
+    for (int n:{2,4}) for (int span:{23,26,32}) for (int station:{-7,-6,6,7})
+        for (int condition:{0,1,2}) {
+            CheckProjectedOrbit(n,span,station,condition);
+            ++orbits;
+        }
+    std::cout<<"projected landing orbits "<<orbits<<" passed\n";
     int passed=0,failed=0;
     for (int k=0;k<4;++k) for (int side:{-1,1}) for (int depth:{1,3,9,24,25,26})
         for (int width:{1,2,3}) for (int offset:{4,11}) {

@@ -3,6 +3,7 @@
 #include "RiverCourse.h"
 #include "RegionalPlan.h"
 #include "GameplaySymmetry.h"
+#include "FrameContacts.h"
 #include "../MapGenerator/MapGenControls.h"
 
 #include <algorithm>
@@ -36,6 +37,84 @@ std::vector<Contour> ClipBanks(const HeightField& boundary,const WaterBody& regi
         banks.insert(banks.end(),std::make_move_iterator(clipped.begin()),std::make_move_iterator(clipped.end()));
     }
     return banks;
+}
+
+// A one-cell tangent splits an otherwise continuous bank into two
+// apparent exits. Remove only a free exterior tip, using the same test
+// as relief outlines. Keep actual mouths and the last open frontage.
+bool TrimIncidentalContacts(const MapDomain& map,WaterBody& body,std::span<const Contour> shores,
+    std::span<const RegionSpan> inside)
+{
+    const auto openings=std::ranges::count_if(shores,[](const Contour& bank){return !bank.closed;});
+    if (!openings) return false;
+    // The short diagonal can leave a single dry row instead of a wet
+    // tangent. That row has no edge-neighbour through the corner. Give
+    // it the same continuous bank, with one full dry cell to spare.
+    const auto wet=[&](Point p){return map.Contains(p) && Covers(inside,p);};
+    std::vector<RegionSpan> cut;
+    int trimmed=0;
+    for (int y=1;y<map.Extent();++y) {
+        const auto [first,last]=map.AxisRange(y);
+        if (last<=first) continue;
+        for (int x:{first,last}) for (int k=0;k<4;++k) {
+            const Point r{x,y},a=Direction[k],b=Direction[(k+1)%4];
+            if (map.Contains(r-a) || map.Contains(r-b)) continue;
+            const bool atEdge=wet(r);
+            const auto p=atEdge ? r : r+a;
+            if (!wet(p) || wet(p-b) || !IsolatedSquareCorner(map,p,a,b,wet)) continue;
+            const auto live=[&](Point q){return map.InsideLocalSize(q,body.level);};
+            if (live(p) || (atEdge && (live(p+a) || live(p+b)))) continue;
+            std::vector<RegionSpan> part{{p.y,p.x,p.x+1}};
+            if (atEdge) for (auto q:{p+a,p+b}) part.push_back({q.y,q.x,q.x+1});
+            part=UnionRegionSpans(std::move(part));
+            if (body.CarriesReach(part) || std::ranges::any_of(body.openMouths,[&](const auto& entry) {
+                return Covers(part,entry.first) || Covers(part,entry.second.lip);
+            })) continue;
+            trimmed+=atEdge;
+            if (trimmed>=openings) return false;
+            cut.insert(cut.end(),part.begin(),part.end());
+        }
+    }
+    if (cut.empty()) return false;
+    auto trim=OutlineRegionSpans(UnionRegionSpans(std::move(cut)),false);
+    body.rims=CombineRegionRims(body.rims,trim,RimOperation::Subtract,false);
+    return true;
+}
+
+// Clipping an open water body can leave a separate dry cap beyond
+// the playable frame. Only absorb a complete, unreserved component.
+// A short arc on a larger bank is not evidence that the bank is expendable.
+bool AbsorbExteriorCaps(const MapDomain& map,WaterBody& body,std::span<const Contour> banks,
+    std::span<const RegionSpan> clearings,std::span<const RegionSpan> occupied)
+{
+    const auto exterior=[&](Point p){return !map.InsideLocalSize(p,body.level);};
+    if (std::ranges::none_of(banks,[&](const auto& arc){
+        return !arc.closed && std::ranges::all_of(arc.Edges(),[&](auto e){return exterior(e.high);});
+    })) return false;
+
+    std::vector<Contour> caps;
+    auto dry=CombineRegionRims(MapRims(map),body.rims,RimOperation::Subtract);
+    for (auto& rim:dry) {
+        const int area=TwiceDirectedArea(rim.Edges());
+        if (area<=0 || area>=2*MinimumConnectedRegionArea ||
+            std::ranges::all_of(rim.Edges(),[&](auto e){return e.InMap(map);})) continue;
+        const auto free=[&](RegionSpan row) {
+            for (int x=row.first;x<row.past;++x) {
+                const Point p{x,row.y};
+                if (!exterior(p) || Covers(occupied,p) || Covers(body.rims,p)) return false;
+                // Distinct river margins arrive concatenated in body
+                // order. A binary search across those runs can miss one.
+                if (std::ranges::any_of(clearings,[&](RegionSpan r) {
+                    return r.y==p.y && r.first<=p.x && p.x<r.past;
+                })) return false;
+            }
+            return true;
+        };
+        if (std::ranges::all_of(MapInterior(map,{rim}),free)) caps.push_back(std::move(rim));
+    }
+    if (caps.empty()) return false;
+    body.rims=CombineRegionRims(body.rims,caps,RimOperation::Join,false);
+    return true;
 }
 
 unsigned MapEdges(const MapDomain& map,Point at)
@@ -336,6 +415,14 @@ int PlanBody(const HeightField& boundary,WaterPlan& plan,WaterBody region,
     region.lakeFollowsRims=whole(region.lakeBasins);
     region.seaFollowsRims=whole(region.seaBasins);
     const auto occupied=plan.SurveyExtent(boundary);
+    if (TrimIncidentalContacts(boundary,region,shores,inside)) {
+        shores=ClipBanks(boundary,region,plan.regions.size()+1);
+        inside=RegionInterior(region.rims,boundary.Extent());
+    }
+    if (AbsorbExteriorCaps(boundary,region,shores,clearings,occupied)) {
+        shores=ClipBanks(boundary,region,plan.regions.size()+1);
+        inside=RegionInterior(region.rims,boundary.Extent());
+    }
     const auto survey=[&]() {
         if (region.kind==WaterKind::River) {
             if (shores.size()<(region.lakeMouths.empty() ? 2u : 1u)) return 0;
@@ -541,6 +628,8 @@ WaterPlan PlanBroadLake(const HeightField& map,int target,int openSide,std::uint
 
 }
 
+constexpr int MinimumDryGap=6;
+
 void CloseNarrowGaps(const MapDomain& map,std::vector<Contour>& rims)
 {
     // The same interval operation on both axes. Transposition
@@ -558,7 +647,7 @@ void CloseNarrowGaps(const MapDomain& map,std::vector<Contour>& rims)
     for (int axis=0; axis<2; ++axis) {
         std::vector<RegionSpan> joined;
         for (auto r : RegionInterior(rims,map.Extent())) {
-            if (!joined.empty() && r.y==joined.back().y && r.first-joined.back().past<6)
+            if (!joined.empty() && r.y==joined.back().y && r.first-joined.back().past<MinimumDryGap)
                 joined.back().past=r.past;
             else joined.push_back(r);
         }
@@ -599,6 +688,107 @@ std::vector<RegionSpan> ConnectMouthEdges(const MapDomain& map,std::vector<Conto
     return rows;
 }
 
+// Two separate through channels share one dry shoulder. The survey of
+// the first bank uses a diamond and the incoming bank a square. Their
+// sum has axial radius 2r and diagonal (taxicab) radius 3r. Split that
+// envelope at the midpoints of opposing contacts, independent of which
+// channel is registered first. Integer rounding leaves a dry face on
+// either side. A confluence, river station or outlet must survive.
+static void ShareRiverShoulders(const MapDomain& map,std::vector<WaterBody>& systems)
+{
+    if (systems.size()<2) return;
+    constexpr int r=ShoreClearance;
+    std::vector<std::vector<Point>> banks;
+    for (const auto& body:systems) {
+        auto& bank=banks.emplace_back();
+        for (const auto& rim:body.rims) for (auto edge:rim.Edges())
+            if (edge.InMap(map)) bank.push_back(edge.high);
+        std::ranges::sort(bank);
+        bank.erase(std::unique(bank.begin(),bank.end()),bank.end());
+    }
+    std::vector<RegionSpan> strip;
+    for (std::size_t i=0;i<banks.size();++i) for (std::size_t j=0;j<i;++j) {
+        const auto& left=banks[i];
+        const auto& right=banks[j];
+        // A cap can see a whole flank of the other channel. Splitting
+        // every oblique chord would shave off both caps. Keep opposing
+        // contacts within one grid step of both nearest fronts, measured
+        // in thirds of the square-plus-diamond clearance.
+        std::vector<int> from(left.size(),6*r+1),to(right.size(),6*r+1);
+        struct Contact {std::size_t a,b; int distance;};
+        std::vector<Contact> conflicts;
+        for (std::size_t a=0;a<left.size();++a) {
+            const auto p=left[a];
+            for (auto it=std::ranges::lower_bound(right,p.x-2*r,{},&Point::x);
+                it!=right.end() && it->x<=p.x+2*r;++it) {
+                const int dx=std::abs(it->x-p.x),dy=std::abs(it->y-p.y);
+                const int distance=std::max({3*dx,3*dy,2*(dx+dy)});
+                if (distance>6*r) continue;
+                const auto b=std::size_t(it-right.begin());
+                from[a]=std::min(from[a],distance);
+                to[b]=std::min(to[b],distance);
+                conflicts.push_back({a,b,distance});
+            }
+        }
+        std::set<Point> centers;
+        for (auto [a,b,d]:conflicts) if (d<=std::min(from[a],to[b])+3)
+            centers.insert(left[a]+right[b]);
+        for (const auto mid:centers) {
+            for (int y=std::max(0,(mid.y-2*r-1)/2);y<=std::min(map.Extent()-1,(mid.y+2*r+2)/2);++y) {
+                const int span=std::min(2*r+2,3*r+2-std::abs(2*y-mid.y));
+                const auto [first,last]=map.AxisRange(y);
+                const int lo=std::max(first,(mid.x-span+1)/2),hi=std::min(last,(mid.x+span)/2);
+                if (lo<=hi) strip.push_back({y,lo,hi+1});
+            }
+        }
+    }
+    if (strip.empty()) return;
+    auto cut=OutlineRegionSpans(UnionRegionSpans(std::move(strip)),true);
+    std::vector<std::vector<Contour>> result;
+    for (const auto& body:systems) {
+        auto& rims=result.emplace_back(CombineRegionRims(body.rims,cut,RimOperation::Subtract,false));
+        const auto part=MapInterior(map,rims);
+        const auto kept=[&](const auto& path) {
+            return std::ranges::all_of(path,[&](Point p){return !map.Contains(p) || Covers(part,p);});
+        };
+        if (!kept(body.course) || !std::ranges::all_of(body.tributaries,kept)
+            || !std::ranges::all_of(body.joinedRivers,kept)
+            || !ConnectedInLocalSize(map,rims,body.level)) return;
+    }
+    for (std::size_t i=0;i<systems.size();++i) {
+        auto& body=systems[i];
+        auto& rims=result[i];
+        // The interior stations are still a draft. Re-centre a station
+        // whose section was narrowed by this split, leaving both lips
+        // and all joins in place. Measure both sides on the new ribbon.
+        const auto inside=MapInterior(map,rims);
+        const auto was=MapInterior(map,body.rims);
+        const auto adjust=[&](auto& course) {
+            const auto source=course;
+            for (std::size_t j=1;j+1<course.size();++j) {
+                auto& p=course[j];
+                if (body.openMouths.contains(p)) continue;
+                const auto t=source[j+1]-source[j-1];
+                const auto length=std::hypot(t.x,t.y);
+                if (!length) continue;
+                const auto step=[&](int n) {
+                    return p+Point{int(std::lround(-n*t.y/length)),int(std::lround(n*t.x/length))};
+                };
+                const auto side=[&](int sign) {
+                    int n=0;
+                    while (Covers(inside,step(sign*(n+1)))) ++n;
+                    return sign*n;
+                };
+                const int a=side(-1),b=side(1);
+                if (Covers(was,step(a-1)) || Covers(was,step(b+1))) p=step((a+b)/2);
+            }
+        };
+        adjust(body.course);
+        for (auto& path:body.joinedRivers) adjust(path);
+        body.rims=std::move(rims);
+    }
+}
+
 std::vector<WaterBody> MergeRiverPaths(const MapDomain& map,std::vector<WaterBody> paths)
 {
     // Connectivity is determined on the in-frame ribbons, not their
@@ -618,11 +808,60 @@ std::vector<WaterBody> MergeRiverPaths(const MapDomain& map,std::vector<WaterBod
         CloseNarrowGaps(map,body.rims);
         ConnectMouthEdges(map,body.rims);
     }
+    ShareRiverShoulders(map,systems);
     return systems;
 }
 
+// Both reaches already have their surveyed widths and shared mouth.
+// Only the outward additions made to vary diagonal runs may give way.
+// A tip can be peeled if its remaining neighbours still meet along
+// the inside row and the edit cannot reopen a short dry cleft.
+static int FitRiverMargins(const MapDomain& map,const RiverMargins& margins,
+    std::span<const RegionSpan> trunk,std::span<const RegionSpan> arm,
+    std::vector<RegionSpan>& rows,const std::set<Point>& stations,int excess)
+{
+    struct Tip { std::size_t row; int side,depth; Point at; };
+    std::vector<Tip> options;
+    const auto adjustable=[&](Point p) {
+        return (Covers(margins.trunk,p) && !Covers(arm,p)) ||
+               (Covers(margins.arm,p) && !Covers(trunk,p));
+    };
+    for (std::size_t i=0;i<rows.size();++i) for (int side:{-1,1}) {
+        const auto& r=rows[i];
+        const int x=side<0 ? r.first : r.past-1;
+        const auto begin=options.size();
+        for (int t=0;t<r.past-r.first-1;++t) {
+            const Point p{x-side*t,r.y};
+            if (!adjustable(p) || !map.InsideLocalSize(p,0) || stations.contains(p)) break;
+            options.push_back({i,side,0,p});
+        }
+        for (auto j=begin;j<options.size();++j) options[j].depth=int(options.size()-j);
+    }
+    // Reduce the most pronounced protrusions before touching small ones.
+    std::ranges::stable_sort(options,std::greater{},&Tip::depth);
+    int removed=0;
+    for (const auto& tip:options) {
+        if (removed>=excess) break;
+        auto& row=rows[tip.row];
+        const auto p=tip.at;
+        if ((tip.side<0 ? row.first : row.past-1)!=p.x || row.past-row.first<=1) continue;
+        const auto clear=[&](int dy) {
+            if (Covers(rows,p+Point{0,dy})) return Covers(rows,p+Point{-tip.side,dy});
+            for (int j=2;j<MinimumDryGap;++j)
+                if (Covers(rows,p+Point{0,j*dy})) return false;
+            return true;
+        };
+        if ((Covers(rows,p+Point{0,-1}) && Covers(rows,p+Point{0,1})) || !clear(-1) || !clear(1)) continue;
+        if (tip.side<0) ++row.first;
+        else --row.past;
+        ++removed;
+    }
+    return removed;
+}
+
 std::optional<WaterBody> JoinTributary(const HeightField& map,const WaterBody& river,
-    WaterBody branch,int branchWidth,int areaLimit,TributarySource source,std::string* issue)
+    WaterBody branch,int branchWidth,int areaLimit,TributarySource source,std::string* issue,
+    const RiverMargins* margins)
 {
     const auto reject=[&](std::string what)->std::optional<WaterBody> {
         if (issue) *issue=std::move(what);
@@ -660,7 +899,16 @@ std::optional<WaterBody> JoinTributary(const HeightField& map,const WaterBody& r
     }
     auto rows=ConnectMouthEdges(map,joined);
     if (!std::ranges::all_of(branch.course,[&](Point at){ return Covers(rows,at); })) return reject("exposed course");
-    const int size=RegionArea(map,rows);
+    int size=RegionArea(map,rows);
+    if (size>areaLimit && margins) {
+        const int excess=size-areaLimit;
+        std::set<Point> stations(river.course.begin(),river.course.end());
+        stations.insert(branch.course.begin(),branch.course.end());
+        if (FitRiverMargins(map,*margins,trunk,arm,rows,stations,excess)==excess) {
+            joined=OutlineRegionSpans(rows,false);
+            size=RegionArea(map,rows);
+        }
+    }
     if (size>areaLimit) return reject("area "+std::to_string(size)+" exceeds "+std::to_string(areaLimit));
     if (RegionComponents(rows).size()!=1) return reject("separated reaches");
     auto network=river;
@@ -1589,6 +1837,17 @@ std::set<Point> WaterPlan::RetainedEndpoints(const MapDomain& domain) const
         if (Covers(region.rims,p)) result.insert(p);
     });
     return result;
+}
+
+// A shortcut from a moved junction to the rim can cross a settled
+// home without touching its plot boundary. Retain the incident face
+// of the home centre along with the actual channel endpoints.
+std::set<Point> WaterPlan::BoundaryLandmarks(const MapDomain& domain) const
+{
+    auto points=RetainedEndpoints(domain);
+    for (const auto& slot:settlement.slots)
+        if (domain.Contains(slot.target)) points.insert(slot.target);
+    return points;
 }
 
 bool FinalizeBankGuides(HeightField& ground,WaterPlan& plan,CurveRegionValues& wet,
