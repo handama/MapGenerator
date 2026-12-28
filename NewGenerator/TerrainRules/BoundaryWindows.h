@@ -183,7 +183,8 @@ private:
     friend class TerrainGeneration;
     static FilledBoundarySurface FillBoundarySurface(const MapDomain& domain,int baseLevel,
         std::span<const Contour> contours,std::span<const BoundaryFill> fills,
-        std::span<const NativeRegionBoundary> nativeRegions,bool hasWater);
+        std::span<const NativeRegionBoundary> nativeRegions,bool hasWater,
+        const std::vector<bool>* scope=nullptr);
     FilledBoundarySurface(const MapDomain& domain,std::vector<int> levels);
 };
 

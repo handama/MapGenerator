@@ -67,6 +67,14 @@
     <ClCompile Include="JunctionPlan.cpp" />
     <ClCompile Include="Main.cpp" />
     <ClCompile Include="TerrainSvg.cpp" />
+    <ClInclude Include="Selection.h" />
+    <ClCompile Include="Selection.cpp" />
+    <ClCompile Include="SelectionPlan.cpp" />
+    <ClCompile Include="SelectionFixtures.cpp" />
+    <ClInclude Include="SelectionBridges.h" />
+    <ClCompile Include="SelectionBridges.cpp" />
+    <ClInclude Include="SelectionFinishing.h" />
+    <ClCompile Include="SelectionFinishing.cpp" />
     <ClCompile Include="DistrictLinks.cpp" />
     <ClCompile Include="RoadLayout.cpp" />
     <ClCompile Include="TrailLayout.cpp" />

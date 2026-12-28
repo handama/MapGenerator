@@ -232,6 +232,14 @@ MapGenRoads::BridgeLanding BridgeSpan::Landing(int station) const
     return MapGenRoads::LowBridgeLanding(p.x,p.y,level,RowType(*this,station));
 }
 
+std::optional<DeckFrame> BridgeSpan::Deck(int row,int lane) const
+{
+    if (row<DeckFirst() || row>=DeckPast() || std::abs(lane)>(elevated ? 0 : 1)
+        || std::ranges::find(piers,row)!=piers.end()) return {};
+    const int frame=elevated ? Art::IntactHighFrame(AlongX()) : lane+1;
+    return DeckFrame{std::uint8_t(RowType(*this,row)),std::uint8_t(frame)};
+}
+
 std::optional<FixedTerrainPiece> BridgeSpan::HeadAt(const CliffRules& rules,RimEdge bank,int datum,bool paved,bool wet)
 {
     const auto& head=NativeHead(Direction[bank.outward]);
@@ -1145,12 +1153,11 @@ BridgeLayer StageGroundBridges(const PathBridges& plan,const MapDomain& domain,
         const int half=span.elevated ? 0 : 1;
         for (int i=span.DeckFirst(); i<span.DeckPast(); ++i) for (int lane=-half; lane<=half; ++lane) {
             const auto p=span.At(i,lane);
-            if (!domain.Contains(p) || std::ranges::find(span.piers,i)!=span.piers.end()) continue;
-            const auto type=RowType(span,i);
-            const auto frame=span.elevated ? Art::IntactHighFrame(span.AlongX()) : lane+1;
-            if (!layer.emplace(p,DeckFrame{std::uint8_t(type),std::uint8_t(frame)}).second)
+            const auto image=span.Deck(i,lane);
+            if (!domain.Contains(p) || !image) continue;
+            if (!layer.emplace(p,*image).second)
                 throw std::runtime_error("duplicate bridge overlay at "+Location(p));
-            if (log.is_open()) log<<bridge.node<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<type<<'\t'<<frame<<'\n';
+            if (log.is_open()) log<<bridge.node<<'\t'<<p.x<<'\t'<<p.y<<'\t'<<int(image->type)<<'\t'<<int(image->frame)<<'\n';
         }
     }
     return layer;
@@ -1279,7 +1286,8 @@ bool PathBridge::FitsSurface(const MapDomain& domain,const CliffRules& rules,std
     return true;
 }
 
-std::vector<BridgeSpan> ReadIntactSpans(const MapDomain& domain,const CliffRules& rules,std::span<const MapCell> cells)
+std::vector<BridgeSpan> ReadIntactSpans(const MapDomain& domain,const CliffRules& rules,
+    std::span<const MapCell> cells,const BridgeSpan* only)
 {
     std::vector<BridgeSpan> found;
     std::set<Point> claimed;
@@ -1299,7 +1307,9 @@ std::vector<BridgeSpan> ReadIntactSpans(const MapDomain& domain,const CliffRules
                 throw std::runtime_error("invalid bridge head at "+Location(at));
         }
     };
-    for (int y=0; y<domain.Extent(); ++y) for (int x=0; x<domain.Extent(); ++x) {
+    const auto begin=only ? only->At(only->DeckFirst()) : Point{};
+    const auto pastEnd=only ? begin+Point{1,1} : Point{domain.Extent(),domain.Extent()};
+    for (int y=begin.y; y<pastEnd.y; ++y) for (int x=begin.x; x<pastEnd.x; ++x) {
         const Point first{x,y};
         if (!domain.Contains(first)) continue;
         const auto& head=cells[domain.Index(first)];
@@ -1420,6 +1430,14 @@ std::vector<BridgeSpan> ReadIntactSpans(const MapDomain& domain,const CliffRules
             CheckLanding(landing,domain,rules,cells);
         }
         found.push_back(span);
+    }
+    if (only) {
+        if (found.size()!=1 || found.front().first!=only->first || found.front().last!=only->last
+            || found.front().level!=only->level || found.front().paved!=only->paved
+            || found.front().elevated!=only->elevated || found.front().exitSide!=only->exitSide
+            || found.front().piers!=only->piers)
+            throw std::runtime_error("bridge does not match retained banks at "+Location(begin));
+        return found;
     }
     if (nativeHeads!=paired) throw std::runtime_error("orphan bridge head");
     if (claimed.size()!=covered) throw std::runtime_error("orphan bridge overlay");

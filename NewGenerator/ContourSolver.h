@@ -61,6 +61,9 @@ struct TerrainDraft {
     // Low bridge lanes replace the floor. The bank cannot use a
     // sideways step across the deck, even at a dry landing.
     std::array<std::vector<Point>,2> groundDecks{};
+    // Only the image owning the matching socket counts as a neighbour.
+    // An adjacent raised sub-tile need not even belong to that image.
+    std::map<std::tuple<BoundaryFamily,CliffPort,int>,int> retainedArt{};
     bool OpenGround(std::size_t index) const {
         return !boundaryClearance.empty() && boundaryClearance[index];
     }
@@ -231,12 +234,21 @@ void AppendReconnectPassageContacts(
 class PathGraph;
 struct PathSection;
 struct GenerationOptions;
+struct SelectionOptions;
+struct SelectionResult;
+struct SelectionPlan;
+struct SelectionScene;
 
 class TerrainGeneration {
 public:
     static void Generate(GenerationOptions& settings,const std::filesystem::path& executable,const char*& stage);
 
 private:
+    static SelectionResult CompleteSelection(const MapDomain& map,const CliffRules& rules,
+        const SelectionOptions& options,const std::function<void(const char*)>& next);
+    static void CompleteBoundaries(const MapDomain& map,const CliffRules& rules,
+        const SelectionOptions& options,const SelectionScene& scene,SelectionPlan& plan,
+        TerrainDraft& fixed,SelectionResult& result);
     static void DecorateLandforms(class PlayableMap& world,int wave);
     struct NativePaving {
         std::vector<Contour> contours;

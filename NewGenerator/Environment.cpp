@@ -65,8 +65,16 @@ void PlayableMap::DressSurface(const PlayOptions& options)
     // A start reserves a buildable surface, not its paint. Use the same
     // patches on both sides of a plot edge. Check the entire transition
     // family now, before the single final LAT pass chooses the actual mask.
-    const auto canPaint=[&](std::size_t i,Cover type) {
+    const auto canPaint=[&](Point p,std::size_t i,Cover type) {
         const auto& style=rules.Style(type);
+        // A fixed neighbour can be extended only through an open edge
+        // of its existing native LAT mask.
+        if (!selection.empty()) for (int d=0;d<4;++d) {
+            const auto q=p+Direction[d];
+            if (!domain.Contains(q)) continue;
+            const auto tile=cells[domain.Index(q)].tile;
+            if (style.Owns(tile) && tile!=style.plain && ((tile-style.transition)&(1<<(d^2)))) return false;
+        }
         return style.Active() && (owner[i]<0 || style.buildable);
     };
     Each([&](Point p,std::size_t i) {
@@ -80,10 +88,23 @@ void PlayableMap::DressSurface(const PlayOptions& options)
             const int cutoff=kind[i]==1 ? 128-2*std::max(0,wet-50) : -129+2*std::max(0,50-wet);
             const auto type=Noise(p,9,key^0x37d2u)>cutoff ? Cover::Dark :
                 Noise(p,11,key^0x9b13u)<0 ? Cover::Beach : Cover::Gravel;
-            if (canPaint(i,type)) material[i]=type;
+            if (canPaint(p,i,type)) material[i]=type;
             return;
         }
         if (c.overlay!=255) return;
+        // Even a single vacant cell can complete an existing patch.
+        // Never request a mask update on the far side of the selection.
+        if (!selection.empty() && int(CoordinateHash(p.x,p.y,salt^0x4c4154u)%100)<density) {
+            for (auto d : Direction) {
+                const auto q=p+d;
+                if (!domain.Contains(q)) continue;
+                const auto& peer=cells[domain.Index(q)];
+                const auto type=rules.MaterialOf(peer.tile);
+                if (peer.elevation!=c.elevation || type==Cover::Clear || !canPaint(p,i,type)) continue;
+                material[i]=type;
+                return;
+            }
+        }
         open[i]=true;
         const auto order=CoordinateHash(p.x,p.y,salt);
         if (order*Unit<chance) seeds.emplace_back(order,p);
@@ -98,7 +119,7 @@ void PlayableMap::DressSurface(const PlayOptions& options)
         if (material[i]!=Cover::Clear) continue;
         const auto roll=int(CoordinateHash(p.x,p.y,salt^0xa7109u)%100);
         const auto type=roll<dark ? Cover::Dark : roll<dark+gravel ? Cover::Gravel : Cover::Beach;
-        if (!canPaint(i,type)) continue;
+        if (!canPaint(p,i,type)) continue;
         const double extent=std::pow(10.,CoordinateHash(p.x,p.y,salt^0xb106u)*Unit);
         int count=std::max(1,int(std::lround(scale*(.55+.012*shares[int(type)])*9*extent)));
         using Entry=std::pair<double,Point>;
@@ -115,7 +136,7 @@ void PlayableMap::DressSurface(const PlayOptions& options)
                 if (!domain.Contains(q)) continue;
                 const auto j=domain.Index(q);
                 if (seen[j]==stamp || !open[j] || material[j]!=Cover::Clear ||
-                    cells[j].elevation!=cells[i].elevation || !canPaint(j,type)) continue;
+                    cells[j].elevation!=cells[i].elevation || !canPaint(q,j,type)) continue;
                 seen[j]=stamp;
                 const auto delta=q-p;
                 pending.emplace(std::hypot(delta.x,delta.y)+Noise(q,4,salt^order)/36.,q);
@@ -136,7 +157,7 @@ void PlayableMap::DressSurface(const PlayOptions& options)
             if (!domain.Contains(q)) continue;
             const auto j=domain.Index(q);
             const auto& c=cells[j];
-            if ((!open[j] && !(base && owner[j]>=0)) || !canPaint(j,Cover::Pavement) || c.tile || c.overlay!=255 || c.slope ||
+            if ((!open[j] && !(base && owner[j]>=0)) || !canPaint(q,j,Cover::Pavement) || c.tile || c.overlay!=255 || c.slope ||
                 c.elevation!=cells[domain.Index(p)].elevation || walkable[j]<0) continue;
             const int dx=x-std::clamp(x,0,width-1),dy=y-std::clamp(y,0,height-1);
             const double a=(u*dx+v*dy)/reach,b=(u*dy-v*dx)/spread;
@@ -260,7 +281,9 @@ void PlayableMap::ScatterNature(const PlayOptions& options,std::span<const std::
     std::vector<Point> fringe;
     double grove=0.;
     int area=0;
-    Each([&](Point p,std::size_t i) {
+    // Keep the same per-cell tree density on a small selection and
+    // account for existing banks just outside its boundary.
+    EachMapCell([&](Point p,std::size_t i) {
         if (owner[i]>=0) { fringe.push_back(p); base[i]=0; }
         const auto* piece=rules.DecodeShape(cells[i].tile);
         if (piece && piece->family==BoundaryFamily::Shore) {
@@ -366,6 +389,12 @@ void PlayableMap::CheckRegionalAccess(std::span<const std::uint8_t> slopes) cons
 namespace NewGenerator
 {
 std::string_view PlayableMap::SetLighting(const PlayOptions& options)
+{
+    return PrepareLighting(objects,options,cells,seed,stages);
+}
+
+std::string_view PrepareLighting(MapObjects& objects,const PlayOptions& options,std::span<const MapCell> cells,
+    std::uint32_t seed,const std::filesystem::path& stages)
 {
     objects.houses=options.houses;
     // The standalone interface has one seed. Derive an independent 16-bit

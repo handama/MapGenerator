@@ -767,13 +767,14 @@ void LinkReaches(const MapDomain& map,WaterPlan& water,std::span<const RimEdge> 
         const auto [hi,lo]=pair;
         const auto dir=lip.front().outward;
         const Point along=dir%2 ? Point{0,1} : Point{1,0};
-        std::ranges::sort(lip,{},[](auto e){return e.high.x+e.high.y;});
+        const auto station=[&](Point p){return p.x*along.x+p.y*along.y;};
+        std::ranges::sort(lip,{},[&](auto e){return station(e.high);});
         const auto start=lip.front().high;
         if (outlets[hi]) Fail("multiple downstream water bodies"+At(start));
         std::size_t first=0,best=0,length=0;
         for (std::size_t i=0;i<lip.size();++i) {
             const auto p=lip[i].high;
-            if (lip[i].outward!=dir || (p.x-start.x)*along.y!=(p.y-start.y)*along.x)
+            if (lip[i].outward!=dir || (i && station(p)<=station(lip[i-1].high)+1 && lip[i-1].high+along!=p))
                 Fail("waterfall requires a straight shared edge"+At(p));
             if (i && lip[i-1].high+along!=p) {
                 // The dry fragment between two openings is a real
@@ -784,7 +785,10 @@ void LinkReaches(const MapDomain& map,WaterPlan& water,std::span<const RimEdge> 
                 const auto island=std::ranges::find_if(united,[&](const auto& rim) {
                     return std::ranges::any_of(rim.Edges(),[&](auto e){return e.high==middle;});
                 });
-                if (island==united.end()) Fail("missing waterfall divider"+At(middle));
+                // A bend between two straight lips is legal only when
+                // both inner ends bound the same dry component.
+                if (island==united.end() || !std::ranges::any_of(island->Edges(),
+                    [&](auto e){return e.high==p-along;})) Fail("missing waterfall divider"+At(middle));
                 water.dropIslands.push_back(*island);
                 first=i;
             }

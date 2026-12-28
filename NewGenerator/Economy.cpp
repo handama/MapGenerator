@@ -2586,8 +2586,14 @@ void PlayableMap::PlaceFields(int budget,const AccessCosts& distance,std::vector
     std::set<Point> publicGold;
     int outsideRoom=NoRoute,publicReserve=0;
     if (!players) {
-        const int groups=std::clamp(domain.Width()*domain.Height()/1950,2,6);
-        const int total=std::max(2*groups,budget/7),gems=gemCount(total);
+        // A map diamond contains approximately two cells per unit of
+        // Width*Height. Price a selection from its actual vacant area,
+        // leaving room for access and the rest of the finishing passes.
+        const int areaUnits=selection.empty() ? domain.Width()*domain.Height() : int(selection.size()/2);
+        const int groups=std::clamp(areaUnits/1950,2,6);
+        int total=std::max(2*groups,budget/7);
+        if (!selection.empty()) total=std::min(total,int(std::lround(density*selection.size()/16.)));
+        const int gems=gemCount(total);
         for (int k=0;k<groups-1;++k)
             plan(false,false,int(std::lround((total-gems)*oreScale/(groups-1))),wildPillars,NoRoute,0);
         if (composition.mix) plan(false,true,gems,0,NoRoute,0);

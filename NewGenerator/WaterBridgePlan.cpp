@@ -19,7 +19,6 @@ namespace
 {
 constexpr int CrossingLength=5, MinimumSaving=15, CrossingSpacing=36;
 constexpr int MaximumInsufficientRoute=CrossingLength+MinimumSaving;
-constexpr int BankApproachLength=2;
 
 WaterBridgePlacement PlaceBridge(const WaterBridgeShape& shape,Point origin,int level,int width)
 {

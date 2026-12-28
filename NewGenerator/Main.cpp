@@ -1,4 +1,5 @@
 #include "MapFile.h"
+#include "Selection.h"
 #include "Gameplay.h"
 #include "MapCurves.h"
 #include "JunctionPlan.h"
@@ -38,7 +39,7 @@ struct NewGenerator::GenerationOptions {
     bool symmetry=false;
     bool guidesOnly=false;
     bool progress=false, randomSize=false, geometryOnly=false, planOnly=false, networkOnly=false, regionsOnly=false;
-    fs::path ini, tiles, out, stages, heights, rampMoves, straightRamps, editor, game, basinPlan, design, exportDesign;
+    fs::path ini, tiles, out, stages, selection, heights, rampMoves, straightRamps, editor, game, basinPlan, design, exportDesign;
     bool playersSpecified=false;
     std::set<std::wstring> provided;
     std::vector<PathDemand> demands;
@@ -149,6 +150,7 @@ void ReadOptions(int argc,wchar_t** argv,GenerationOptions& settings)
             settings.demands.push_back({fs::path(value),profile,option==L"--access-demand"});
         }
         else if (option==L"--heightfield") settings.heights=value;
+        else if (option==L"--complete") settings.selection=value;
         else if (option==L"--ramp-moves") settings.rampMoves=value;
         else if (option==L"--straight-ramps") settings.straightRamps=value;
         else if (option==L"--fa2-root") settings.editor=value;
@@ -304,6 +306,7 @@ void Help()
     std::cout << "NewGeneratorCli --out <map.yrm> [--ini <temperatmd.ini> --tiles <directory>]\n"
               << "  [--width 200 --height 200 | --random-size] [--seed 1 --cliffs 100 --terrain-wave 50]\n"
               << "  [--design <plan.svg|guides.svg|terrain.svg>] [--export-design <terrain.svg>]\n"
+              << "  [--complete selection.tsv]  complete selected cells on the supplied map at its original size\n"
               << "  [--highways 0..100]  short interior road below 50, boundary-to-boundary highways from 50\n"
               << "  [--roads 0..100]  plan trails along existing banks, bridges and ramps\n"
               << "  [--regions-only]  stop after drawing water and allocating regions\n"
@@ -487,6 +490,49 @@ void NewGenerator::TerrainGeneration::Generate(GenerationOptions& settings,const
     };
 
     record("parameters");
+    if (!settings.selection.empty()) {
+        if (!settings.design.empty() || !settings.exportDesign.empty() || settings.randomSize || settings.symmetry || settings.play.players || !settings.heights.empty()
+            || !settings.demands.empty() || !settings.straightRamps.empty() || !settings.rampMoves.empty()
+            || settings.planOnly || settings.guidesOnly || settings.networkOnly || settings.regionsOnly
+            || settings.geometryOnly || !settings.basinPlan.empty())
+            throw std::runtime_error("--complete requires the original map size and no new-map layout");
+        const MapDomain map(settings.width,settings.height);
+        stage="read-native-rules";
+        settings.play.ReadEnvironment(settings.ini.parent_path());
+        // Existing features remain recognisable even at zero new-feature density.
+        const auto rules=CliffRules::Load(settings.ini,settings.tiles,true,true,true,{true,true});
+        record(stage);
+        const SelectionOptions options{settings.selection,settings.stages,
+            settings.seed,settings.density,settings.water,settings.slopes,settings.wave,settings.connectivity,
+            settings.traffic.Trails(),settings.traffic.Highways(),settings.play};
+        const auto next=[&](const char* name) {
+            if (stage!=std::string_view("read-native-rules")) record(stage);
+            stage=name;
+        };
+        auto result=CompleteSelection(map,rules,options,next);
+        next("export-yrm");
+        const auto candidate=YrmCandidate(settings.out);
+        const auto time=PrepareLighting(result.objects,settings.play,result.cells,settings.seed,{});
+        const ExportSettings metadata{settings.seed,"selection",time,settings.water,settings.density,
+            settings.connectivity,settings.slopes,settings.traffic.Trails(),settings.traffic.Highways(),
+            settings.orePercent,settings.userSeed,settings.ini};
+        SaveYrm(candidate,map,result.cells,metadata,{},result.objects,rules,settings.play);
+        next("readback-yrm");
+        std::vector<Point> huts;
+        MapObjects actual;
+        VerifyYrm(candidate,map,result.cells,huts,rules,actual);
+        if (!huts.empty() || actual.terrain!=result.objects.terrain || actual.structures!=result.objects.structures)
+            throw std::runtime_error("selection objects changed on readback");
+        next("publish-yrm");
+        fs::rename(candidate,settings.out);
+        fs::remove(candidate.parent_path());
+        record(stage);
+        progress(100);
+        std::cout<<"ok completion open="<<result.open<<" joined="<<result.joined
+                 <<" fixtures="<<result.fixtures<<" landforms="<<result.landforms<<" paths="<<result.paths<<" restored="<<result.restored
+                 <<" changed="<<result.changed<<" objects="<<actual.terrain.size()+actual.structures.size()<<'\n';
+        return;
+    }
     std::optional<TerrainDesign> design;
     const GameplayLayout* layout=nullptr;
     if (!settings.design.empty()) {

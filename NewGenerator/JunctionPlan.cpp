@@ -203,7 +203,11 @@ void SeatDrop(const MapDomain& map,Mouth& mouth,const JunctionShape& shape,int d
 // Each uninterrupted wet interval gets its own pair of three-way ends.
 static std::vector<std::vector<RimEdge>> Outlets(std::vector<RimEdge> edges)
 {
-    const auto order=[](RimEdge e) { return e.high.x+e.high.y; };
+    if (edges.empty()) return {};
+    // Order by the cross section. A downstream step across the
+    // island must not change the order or merge separate openings.
+    const bool horizontal=edges.front().outward%2==0;
+    const auto order=[horizontal](RimEdge e) { return horizontal ? e.high.x : e.high.y; };
     std::ranges::sort(edges,{},order);
     std::vector<std::vector<RimEdge>> result;
     for (auto edge : edges) {
@@ -239,7 +243,7 @@ static std::vector<Point>& ReceivingChannel(WaterBody& receiver,Point entry)
 static std::optional<Point> DividerTurn(const MapDomain& map,const Mouth& seated,const Mouth& moving,
     const JunctionShape& shape,int datum,std::span<const RimEdge> retained,ContactProjection& survey)
 {
-    if (moving.direction!=seated.direction) return {};
+    if (moving.direction!=seated.direction || seated.V(moving.origin)) return {};
     auto& options=survey.positions;
     // The closest point can be a small axial slide that still crowds
     // the island. Measure the first *aligned* seat, even in that case.
